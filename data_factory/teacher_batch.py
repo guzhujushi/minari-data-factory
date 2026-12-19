@@ -3,11 +3,13 @@ import argparse
 import copy
 import fcntl
 import hashlib
+import os
 from pathlib import Path
 
 from .adapters.execution_v012 import PureExecution
 from .common.schema import ROOT, canonical, digest, parse
 from .common.storage import Store
+from .trace_capture import build_run_manifest, record_run_manifest
 from .protocol_assembly import AssemblyPolicy, capture_feedback
 from .runner_v012 import SearchRunner, audit_checkpoint
 from .teacher_client import ExplorationClient
@@ -116,6 +118,30 @@ def run_batch(store, vault, manifest, *, run_id, search, harness_limits, transcr
         fcntl.flock(lock, fcntl.LOCK_EX)
         store.append('raw', 'teacher-batch-input:' + batch_key,
                      dict(kind='teacher-batch-input', signature=batch_signature, mode=provenance))
+        if live:
+            provider_id = cfg['routing']['high_level_decomposition']
+            model_env = provider.get('model_env')
+            model_id = (os.environ.get(model_env) if model_env else None) or 'UNKNOWN'
+            config_digest = digest(teacher.client.config)
+            budget_caps = {'max_total_calls': cfg.get('max_total_calls')}
+        else:
+            provider_id = None
+            model_id = 'offline-fixture'
+            config_digest = None
+            budget_caps = None
+        run_manifest = build_run_manifest(
+            run_id=run_id,
+            provenance=provenance,
+            manifest_digest=digest(manifest),
+            search=search,
+            harness_limits=harness_limits,
+            code_version=_code_version(),
+            provider_id=provider_id,
+            model_id=model_id,
+            config_digest=config_digest,
+            budget_caps=budget_caps,
+        )
+        record_run_manifest(store, run_manifest)
         rows = []
         for row in jobs:
             ref = 'teacher-batch-job:' + digest([batch_signature, batch_key, row['id']])

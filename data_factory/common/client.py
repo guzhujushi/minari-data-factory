@@ -13,6 +13,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from .schema import canonical, digest, parse, prompt, schema, validate
+from ..trace_capture import TraceScanError, redact_payload
 from .teacher_input import validate_live_teacher_input
 
 MODES = ("json_schema", "function", "json")
@@ -238,9 +239,29 @@ class Client:
                     if isinstance(message.get('tool_calls'), list):
                         public['tool_calls'] = [dict(id=call.get('id'), type=call.get('type'), function={key: call.get('function', {}).get(key)
                             for key in ('name', 'arguments')}) for call in message['tool_calls'] if isinstance(call, dict)]
+                    reasoning = message.get('reasoning_content')
+                    if not isinstance(reasoning, str):
+                        reasoning = message.get('reasoning')
+                    if isinstance(reasoning, str):
+                        try:
+                            redacted_field, reasoning_redactions, replay_exact = redact_payload({'reasoning': reasoning})
+                            public['reasoning'] = redacted_field['reasoning']
+                            public['reasoning_redactions'] = reasoning_redactions
+                            public['replay_exact'] = replay_exact
+                        except TraceScanError:
+                            public['reasoning_scan_failed'] = True
                     public.update(model=raw.get('model', 'UNKNOWN'), usage=raw.get('usage'),
                                   finish_reason=choice.get('finish_reason'))
-                    self.store.append('raw', attempt_id + ':public', public)
+                    try:
+                        self.store.append('raw', attempt_id + ':public', public)
+                    except ValueError:
+                        if not any(key in public for key in ('reasoning', 'reasoning_redactions', 'replay_exact')):
+                            raise
+                        fallback = dict(public)
+                        for key in ('reasoning', 'reasoning_redactions', 'replay_exact'):
+                            fallback.pop(key, None)
+                        fallback['reasoning_scan_failed'] = True
+                        self.store.append('raw', attempt_id + ':public', fallback)
                     if choice.get("finish_reason") not in ("stop", "tool_calls") or message.get("refusal"):
                         raise ValueError("truncated or refused output")
                     native = mode == 'native_tools' and bool(message.get('tool_calls'))
@@ -284,7 +305,8 @@ class Client:
                           "transport": transport_kind}
                 if task in ACTION_TASKS and mode == "json":
                     result["json_schema_in_prompt"] = True
-                # Persist public output only. Provider reasoning fields are intentionally omitted.
+                # Persist public output plus provider-explicit reasoning after redaction;
+                # internal/undisclosed reasoning is not captured.
                 self.store.append("raw", key + ":result", result)
                 with self.store.connect() as db:
                     db.execute("INSERT OR IGNORE INTO cache VALUES(?,?)", (key, canonical(result)))

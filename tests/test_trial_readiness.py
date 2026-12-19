@@ -131,7 +131,7 @@ class TrialReadinessTest(unittest.TestCase):
         self.assertEqual(items['batch-budget']['status'], 'PASS')
         detail = items['batch-budget']['detail']
         self.assertIn('× (有效传输重试 0 + 1) = 10', detail)
-        self.assertIn('对照 max_total_calls=20，余量 10', detail)
+        self.assertIn('对照 max_total_calls=100，余量 90', detail)
         self.assertIn('max_retries=2 被 ExplorationClient.__init__ 强制覆盖为 0，不计入上界', detail)
 
     def test_inputs_are_not_mutated(self):

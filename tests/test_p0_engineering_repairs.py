@@ -106,7 +106,7 @@ class DiagnosticCases(unittest.TestCase):
         self.assertIn('field', caught.exception.details)
         self.assertIn('constraint', caught.exception.details)
 
-    def test_client_retains_truncated_public_output_but_no_private_reasoning(self):
+    def test_client_retains_truncated_public_output_and_explicit_reasoning(self):
         with TemporaryDirectory() as directory:
             store = Store(directory)
             config = dict(network_enabled=True, fixture_transport=True, max_retries=0,
@@ -119,7 +119,7 @@ class DiagnosticCases(unittest.TestCase):
                 client.request('route', 'protocol_action_v012', {}, sample_id='truncated')
             public = store.get('raw', caught.exception.feedback['public_response_id'])
             self.assertEqual(public['content'], '{"version":')
-            self.assertNotIn('PRIVATE_SENTINEL', canonical(store.records('raw')))
+            self.assertEqual(public['reasoning'], 'PRIVATE_SENTINEL')
             self.assertEqual(caught.exception.feedback['category'], 'PROTOCOL_ERROR')
 
 
