@@ -1,4 +1,4 @@
-# Data Factory 准备阶段 v0.1
+# 米娜璃 Minari · Data Factory
 
 在原 behavior-prototype v0.2.0 内新增 data_factory。Python 3.12，所有命令在源码根目录执行。核心 behavior_proto 保持原版实现。准备链路可离线运行，默认配置关闭网络。Dataset 示例为 Mock/fixture 调试数据。
 

@@ -1,4 +1,6 @@
-# Python Profile 与校验器原型 v0.2
+# 米娜璃 Minari · Mini-Adaptive Reasoning Intelligence
+
+米娜（Minari）是一个函数级/代码块级训练的行为模型：代码块近似为带状态黑盒，推理层分步分解并细化到形式化输入/输出，实现层做映射与接线，证明即通过形式化校验。本仓库是其数据工厂与校验器原型（原 Python Profile 与校验器原型 v0.2，项目已不限于 Python）。
 
 已增量加入 Data Factory 准备模块，运行四脚本、离线 demo、Dataset 导出及复测请读 [DATA_FACTORY_README.md](DATA_FACTORY_README.md)。
 
