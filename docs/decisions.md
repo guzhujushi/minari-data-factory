@@ -66,6 +66,12 @@
 
 | 12-13 | 工单 01 复用独立性口径：按 D2，独立消费流程即算独立复用（不要求外部部署/独立人工审计）；12 候选逐项确认留待用户在数据工厂前端审核时进行。模拟审核（临时 Store）Candidate→Verified 12/12 通过、Reusable 仅卡此口径，真实晋升仍为 0，见 reports/data_factory/GATE1_SIMULATION_REVIEW_20261213.md | 用户 2026-12-13 亲口决定 |
 
+
+| 12-20 | 小模型命名与改名：Mini-Adaptive Reasoning Intelligence，简写 Minari，中文米娜璃、简称米娜；仓库改名 guzhujushi/minari-data-factory，本地 ~/Minari/data-factory/behavior-prototype | 用户 2026-12-20 亲口决定 |
+| 12-20 | 双系统四层定案（v0.9.1 企划）：L0 语言 / L1 转译（形式化可带大 hole）/ L2 推理（严格 BIR/BCS+Primitive）/ L3 实现（局部 patch）；教师改称示范模型、与米娜同环境同接口；每层独立无状态会话、跨层只经 Runtime 结构化消息；L0 工具最小集只读查询+ask_user；重点训练 L1/L2/L3，L0 只内化条件化风格 | 用户 2026-12-20 亲口决定 |
+| 12-20 | 试生产裁决：首轮十题 2 PASS/4 BLOCKED/4 BUDGET、ledger 86/100、model-error 44（SchemaError 30），只作真实链路与故障诊断证据，不扩大为规模化验收、不增加每题上限、不无差别补跑；M6 真实诊断后拖，先改善 harness 降每层压力；对照用新项目看 SchemaError 率 | 用户与 ChatGPT 2026-12-20 裁决 |
+| 12-20 | 分层 harness 落地：df-layered-demo-harness PASS（fab90e1）、GPT L0-L3 提示词 v0.1 覆盖模板（4201443）、三缺口工单 df-layered-bidirectional PASS（双向反馈 UNKNOWN 上行、L0 纯自然语言/非编程分流/交付、L3 补丁验证闭环，37be48a）；DeepSeek 付费使用已授权（每次充 20 元、无需另设上限） | 工单验收 + 用户 2026-12-20 授权 |
+
 ## 总原则（常驻）
 
 - 数据工厂可以发现行为、生产证据、提出契约和准入候选，但不能为提高数据生产效率

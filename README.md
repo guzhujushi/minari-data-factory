@@ -4,6 +4,27 @@
 
 已增量加入 Data Factory 准备模块，运行四脚本、离线 demo、Dataset 导出及复测请读 [DATA_FACTORY_README.md](DATA_FACTORY_README.md)。
 
+## 四层架构与示范模型（v0.9.1 企划，2026-12-20 定案）
+
+米娜是双系统四层：**L0 语言层**（入口/澄清/交付，工具最小集只读查询 + ask_user，
+编辑/执行不给 L0；训练不着急，只内化条件化风格——编程克制、用户有情绪时可爱）、
+**L1 转译层**（自然语言转形式化契约，可带较大的 hole）、
+**L2 推理层**（严格 BIR/BCS + Primitive，分步细化到形式化输入/输出）、
+**L3 实现层**（叶子节点局部 patch，快照匹配、临时副本原子应用、独立测试、结果回传）。
+
+数据由**示范模型**生产：与米娜同环境、同接口做示范，轨迹可直接蒸馏。
+每层独立无状态会话（逻辑独立、物理按需），同一示范模型每次只带一个角色、
+该层窄 schema 与当前节点局部投影，不继承上一层对话，跨层只经 Runtime 结构化消息。
+交接双向：L3→L2 实现缺口、L2→L1 契约/信息缺口、L1→L0 外部信息上行；
+信息不足走 UNKNOWN/NEED_CONTEXT 分支，不许硬编。L0 另有纯自然语言回复、
+非编程分流与最终交付三类输出。实现见 `data_factory/layered_harness.py`，
+角色提示词见 `prompts/layered_harness/L0-L3.md`（GPT v0.1）。
+
+首轮十题试生产（2026-12-20）2 PASS / 4 BLOCKED / 4 BUDGET、ledger 86/100、
+model-error 44（SchemaError 30 为头号损耗），只作真实链路与故障诊断证据，
+不扩大为规模化验收；`training_eligible=false` 不变。当前先改善 harness
+降低每层压力，Supervisor M6 真实诊断后拖；对照实验用新项目看 SchemaError 率。
+
 在 CPython 3.12 下，从函数源码提取稀疏 BIR/BCS，展开语言语义及默认属性，校验引用、类型、控制流、效果和契约，再为受支持的函数生成 Python。原型仅依赖标准库，解压即可运行。
 
 ```bash
