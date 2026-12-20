@@ -166,9 +166,65 @@ class LayeredHarnessCases(unittest.TestCase):
         value.update(changes)
         return value
 
+    def l2_need(self, **changes):
+        value = dict(
+            kind='l2_need_context', target='node-1', status='UNKNOWN',
+            gap=dict(category='CONTRACT', description='Output contract is missing',
+                     missing=['output type'], needed_from='L1'),
+        )
+        value.update(changes)
+        return value
+
+    def l3_need(self, **changes):
+        value = dict(
+            kind='l3_need_context', target='node-1', status='NEED_CONTEXT',
+            gap=dict(category='IMPLEMENTATION', description='Required source context is unavailable',
+                     missing=['source lines 1-2'], needed_from='L2'),
+        )
+        value.update(changes)
+        return value
+
+    def l0_reply(self, **changes):
+        value = dict(kind='l0_reply', target='node-1', reply='Hello from L0.')
+        value.update(changes)
+        return value
+
+    def l0_triage(self, **changes):
+        value = dict(
+            kind='l0_triage', target='node-1', request_class='NON_PROGRAMMING',
+            route='ANSWER_IN_L0', reason='General question, not a programming task',
+            response='Answered without entering L1-L3.',
+        )
+        value.update(changes)
+        return value
+
+    def l0_delivery(self, **changes):
+        value = dict(
+            kind='l0_final_delivery', target='node-1', status='DELIVERED',
+            summary='The requested result is ready.',
+            result='The value is returned unchanged.', limitations=[],
+        )
+        value.update(changes)
+        return value
+
+    def snapshot_files(self):
+        return {
+            'src/demo.py': 'def helper(value):\n    return value\n',
+            'tests/fixture_case.py': '# independent fixture file\n',
+        }
+
+    def snapshot_patch(self, snapshot, **changes):
+        value = dict(
+            kind='l3_local_edit', target='node-1', path='src/demo.py', mode='patch',
+            start_line=2, end_line=2, original='    return value',
+            replacement='    return value + 1', base_hash=snapshot.base_hash,
+        )
+        value.update(changes)
+        return value
+
     # -- roles and templates ---------------------------------------------
 
-    def test_roles_and_injectable_templates_are_four_distinct_placeholders(self):
+    def test_roles_and_injectable_templates_are_four_distinct(self):
         self.assertEqual(layered.ROLE_IDS, ('L0', 'L1', 'L2', 'L3'))
         self.assertEqual([layered.role_definition(role)['layer_index'] for role in layered.ROLE_IDS], [0, 1, 2, 3])
         self.assertEqual(layered.role_definition('L0')['allowed_tools'], layered.L0_TOOL_NAMES)
@@ -178,7 +234,9 @@ class LayeredHarnessCases(unittest.TestCase):
         templates = {role: layered.load_role_template(role) for role in layered.ROLE_IDS}
         self.assertEqual(len(set(templates.values())), 4)
         for role, text in templates.items():
-            self.assertIn('占位模板', text)
+            # The user-supplied GPT prompt v0.1 replaced the old placeholders;
+            # the harness must load these files verbatim without rewriting them.
+            self.assertIn('Minari', text)
             self.assertIn(role, text)
 
         template_dir = Path(self.temp.name) / 'templates'
@@ -639,6 +697,425 @@ class LayeredHarnessCases(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             trajectory.record(dict(kind='layered-role-trajectory', role='L1', training_eligible=True))
+        for row in self.store.records('raw'):
+            self.assertIs(row.get('training_eligible'), False)
+
+
+    # -- df-layered-bidirectional: gap schema, upward routing and L0 interaction
+
+    def test_bidirectional_handoffs_and_need_context_gap_schema(self):
+        self.assertEqual(set(layered.UPWARD_HANDOFFS),
+                         {('L3', 'L2'), ('L2', 'L1'), ('L1', 'L0')})
+        self.assertEqual(set(layered.ALLOWED_HANDOFFS),
+                         set(layered.DOWNWARD_HANDOFFS) | set(layered.UPWARD_HANDOFFS))
+        self.assertEqual(len(layered.ALLOWED_HANDOFFS), 6)
+
+        for status in ('UNKNOWN', 'NEED_CONTEXT'):
+            l2 = self.l2_need(status=status)
+            l3 = self.l3_need(status=status)
+            self.assertEqual(layered.validate_role_output('L2', l2, projection=self.l2_projection()), l2)
+            self.assertEqual(layered.validate_role_output('L3', l3, projection=self.l3_projection()), l3)
+            self.assertTrue(layered.is_gap_output('L2', l2))
+            self.assertTrue(layered.is_gap_output('L3', l3))
+
+        bad_gap_cases = [
+            ('L2', self.l2_need(status='DEFER')),
+            ('L2', self.l2_need(gap=dict(category='CONTRACT', description='', needed_from='L1'))),
+            ('L2', dict(self.l2_need(), body=[dict(op='return', value=dict(const=1))])),
+            ('L2', self.l2_need(gap=dict(category='IMPLEMENTATION', description='bad category', needed_from='L1'))),
+            ('L3', self.l3_need(status='BLOCKED')),
+            ('L3', self.l3_need(gap=dict(category='CONTRACT', description='bad category', needed_from='L2'))),
+            ('L3', self.l3_need(gap=dict(description='missing category', needed_from='L2'))),
+        ]
+        for role, value in bad_gap_cases:
+            with self.subTest(role=role, value=value):
+                with self.assertRaises(ValueError):
+                    layered.validate_role_output(role, value)
+        with self.assertRaises(ValueError):
+            layered.validate_role_output('L2', self.l2_need(target='node-2'), projection=self.l2_projection())
+        with self.assertRaises(ValueError):
+            layered.validate_role_output('L3', self.l3_need(target='node-2'), projection=self.l3_projection())
+
+        prompts = {role: role + '_ONLY_PROMPT_SENTINEL' for role in layered.ROLE_IDS}
+        producer = ScriptedDemoModel([
+            self.l3_need(),
+            self.l2_need(status='NEED_CONTEXT',
+                         gap=dict(category='CONTRACT', description='L1 contract lacks output type',
+                                  needed_from='L1')),
+            self.l1_hole_message(),
+            self.l0_handoff(summary='External schema confirmed.'),
+        ])
+        runtime = layered.LayeredRuntime(
+            producer, store=self.store, role_templates=prompts,
+            repo={'src/demo.py': 'def helper(value):\n    return value\n'})
+        l3 = runtime.invoke('L3', self.l3_projection(), trajectory_id='upward-run', invocation_id='i3')
+        l2_projection = runtime.route_upward(l3, trajectory_id='upward-run')
+        self.assertEqual(l2_projection['upstream']['from_role'], 'L3')
+        self.assertEqual(l2_projection['upstream']['message'], l3['content'])
+
+        l2 = runtime.invoke('L2', l2_projection, trajectory_id='upward-run', invocation_id='i2-gap')
+        l1_projection = runtime.route_upward(
+            l2, trajectory_id='upward-run',
+            local_projection=dict(node_id='node-1', task='Revise the formal contract'))
+        self.assertEqual(l1_projection['upstream']['from_role'], 'L2')
+        self.assertEqual(l1_projection['upstream']['message'], l2['content'])
+
+        l1 = runtime.invoke('L1', l1_projection, trajectory_id='upward-run', invocation_id='i1')
+        l0_projection = runtime.route_upward(l1, trajectory_id='upward-run')
+        self.assertEqual(l0_projection['upstream']['from_role'], 'L1')
+        self.assertIn('Which output type?', l0_projection['request'])
+        l0 = runtime.invoke('L0', l0_projection, trajectory_id='upward-run', invocation_id='i0')
+        self.assertEqual(l0['content']['kind'], 'l0_handoff')
+        self.assertFalse(l0['training_eligible'])
+
+        upward = [row for row in runtime.trajectory.handoffs if row['direction'] == 'upward']
+        self.assertEqual([(row['from_role'], row['to_role']) for row in upward],
+                         [('L3', 'L2'), ('L2', 'L1'), ('L1', 'L0')])
+        for row in upward:
+            self.assertEqual(row['handoff_kind'], 'gap')
+            self.assertFalse(row['training_eligible'])
+            self.assertIn('gap', row)
+        self.assertEqual(upward[0]['gap']['category'], 'IMPLEMENTATION')
+        self.assertEqual(upward[1]['gap']['category'], 'CONTRACT')
+        self.assertEqual(upward[2]['gap']['category'], 'EXTERNAL_INFORMATION')
+
+        l2_request = producer.requests[1]
+        self.assertEqual(l2_request['system_prompt'], 'L2_ONLY_PROMPT_SENTINEL')
+        self.assertNotIn('L0_ONLY_PROMPT_SENTINEL', canonical(l2_request))
+        self.assertNotIn('conversation_history', l2_request['projection'])
+        handoffs = [row for row in self.store.records('raw') if row.get('kind') == 'layered-handoff']
+        self.assertEqual(sum(row.get('direction') == 'upward' for row in handoffs), 3)
+        for row in self.store.records('raw'):
+            self.assertIs(row.get('training_eligible'), False)
+
+    def test_need_context_cannot_be_forced_downward_or_routed_without_gap(self):
+        runtime = layered.LayeredRuntime(
+            ScriptedDemoModel([
+                self.l2_need(), self.l2_bir(), self.l3_patch(), self.l1_message(), self.l1_hole_message(),
+            ]),
+            role_templates={role: role for role in layered.ROLE_IDS})
+        l2_gap = runtime.invoke('L2', self.l2_projection(), trajectory_id='guard', invocation_id='l2-gap')
+        with self.assertRaises(ValueError):
+            runtime.handoff(
+                l2_gap, 'L3',
+                local_projection=dict(node_id='node-1', task='patch', path='src/demo.py',
+                                      region=dict(start_line=1, end_line=20)))
+        l1_projection = runtime.route_upward(l2_gap, trajectory_id='guard')
+        self.assertEqual(l1_projection['upstream']['from_role'], 'L2')
+
+        l2_impl = runtime.invoke('L2', self.l2_projection(), trajectory_id='guard', invocation_id='l2-impl')
+        with self.assertRaises(ValueError):
+            runtime.route_upward(l2_impl, trajectory_id='guard')
+        with self.assertRaises(PermissionError):
+            runtime.handoff(l2_impl, 'L0', local_projection=dict(node_id='node-1', request='x'))
+
+        l3_impl = runtime.invoke('L3', self.l3_projection(), trajectory_id='guard', invocation_id='l3-impl')
+        with self.assertRaises(ValueError):
+            runtime.route_upward(l3_impl, trajectory_id='guard')
+        with self.assertRaises(PermissionError):
+            runtime.handoff(l3_impl, 'L1', local_projection=dict(node_id='node-1', task='x'))
+
+        l1_no_blocking = runtime.invoke('L1', self.l1_projection(), trajectory_id='guard',
+                                        invocation_id='l1-no-block')
+        with self.assertRaises(ValueError):
+            runtime.route_upward(l1_no_blocking, trajectory_id='guard')
+        l1_blocking = runtime.invoke('L1', self.l1_projection(), trajectory_id='guard',
+                                     invocation_id='l1-block')
+        l0_projection = runtime.route_upward(l1_blocking, trajectory_id='guard')
+        self.assertEqual(l0_projection['upstream']['from_role'], 'L1')
+
+        forged = copy.deepcopy(l2_gap)
+        forged['role'] = 'L3'
+        with self.assertRaises(ValueError):
+            runtime.route_upward(forged, trajectory_id='guard')
+
+    def test_l0_three_lightweight_interaction_outputs_keep_five_tools(self):
+        self.assertEqual(layered.L0_TOOL_NAMES,
+                         ('repo_overview', 'find_symbol', 'read_region', 'find_references', 'ask_user'))
+        self.assertEqual(layered.L0_TERMINAL_KINDS,
+                         ('l0_reply', 'l0_triage', 'l0_final_delivery'))
+        projection = self.l0_projection()
+        for value in (self.l0_reply(), self.l0_triage(), self.l0_delivery()):
+            self.assertEqual(layered.validate_role_output('L0', value, projection=projection), value)
+            self.assertTrue(layered.l0_is_terminal(value))
+
+        document = layered.role_output_schema('L0')
+        self.assertEqual(
+            sum(branch['properties']['kind']['const'] == 'l0_tool_call' for branch in document['oneOf']), 5)
+        self.assertEqual(len(document['oneOf']), 5 + 1 + 3)
+        kinds = {branch['properties']['kind']['const'] for branch in document['oneOf']}
+        self.assertTrue(set(layered.L0_INTERACTION_KINDS) <= kinds)
+
+        producer = ScriptedDemoModel([self.l0_reply(), self.l0_triage(), self.l0_delivery()])
+        runtime = layered.LayeredRuntime(producer, role_templates={role: role for role in layered.ROLE_IDS})
+        outputs = [runtime.invoke('L0', projection, trajectory_id='l0-light', invocation_id='l0-' + str(index))
+                   for index in range(3)]
+        self.assertEqual([row['content']['kind'] for row in outputs], list(layered.L0_INTERACTION_KINDS))
+        for row in outputs:
+            self.assertTrue(layered.l0_is_terminal(row['content']))
+            self.assertFalse(row['training_eligible'])
+            self.assertEqual(row['role'], 'L0')
+        with self.assertRaises(ValueError):
+            runtime.handoff(outputs[0], 'L1', local_projection=dict(node_id='node-1', task='x'))
+        with self.assertRaises(ValueError):
+            runtime.call_l0_tool(outputs[1])
+        self.assertEqual([row['function']['name'] for row in runtime.l0_tools.definitions()],
+                         list(layered.L0_TOOL_NAMES))
+
+        bad = [
+            self.l0_reply(reply=''),
+            self.l0_reply(target='other-node'),
+            self.l0_triage(request_class='PROGRAMMING'),
+            self.l0_triage(route='DISPATCH_PROFESSIONAL'),
+            self.l0_delivery(status='UNKNOWN'),
+            dict(self.l0_delivery(), extra='no'),
+            dict(self.l0_triage(), execute=True),
+        ]
+        for value in bad:
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError):
+                    layered.validate_role_output('L0', value, projection=projection)
+
+    # -- df-layered-bidirectional: L3 snapshot matching and verification loop
+
+    def test_l3_patch_snapshot_base_hash_and_original_mismatch_are_rejected(self):
+        files = self.snapshot_files()
+        before = copy.deepcopy(files)
+        snapshot = layered.L3PatchSnapshot(files)
+        self.assertEqual(snapshot.base_hash, digest(files))
+        verifier = layered.L3PatchVerifier(snapshot)
+        calls = []
+        runner = layered.FixtureTestRunner(
+            {'should_not_run': lambda root, context: calls.append(root) or True})
+
+        result = verifier.verify(
+            self.snapshot_patch(snapshot, original='    return other'), test_runner=runner)
+        self.assertEqual(result['status'], 'FAIL')
+        self.assertTrue(result['rejected'])
+        self.assertEqual(result['error_code'], 'ORIGINAL_MISMATCH')
+        self.assertEqual(result['stage'], 'patch-match')
+        self.assertEqual(calls, [])
+        self.assertEqual(result['feedback'][0]['code'], 'ORIGINAL_MISMATCH')
+        self.assertEqual(result['upward_message']['content']['kind'], 'l3_need_context')
+        self.assertEqual(result['upward_message']['content']['gap']['category'], 'IMPLEMENTATION')
+        self.assertFalse(result['training_eligible'])
+
+        wrong_hash = '0' * 64
+        result_hash = verifier.verify(
+            self.snapshot_patch(snapshot, base_hash=wrong_hash), test_runner=runner)
+        self.assertEqual(result_hash['error_code'], 'BASE_HASH_MISMATCH')
+        self.assertTrue(result_hash['rejected'])
+        result_expected = verifier.verify(
+            self.snapshot_patch(snapshot), base_hash=wrong_hash, test_runner=runner)
+        self.assertEqual(result_expected['error_code'], 'BASE_HASH_MISMATCH')
+        self.assertEqual(calls, [])
+
+        result_missing = verifier.verify(
+            self.snapshot_patch(snapshot, path='src/missing.py'), test_runner=runner)
+        self.assertEqual(result_missing['error_code'], 'FILE_NOT_IN_SNAPSHOT')
+        result_bounds = verifier.verify(
+            self.snapshot_patch(snapshot, start_line=4, end_line=4), test_runner=runner)
+        self.assertEqual(result_bounds['error_code'], 'LINE_RANGE_OUT_OF_BOUNDS')
+        self.assertEqual(calls, [])
+
+        bad_fim = self.snapshot_patch(
+            snapshot, mode='fim', start_line=2, end_line=2,
+            prefix='    return ', suffix='missing', replacement='value + 1')
+        bad_fim.pop('original')
+        result_fim = verifier.verify(bad_fim, test_runner=runner)
+        self.assertEqual(result_fim['error_code'], 'FIM_CONTEXT_MISMATCH')
+
+        result_gap = verifier.verify(self.l3_need())
+        self.assertEqual(result_gap['status'], 'UNKNOWN')
+        self.assertTrue(result_gap['rejected'])
+        self.assertEqual(result_gap['error_code'], 'L3_GAP_NOT_IMPLEMENTATION')
+
+        projection = dict(self.l3_projection(), base_hash=snapshot.base_hash)
+        without_hash = self.snapshot_patch(snapshot)
+        without_hash.pop('base_hash')
+        with self.assertRaises(SchemaError):
+            layered.validate_role_output('L3', without_hash, projection=projection)
+        self.assertEqual(
+            layered.validate_role_output('L3', self.snapshot_patch(snapshot), projection=projection),
+            self.snapshot_patch(snapshot))
+        self.assertEqual(files, before)
+        self.assertEqual(snapshot.as_dict(), before)
+
+    def test_l3_temp_copy_atomic_apply_and_independent_fixture_runner(self):
+        files = self.snapshot_files()
+        before = copy.deepcopy(files)
+        snapshot = layered.L3PatchSnapshot(files)
+        seen = {}
+
+        def check_patch(root, context):
+            seen['root'] = root
+            seen['context'] = copy.deepcopy(context)
+            seen['patched'] = (root / 'src/demo.py').read_text(encoding='utf-8')
+            seen['other'] = (root / 'tests/fixture_case.py').read_text(encoding='utf-8')
+            return seen['patched'] == 'def helper(value):\n    return value + 1\n'
+
+        def check_context(root, context):
+            return {'status': 'PASS' if context['base_hash'] == snapshot.base_hash else 'FAIL',
+                    'reason': 'base hash propagated'}
+
+        def raises(root, context):
+            raise RuntimeError('fixture boom')
+
+        runner = layered.FixtureTestRunner({'patched_file': check_patch, 'context': check_context})
+        self.assertIsInstance(runner, layered.IndependentTestRunner)
+        self.assertEqual(runner.mode, 'offline-fixture')
+        self.assertFalse(runner.network_enabled)
+        self.assertFalse(runner.os_sandbox)
+        self.assertIn('temporary-copy-only', runner.isolation_boundary)
+
+        verifier = layered.L3PatchVerifier(snapshot)
+        result = verifier.verify(
+            self.snapshot_patch(snapshot), test_runner=runner,
+            base_hash=snapshot.base_hash, trajectory_id='verify-pass', attempt_id='attempt-pass')
+        self.assertEqual(result['status'], 'PASS')
+        self.assertTrue(result['accepted'])
+        self.assertFalse(result['rejected'])
+        self.assertIsNone(result['upward_message'])
+        self.assertEqual(result['feedback'], [])
+        self.assertEqual(result['snapshot_digest'], snapshot.base_hash)
+        self.assertEqual(result['test_result']['status'], 'PASS')
+        self.assertEqual(len(result['test_result']['cases']), 2)
+        self.assertFalse(result['isolation']['original_workspace_mutated'])
+        self.assertFalse(result['isolation']['network_enabled'])
+        self.assertFalse(result['isolation']['os_sandbox'])
+        self.assertFalse(result['isolation']['formal_evidence'])
+        self.assertFalse(result['training_eligible'])
+        self.assertEqual(seen['patched'], 'def helper(value):\n    return value + 1\n')
+        self.assertEqual(seen['other'], files['tests/fixture_case.py'])
+        self.assertEqual(seen['context']['base_hash'], snapshot.base_hash)
+
+        fim_files = {
+            'src/demo.py': 'def helper(value):\n    return value  # keep\n',
+            'tests/fixture_case.py': '# independent fixture file\n',
+        }
+        fim_snapshot = layered.L3PatchSnapshot(fim_files)
+        fim_seen = {}
+
+        def check_fim(root, context):
+            fim_seen['root'] = root
+            fim_seen['text'] = (root / 'src/demo.py').read_text(encoding='utf-8')
+            return fim_seen['text'] == 'def helper(value):\n    return value + 1  # keep\n'
+
+        fim_runner = layered.FixtureTestRunner({'fim_anchor_match': check_fim})
+        fim = dict(
+            kind='l3_local_edit', target='node-1', path='src/demo.py', mode='fim',
+            start_line=2, end_line=2, prefix='    return ', suffix='  # keep',
+            replacement='value + 1', base_hash=fim_snapshot.base_hash)
+        fim_result = layered.L3PatchVerifier(fim_snapshot).verify(fim, test_runner=fim_runner)
+        self.assertEqual(fim_result['status'], 'PASS')
+        self.assertEqual(fim_seen['text'], 'def helper(value):\n    return value + 1  # keep\n')
+        self.assertFalse(Path(seen['root']).exists())
+        self.assertFalse(Path(fim_seen['root']).exists())
+        self.assertEqual(files, before)
+        self.assertEqual(snapshot.as_dict(), before)
+
+        no_runner = verifier.verify(self.snapshot_patch(snapshot))
+        self.assertEqual(no_runner['status'], 'UNKNOWN')
+        self.assertTrue(no_runner['rejected'])
+        self.assertEqual(no_runner['error_code'], 'NO_TEST_RUNNER')
+        self.assertEqual(no_runner['upward_message']['content']['status'], 'UNKNOWN')
+
+        invalid_runner = layered.FixtureTestRunner({'invalid': lambda root, context: 'not a result'})
+        invalid_result = verifier.verify(self.snapshot_patch(snapshot), test_runner=invalid_runner)
+        self.assertEqual(invalid_result['status'], 'UNKNOWN')
+        self.assertFalse(invalid_result['accepted'])
+        self.assertEqual(invalid_result['error_code'], 'TEST_UNKNOWN')
+
+        broken_runner = layered.FixtureTestRunner({'raises': raises})
+        broken_result = verifier.verify(self.snapshot_patch(snapshot), test_runner=broken_runner)
+        self.assertEqual(broken_result['status'], 'FAIL')
+        self.assertEqual(broken_result['error_code'], 'TEST_FAILED')
+
+    def test_l3_verification_failure_returns_gap_and_feedback_to_l2(self):
+        snapshot = layered.L3PatchSnapshot(self.snapshot_files())
+        projection = dict(self.l3_projection(), base_hash=snapshot.base_hash)
+        patch = self.snapshot_patch(snapshot)
+        l2_after = self.l2_bir()
+        producer = ScriptedDemoModel([patch, l2_after])
+        prompts = {role: role + '_ONLY_PROMPT_SENTINEL' for role in layered.ROLE_IDS}
+        runtime = layered.LayeredRuntime(producer, store=self.store, role_templates=prompts)
+
+        l3 = runtime.invoke('L3', projection, trajectory_id='verify-flow', invocation_id='l3-attempt')
+        failing_runner = layered.FixtureTestRunner({
+            'increment_contract': lambda root, context: {
+                'status': 'FAIL', 'reason': 'expected value + 1'},
+        })
+        l2_local = dict(
+            node_id='node-1', task='Return value + 1',
+            bcs=dict(function='demo', symbols=['fn:demo/sym:value']),
+            primitives=['str.strip'])
+        flow = runtime.verify_and_return_l3(
+            l3, snapshot, test_runner=failing_runner, projection=projection,
+            local_projection=l2_local, trajectory_id='verify-flow')
+        verification = flow['verification']
+        self.assertEqual(verification['status'], 'FAIL')
+        self.assertEqual(verification['error_code'], 'TEST_FAILED')
+        self.assertTrue(verification['rejected'])
+        self.assertFalse(verification['training_eligible'])
+        self.assertEqual(
+            verification['feedback'],
+            [dict(code='TEST_FAILED',
+                  message='independent fixture tests failed: increment_contract')])
+        self.assertEqual(verification['upward_message']['content']['kind'], 'l3_need_context')
+        self.assertEqual(verification['upward_message']['content']['gap']['category'], 'VERIFICATION')
+
+        l2_projection = flow['l2_projection']
+        self.assertEqual(l2_projection['upstream']['from_role'], 'L3')
+        self.assertEqual(l2_projection['upstream']['message']['kind'], 'l3_need_context')
+        self.assertEqual(l2_projection['feedback'], verification['feedback'])
+        self.assertNotIn('feedback', l2_local)
+        self.assertNotIn('upstream', l2_local)
+
+        handoffs = [row for row in runtime.trajectory.handoffs if row['direction'] == 'upward']
+        self.assertEqual(len(handoffs), 1)
+        self.assertEqual((handoffs[0]['from_role'], handoffs[0]['to_role']), ('L3', 'L2'))
+        self.assertEqual(handoffs[0]['handoff_kind'], 'gap')
+        self.assertEqual(handoffs[0]['gap']['category'], 'VERIFICATION')
+        self.assertFalse(handoffs[0]['training_eligible'])
+        verifications = runtime.trajectory.verifications
+        self.assertEqual(len(verifications), 1)
+        self.assertEqual(verifications[0]['kind'], 'layered-verification-result')
+        self.assertFalse(verifications[0]['training_eligible'])
+
+        l2 = runtime.invoke('L2', l2_projection, trajectory_id='verify-flow', invocation_id='l2-repair')
+        self.assertEqual(l2['content'], l2_after)
+        l2_request = producer.requests[-1]
+        self.assertEqual(l2_request['projection']['feedback'], verification['feedback'])
+        self.assertEqual(l2_request['projection']['upstream']['from_role'], 'L3')
+        self.assertEqual(l2_request['system_prompt'], 'L2_ONLY_PROMPT_SENTINEL')
+        self.assertNotIn('L3_ONLY_PROMPT_SENTINEL', canonical(l2_request))
+
+        wrong = self.snapshot_patch(snapshot, original='    return nope')
+        runtime_mismatch = layered.LayeredRuntime(
+            ScriptedDemoModel([wrong]), store=self.store, role_templates=prompts)
+        l3_wrong = runtime_mismatch.invoke(
+            'L3', projection, trajectory_id='mismatch-flow', invocation_id='l3-wrong')
+        mismatch_flow = runtime_mismatch.verify_and_return_l3(
+            l3_wrong, snapshot, test_runner=failing_runner, projection=projection,
+            trajectory_id='mismatch-flow')
+        self.assertEqual(mismatch_flow['verification']['error_code'], 'ORIGINAL_MISMATCH')
+        self.assertEqual(
+            mismatch_flow['l2_projection']['upstream']['message']['gap']['category'],
+            'IMPLEMENTATION')
+        self.assertEqual(
+            mismatch_flow['l2_projection']['feedback'][0]['code'], 'ORIGINAL_MISMATCH')
+
+        runtime_pass = layered.LayeredRuntime(
+            ScriptedDemoModel([patch]), store=self.store, role_templates=prompts)
+        l3_pass = runtime_pass.invoke(
+            'L3', projection, trajectory_id='pass-flow', invocation_id='l3-pass')
+        passing_runner = layered.FixtureTestRunner({'ok': lambda root, context: True})
+        pass_flow = runtime_pass.verify_and_return_l3(
+            l3_pass, snapshot, test_runner=passing_runner, projection=projection,
+            trajectory_id='pass-flow')
+        self.assertEqual(pass_flow['verification']['status'], 'PASS')
+        self.assertIsNone(pass_flow['l2_projection'])
+        self.assertEqual(runtime_pass.trajectory.handoffs, [])
         for row in self.store.records('raw'):
             self.assertIs(row.get('training_eligible'), False)
 

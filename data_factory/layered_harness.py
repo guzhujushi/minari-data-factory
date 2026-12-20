@@ -24,9 +24,11 @@ import copy
 import io
 import os
 import re
+import tempfile
 import tokenize
 import uuid
 from pathlib import Path
+from types import MappingProxyType
 from typing import Mapping
 
 from jsonschema import Draft202012Validator
@@ -43,7 +45,17 @@ LAYERED_VERSION = 'layered-demo-harness-0.1'
 ROLE_IDS = ('L0', 'L1', 'L2', 'L3')
 L0_TOOL_NAMES = ('repo_overview', 'find_symbol', 'read_region', 'find_references', 'ask_user')
 DEFAULT_TEMPLATE_DIR = ROOT / 'prompts' / 'layered_harness'
-ALLOWED_HANDOFFS = (('L0', 'L1'), ('L1', 'L2'), ('L2', 'L3'))
+DOWNWARD_HANDOFFS = (('L0', 'L1'), ('L1', 'L2'), ('L2', 'L3'))
+UPWARD_HANDOFFS = (('L3', 'L2'), ('L2', 'L1'), ('L1', 'L0'))
+ALLOWED_HANDOFFS = DOWNWARD_HANDOFFS + UPWARD_HANDOFFS
+UPWARD_TARGETS = {'L3': 'L2', 'L2': 'L1', 'L1': 'L0'}
+L0_INTERACTION_KINDS = ('l0_reply', 'l0_triage', 'l0_final_delivery')
+L0_TERMINAL_KINDS = L0_INTERACTION_KINDS
+GAP_STATUSES = ('UNKNOWN', 'NEED_CONTEXT')
+GAP_CATEGORIES = {
+    'L2': ('CONTRACT', 'INFORMATION', 'VERIFICATION'),
+    'L3': ('IMPLEMENTATION', 'CONTEXT', 'VERIFICATION'),
+}
 
 DEFAULT_LIMITS = {
     'max_text_chars': 8000,
@@ -62,28 +74,28 @@ DEFAULT_LIMITS = {
 ROLE_DEFINITIONS = {
     'L0': dict(
         id='L0', name='language', display_name='L0 语言层', layer_index=0,
-        description='Read-only repository comprehension and user clarification; no edits or execution.',
+        description='Read-only repository comprehension, lightweight replies, non-programming triage and final delivery; no edits or execution.',
         template_file='L0.md', output_schema='layered_l0_output_v1',
         projection_schema='layered_l0_projection_v1',
         allowed_tools=L0_TOOL_NAMES, can_edit=False, can_execute=False,
     ),
     'L1': dict(
         id='L1', name='translation', display_name='L1 转译层', layer_index=1,
-        description='Formalize the current node into a goal/contract; unresolved parts remain explicit structured holes.',
+        description='Formalize the current node into a goal/contract; unresolved external information remains explicit structured holes and may route upward.',
         template_file='L1.md', output_schema='layered_l1_output_v1',
         projection_schema='layered_l1_projection_v1',
         allowed_tools=(), can_edit=False, can_execute=False,
     ),
     'L2': dict(
         id='L2', name='reasoning', display_name='L2 推理层', layer_index=2,
-        description='Emit only BIR bodies over projected BCS symbols or Primitive bind/plan actions; never edits BCS.',
+        description='Emit BIR bodies over projected BCS symbols, Primitive bind/plan actions, or an explicit UNKNOWN/NEED_CONTEXT gap; never edits BCS.',
         template_file='L2.md', output_schema='layered_l2_output_v1',
         projection_schema='layered_l2_projection_v1',
         allowed_tools=(), can_edit=False, can_execute=False,
     ),
     'L3': dict(
         id='L3', name='implementation', display_name='L3 实现层', layer_index=3,
-        description='Emit one bounded local patch or FIM replacement; no execution and no whole-repository edits.',
+        description='Emit one bounded local patch/FIM replacement or an explicit implementation/verification gap; no execution and no whole-repository edits.',
         template_file='L3.md', output_schema='layered_l3_output_v1',
         projection_schema='layered_l3_projection_v1',
         allowed_tools=(), can_edit=True, can_execute=False,
@@ -250,6 +262,22 @@ def _l0_output_schema(limits=None):
         'kind': {'const': 'l0_handoff'}, 'target': _target(),
         'summary': _text(limits), 'findings': _arr(finding, limits['max_array_items']),
     }, ['kind', 'target', 'summary', 'findings']))
+    # Lightweight L0 interaction terminals. They never add or change the five tools.
+    branches.append(_obj({
+        'kind': {'const': 'l0_reply'}, 'target': _target(), 'reply': _text(limits),
+    }, ['kind', 'target', 'reply']))
+    branches.append(_obj({
+        'kind': {'const': 'l0_triage'}, 'target': _target(),
+        'request_class': {'const': 'NON_PROGRAMMING'},
+        'route': {'enum': ['ANSWER_IN_L0', 'ASK_USER', 'DECLINE']},
+        'reason': _text(limits), 'response': _text(limits),
+    }, ['kind', 'target', 'request_class', 'route', 'reason', 'response']))
+    branches.append(_obj({
+        'kind': {'const': 'l0_final_delivery'}, 'target': _target(),
+        'status': {'enum': ['DELIVERED', 'PARTIAL', 'BLOCKED']},
+        'summary': _text(limits), 'result': _text(limits),
+        'limitations': _arr(_text(limits), limits['max_array_items']),
+    }, ['kind', 'target', 'status', 'summary', 'result']))
     return _schema_document({'oneOf': branches})
 
 
@@ -332,6 +360,25 @@ def _workspace_plan_schema(allowed_primitives=None):
     return plan, copy.deepcopy(workspace.get('$defs', {}))
 
 
+def _gap_schema(limits, categories):
+    return _obj({
+        'category': {'enum': list(categories)},
+        'description': _text(limits),
+        'missing': _arr(_text(limits), limits['max_array_items']),
+        'needed_from': {'enum': ['L0', 'L1', 'L2', 'L3', 'user', 'runtime', 'external']},
+        'evidence': _arr(_text(limits), limits['max_array_items']),
+    }, ['category', 'description'])
+
+
+def _gap_message_schema(role_id, target_schema, limits):
+    return _obj({
+        'kind': {'const': role_id.lower() + '_need_context'},
+        'target': copy.deepcopy(target_schema),
+        'status': {'enum': list(GAP_STATUSES)},
+        'gap': _gap_schema(limits, GAP_CATEGORIES[role_id]),
+    }, ['kind', 'target', 'status', 'gap'])
+
+
 def _l2_output_schema(projection=None, limits=None):
     limits = resolve_limits(limits)
     projection = projection if isinstance(projection, dict) else {}
@@ -369,7 +416,8 @@ def _l2_output_schema(projection=None, limits=None):
         'target': copy.deepcopy(target_schema),
         'plan': plan,
     }, ['kind', 'candidate_id', 'target', 'plan'])
-    return _schema_document({'oneOf': [bir, bind, plan_message], '$defs': defs})
+    gap_message = _gap_message_schema('L2', target_schema, limits)
+    return _schema_document({'oneOf': [bir, bind, plan_message, gap_message], '$defs': defs})
 
 
 def _l3_output_schema(projection=None, limits=None):
@@ -392,6 +440,7 @@ def _l3_output_schema(projection=None, limits=None):
         end_schema['maximum'] = end_max
     code = {'type': 'string', 'maxLength': limits['max_code_chars']}
     nonempty_code = {'type': 'string', 'minLength': 1, 'maxLength': limits['max_code_chars']}
+    base_hash = projection.get('base_hash') if isinstance(projection.get('base_hash'), str) else None
     common = {
         'kind': {'const': 'l3_local_edit'},
         'target': copy.deepcopy(target_schema),
@@ -399,18 +448,30 @@ def _l3_output_schema(projection=None, limits=None):
         'start_line': start_schema,
         'end_line': end_schema,
         'replacement': code,
+        'base_hash': ({'const': base_hash} if base_hash is not None
+                      else {'type': 'string', 'pattern': '^[a-f0-9]{64}$'}),
     }
+    patch_required = ['kind', 'target', 'path', 'mode', 'start_line', 'end_line', 'original', 'replacement']
+    fim_required = ['kind', 'target', 'path', 'mode', 'start_line', 'end_line', 'prefix', 'suffix', 'replacement']
+    if base_hash is not None:
+        patch_required.append('base_hash')
+        fim_required.append('base_hash')
     patch = _obj(dict(copy.deepcopy(common), mode={'const': 'patch'}, original=copy.deepcopy(nonempty_code)),
-                 ['kind', 'target', 'path', 'mode', 'start_line', 'end_line', 'original', 'replacement'])
+                 patch_required)
     fim = _obj(dict(copy.deepcopy(common), mode={'const': 'fim'},
                     prefix=copy.deepcopy(nonempty_code), suffix=copy.deepcopy(nonempty_code)),
-               ['kind', 'target', 'path', 'mode', 'start_line', 'end_line', 'prefix', 'suffix', 'replacement'])
-    return _schema_document({'oneOf': [patch, fim]})
+               fim_required)
+    gap_message = _gap_message_schema('L3', target_schema, limits)
+    return _schema_document({'oneOf': [patch, fim, gap_message]})
 
 
 def _upstream_schema(source_role, limits):
+    roles = (source_role,) if isinstance(source_role, str) else tuple(source_role)
+    if not roles:
+        raise ValueError('upstream schema requires at least one role')
+    from_role = {'const': roles[0]} if len(roles) == 1 else {'enum': list(roles)}
     return _obj({
-        'from_role': {'const': source_role},
+        'from_role': from_role,
         'message': {'type': 'object', 'additionalProperties': True, 'maxProperties': limits['max_array_items']},
     }, ['from_role', 'message'])
 
@@ -433,6 +494,7 @@ def _projection_schema(role_id, limits):
             'required': ['node_id', 'request'],
             'properties': {
                 'node_id': _target(), 'request': text, 'constraints': constraints, 'repo': repo,
+                'upstream': _upstream_schema('L1', limits),
             },
         })
     if role_id == 'L1':
@@ -441,7 +503,7 @@ def _projection_schema(role_id, limits):
             'required': ['node_id', 'task'],
             'properties': {
                 'node_id': _target(), 'task': text, 'constraints': constraints,
-                'context': text, 'upstream': _upstream_schema('L0', limits),
+                'context': text, 'upstream': _upstream_schema(('L0', 'L2'), limits),
             },
         })
     if role_id == 'L2':
@@ -454,7 +516,7 @@ def _projection_schema(role_id, limits):
             'required': ['node_id', 'task'],
             'properties': {
                 'node_id': _target(), 'task': text, 'constraints': constraints,
-                'upstream': _upstream_schema('L1', limits), 'bcs': bcs,
+                'upstream': _upstream_schema(('L1', 'L3'), limits), 'bcs': bcs,
                 'primitives': _arr({'type': 'string', 'minLength': 1, 'maxLength': 256}, limits['max_array_items']),
                 'feedback': _feedback_schema(limits),
             },
@@ -470,7 +532,9 @@ def _projection_schema(role_id, limits):
             'properties': {
                 'node_id': _target(), 'task': text, 'constraints': constraints,
                 'upstream': _upstream_schema('L2', limits), 'path': _relpath(limits),
-                'region': region, 'feedback': _feedback_schema(limits),
+                'region': region,
+                'base_hash': {'type': 'string', 'pattern': '^[a-f0-9]{64}$'},
+                'feedback': _feedback_schema(limits),
             },
         })
     raise ValueError('unknown layered role: ' + str(role_id))
@@ -504,7 +568,20 @@ def role_projection_schema(role_id, *, limits=None):
 
 
 # ---------------------------------------------------------------------------
-# L1 hole integrity and L0 tool-call checks
+# Gap helpers, L1 hole integrity and L0 tool-call checks
+
+
+def is_gap_output(role_id, value):
+    """Return True when a role output is its explicit insufficient-information branch."""
+    if not isinstance(value, dict):
+        return False
+    return (role_id == 'L2' and value.get('kind') == 'l2_need_context') or (
+        role_id == 'L3' and value.get('kind') == 'l3_need_context')
+
+
+def l0_is_terminal(value):
+    """Return True for L0 lightweight interaction terminals that bypass professional layers."""
+    return isinstance(value, dict) and value.get('kind') in L0_TERMINAL_KINDS
 
 
 def _collect_hole_refs(node, refs):
@@ -587,15 +664,25 @@ def validate_role_output(role_id, value, *, projection=None, limits=None):
     public(value)
     document = _role_output_schema(role_id, projection, resolved)
     _validate_against(profile['output_schema'], document, value)
+    if projection is not None and value.get('kind') != 'l0_tool_call':
+        if value.get('target') != projection['node_id']:
+            raise LayeredSchemaError(role_id, 'output target differs from projected node_id')
     if role_id == 'L0':
-        if value['kind'] == 'l0_tool_call':
+        kind = value['kind']
+        if kind == 'l0_tool_call':
             _validate_l0_tool_call(value['tool'], value['arguments'], resolved)
-        else:
+        elif kind == 'l0_handoff':
             for finding in value['findings']:
                 _safe_path(finding['path'], resolved, 'L0')
+        elif kind in L0_INTERACTION_KINDS:
+            pass
+        else:
+            raise LayeredSchemaError('L0', 'unknown L0 output kind')
     elif role_id == 'L1':
         _validate_l1_holes(value)
     elif role_id == 'L3':
+        if value['kind'] == 'l3_need_context':
+            return value
         _safe_path(value['path'], resolved, 'L3')
         start, end = value['start_line'], value['end_line']
         if start > end:
@@ -1005,6 +1092,26 @@ def _trajectory_error(error):
                     reason='sensitive or private diagnostic withheld', error_type=type(error).__name__)
 
 
+def _handoff_gap_metadata(from_role, content):
+    if from_role in ('L2', 'L3') and is_gap_output(from_role, content):
+        gap = content['gap']
+        return dict(
+            status=content['status'], category=gap['category'],
+            description=gap['description'], missing=list(gap.get('missing', [])),
+            needed_from=gap.get('needed_from'),
+        )
+    if from_role == 'L1' and isinstance(content, dict):
+        blocking = [row for row in content.get('holes', []) if row.get('blocking') is True]
+        if blocking:
+            descriptions = [row.get('question') or row['description'] for row in blocking]
+            return dict(
+                status='NEED_CONTEXT', category='EXTERNAL_INFORMATION',
+                description='; '.join(descriptions), missing=descriptions,
+                needed_from='L0', hole_ids=[row['id'] for row in blocking],
+            )
+    return None
+
+
 class LayeredTrajectory:
     """Append-only trajectory records; every role invocation is role-annotated."""
 
@@ -1012,6 +1119,7 @@ class LayeredTrajectory:
         self.store = store
         self.records = []
         self.handoffs = []
+        self.verifications = []
 
     def _artifact(self, value):
         if self.store is None or value is None:
@@ -1077,19 +1185,46 @@ class LayeredTrajectory:
 
     def record_handoff(self, *, trajectory_id, from_role, to_role, message, node_id):
         profile = role_definition(from_role)
+        direction = 'upward' if (from_role, to_role) in UPWARD_HANDOFFS else 'downward'
+        gap = _handoff_gap_metadata(from_role, message.get('content'))
         entry = dict(
             version=LAYERED_VERSION, kind='layered-handoff',
             trajectory_id=trajectory_id, from_role=from_role, to_role=to_role,
+            direction=direction, handoff_kind='gap' if gap is not None else 'forward',
             role=from_role, role_name=profile['name'], layer_index=profile['layer_index'],
             from_invocation_id=message.get('invocation_id'), node_id=node_id,
             message_digest=digest(message['content']),
             session_policy='runtime-structured-message', training_eligible=False,
         )
+        if gap is not None:
+            entry['gap'] = gap
         public(entry)
         if self.store is not None:
             record_id = 'layered-handoff:' + digest([trajectory_id, from_role, to_role, entry['message_digest']])
             self.store.append('raw', record_id, entry)
         self.handoffs.append(copy.deepcopy(entry))
+        return copy.deepcopy(entry)
+
+    def record_verification(self, result):
+        """Append a sanitized L3 verification result; never formal training evidence."""
+        entry = copy.deepcopy(result)
+        if entry.get('training_eligible') is True:
+            raise ValueError('training_eligible must remain False')
+        entry['training_eligible'] = False
+        entry.setdefault('version', LAYERED_VERSION)
+        entry.setdefault('kind', 'layered-verification-result')
+        entry.setdefault('role', 'L3')
+        profile = role_definition(entry['role'])
+        entry.setdefault('role_name', profile['name'])
+        entry.setdefault('layer_index', profile['layer_index'])
+        public(entry)
+        if self.store is not None:
+            identity = [entry.get('trajectory_id'), entry.get('attempt_id'), entry.get('patch_digest'),
+                        entry.get('status'), entry.get('stage'), entry.get('error_code'),
+                        entry.get('test_result')]
+            record_id = 'layered-verification:' + digest(identity)
+            self.store.append('raw', record_id, entry)
+        self.verifications.append(copy.deepcopy(entry))
         return copy.deepcopy(entry)
 
 
@@ -1212,8 +1347,468 @@ class StatelessRoleInvoker:
             raise
 
 
+# ---------------------------------------------------------------------------
+# L3 snapshot matching, temporary-copy application and fixture verification
+
+
+class PatchVerificationError(ValueError):
+    """A proposed L3 edit does not match the snapshot or cannot be applied."""
+
+    def __init__(self, code, reason, *, stage='patch-match', **details):
+        self.code = code
+        self.stage = stage
+        self.details = dict(details)
+        super().__init__(reason)
+
+
+class L3PatchSnapshot:
+    """Bounded immutable text snapshot with a deterministic base hash.
+
+    The base hash is ``digest({relative_path: exact_text})``. Reading from a
+    directory reuses the bounded, sensitive-path-skipping ReadOnlyRepoSnapshot;
+    no original repository file is ever modified by this module.
+    """
+
+    def __init__(self, source, *, limits=None):
+        self.limits = resolve_limits(limits)
+        if isinstance(source, L3PatchSnapshot):
+            files = copy.deepcopy(dict(source.files))
+        elif isinstance(source, ReadOnlyRepoSnapshot):
+            files = copy.deepcopy(source.files)
+        elif isinstance(source, Mapping):
+            files = dict(ReadOnlyRepoSnapshot(source, limits=self.limits).files)
+        elif isinstance(source, os.PathLike):
+            files = dict(ReadOnlyRepoSnapshot(Path(source), limits=self.limits).files)
+        else:
+            raise TypeError('L3 patch snapshot requires a mapping, ReadOnlyRepoSnapshot or PathLike')
+        self.base_hash = digest(files)
+        self.files = MappingProxyType(files)
+
+    def as_dict(self):
+        return copy.deepcopy(dict(self.files))
+
+
+class IndependentTestRunner:
+    """Fixture-level independent test execution interface.
+
+    Callers must explicitly inject an implementation. The runner receives only
+    a private temporary copy and sanitized context. This harness never starts a
+    shell, network client or original-repository write. Fixture cases are
+    trusted operator-provided callables, so this is explicit fixture isolation,
+    not an OS sandbox.
+    """
+
+    mode = 'offline-fixture'
+    isolation_boundary = 'temporary-copy-only; operator-injected fixture tests; not an OS sandbox'
+    network_enabled = False
+    os_sandbox = False
+
+    def run(self, root, *, context):
+        raise NotImplementedError
+
+
+class FixtureTestRunner(IndependentTestRunner):
+    """Offline fixture runner: named operator checks over a temporary copy."""
+
+    def __init__(self, cases, *, name='fixture-tests', limits=None):
+        self.limits = resolve_limits(limits)
+        self.name = str(name)
+        if isinstance(cases, Mapping):
+            rows = list(cases.items())
+        else:
+            rows = list(cases)
+        if len(rows) > self.limits['max_array_items']:
+            raise ValueError('too many fixture test cases')
+        normalized = []
+        for row in rows:
+            if isinstance(row, Mapping):
+                case_name, check = row.get('name'), row.get('check')
+            else:
+                try:
+                    case_name, check = row
+                except (TypeError, ValueError) as error:
+                    raise ValueError('fixture case must be a (name, callable) pair') from error
+            if not isinstance(case_name, str) or not case_name.strip():
+                raise ValueError('fixture case name must be nonempty text')
+            if not callable(check):
+                raise ValueError('fixture case check must be callable')
+            normalized.append((case_name, check))
+        self.cases = tuple(normalized)
+
+    def run(self, root, *, context=None):
+        root = Path(root)
+        context = copy.deepcopy(context or {})
+        results = []
+        for case_name, check in self.cases:
+            entry = dict(name=case_name)
+            try:
+                observed = check(root, copy.deepcopy(context))
+                if isinstance(observed, bool):
+                    status = 'PASS' if observed else 'FAIL'
+                elif isinstance(observed, Mapping):
+                    status = str(observed.get('status', 'UNKNOWN')).upper()
+                    if status not in {'PASS', 'FAIL', 'UNKNOWN'}:
+                        status = 'UNKNOWN'
+                        entry['reason'] = 'fixture returned an unsupported status'
+                    elif observed.get('reason') is not None:
+                        entry['reason'] = _sanitized_reason(observed.get('reason'), self.limits)
+                else:
+                    status = 'UNKNOWN'
+                    entry['reason'] = 'fixture must return bool or mapping'
+            except Exception as error:
+                status = 'FAIL'
+                detail = failure(error, 'layered.l3.fixture', 'TEST_ERROR')
+                entry['reason'] = _sanitized_reason(detail['reason'], self.limits)
+                entry['error_type'] = detail['error_type']
+            entry['status'] = status
+            results.append(entry)
+        if any(row['status'] == 'FAIL' for row in results):
+            status = 'FAIL'
+        elif not results or any(row['status'] == 'UNKNOWN' for row in results):
+            status = 'UNKNOWN'
+        else:
+            status = 'PASS'
+        payload = dict(
+            kind='l3_fixture_test_result', mode=self.mode, name=self.name, status=status,
+            cases=results, isolation_boundary=self.isolation_boundary,
+            network_enabled=False, os_sandbox=False, training_eligible=False,
+        )
+        public(payload)
+        return copy.deepcopy(payload)
+
+
+def _sanitized_reason(value, limits):
+    text = str(value).strip() if value is not None else ''
+    if not text:
+        text = 'unspecified'
+    try:
+        safe(text)
+    except ValueError:
+        text = 'sensitive diagnostic withheld'
+    return text[:limits['max_text_chars']]
+
+
+def _line_selection(text, start_line, end_line):
+    raw = text.splitlines(keepends=True)
+    if start_line < 1 or end_line < start_line or end_line > len(raw):
+        raise PatchVerificationError(
+            'LINE_RANGE_OUT_OF_BOUNDS', 'line range lies outside the snapshot file',
+            details=dict(start_line=start_line, end_line=end_line, available_lines=len(raw)))
+    selected_raw = ''.join(raw[start_line - 1:end_line])
+    if selected_raw.endswith('\r\n'):
+        body, terminator = selected_raw[:-2], '\r\n'
+    elif selected_raw.endswith('\n'):
+        body, terminator = selected_raw[:-1], '\n'
+    elif selected_raw.endswith('\r'):
+        body, terminator = selected_raw[:-1], '\r'
+    else:
+        body, terminator = selected_raw, ''
+    return raw, body, terminator
+
+
+def _patched_l3_text(snapshot, edit):
+    path = edit['path']
+    if path not in snapshot.files:
+        raise PatchVerificationError('FILE_NOT_IN_SNAPSHOT', 'target path is absent from the base snapshot',
+                                     details=dict(path=path))
+    text = snapshot.files[path]
+    start, end = edit['start_line'], edit['end_line']
+    raw, selected_body, terminator = _line_selection(text, start, end)
+    prefix_file = ''.join(raw[:start - 1])
+    suffix_file = ''.join(raw[end:])
+    if edit['mode'] == 'patch':
+        if edit['original'] != selected_body:
+            raise PatchVerificationError(
+                'ORIGINAL_MISMATCH',
+                'patch original text does not exactly match the selected snapshot lines',
+                details=dict(path=path, start_line=start, end_line=end,
+                             expected_digest=digest(edit['original']),
+                             actual_digest=digest(selected_body)))
+        new_body = edit['replacement']
+    else:
+        prefix = edit['prefix']
+        suffix = edit['suffix']
+        if (len(prefix) + len(suffix) > len(selected_body)
+                or not selected_body.startswith(prefix) or not selected_body.endswith(suffix)):
+            raise PatchVerificationError(
+                'FIM_CONTEXT_MISMATCH',
+                'FIM prefix/suffix do not exactly anchor the selected snapshot lines',
+                details=dict(path=path, start_line=start, end_line=end,
+                             actual_digest=digest(selected_body)))
+        new_body = prefix + edit['replacement'] + suffix
+    return prefix_file + new_body + (terminator if new_body else '') + suffix_file
+
+
+def _materialize_snapshot(files, root, limits):
+    for rel in sorted(files):
+        _safe_path(rel, limits, 'L3')
+        destination = root / rel
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_bytes(files[rel].encode('utf-8'))
+
+
+def _atomic_write_bytes(path, content):
+    temporary = path.with_name('.' + path.name + '.' + uuid.uuid4().hex + '.tmp')
+    try:
+        with temporary.open('wb') as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _normalize_runner_result(value, limits):
+    if not isinstance(value, Mapping):
+        return dict(status='UNKNOWN', cases=[], reason='test runner must return a mapping')
+    raw_status = value.get('status')
+    status = str(raw_status).upper() if isinstance(raw_status, str) else 'UNKNOWN'
+    reason = ''
+    if status not in {'PASS', 'FAIL', 'UNKNOWN'}:
+        status = 'UNKNOWN'
+        reason = 'test runner returned an unsupported status'
+    elif value.get('reason') is not None:
+        reason = _sanitized_reason(value.get('reason'), limits)
+    rows = value.get('cases') if isinstance(value.get('cases'), list) else []
+    cases = []
+    for row in rows[:limits['max_array_items']]:
+        if not isinstance(row, Mapping):
+            continue
+        case_status = str(row.get('status', 'UNKNOWN')).upper()
+        if case_status not in {'PASS', 'FAIL', 'UNKNOWN'}:
+            case_status = 'UNKNOWN'
+        case = dict(name=_sanitized_reason(row.get('name') or 'unnamed', limits), status=case_status)
+        if row.get('reason') is not None:
+            case['reason'] = _sanitized_reason(row.get('reason'), limits)
+        if row.get('error_type') is not None:
+            case['error_type'] = _sanitized_reason(row.get('error_type'), limits)
+        cases.append(case)
+    return dict(status=status, cases=cases, reason=reason or None)
+
+
+class L3PatchVerifier:
+    """Match, atomically apply and independently fixture-test an L3 edit.
+
+    No test verdict is inferred from JSON validity. A patch must match the
+    snapshot base hash when supplied, match the exact original/context text,
+    apply atomically inside a private temporary copy, and receive a PASS from
+    an explicitly injected fixture-level test runner. Any rejection, failure or
+    UNKNOWN produces an upward L3 gap message for L2.
+    """
+
+    def __init__(self, snapshot, *, limits=None):
+        self.limits = resolve_limits(limits)
+        self.snapshot = L3PatchSnapshot(snapshot, limits=self.limits)
+
+    def _wrap_gap(self, content, *, trajectory_id, attempt_id):
+        envelope = dict(
+            version=LAYERED_VERSION, kind='layered_role_message',
+            role='L3', role_name=role_definition('L3')['name'], layer_index=3,
+            node_id=content['target'], invocation_id=attempt_id, trajectory_id=trajectory_id,
+            content=copy.deepcopy(content), adaptation={'applied': [], 'semantic_repairs': False},
+            transport='runtime-verification', training_eligible=False,
+        )
+        public(envelope)
+        return envelope
+
+    def _upward_gap(self, *, target, status, category, description, missing,
+                    trajectory_id, attempt_id):
+        if not isinstance(target, str) or not target:
+            return None
+        content = {
+            'kind': 'l3_need_context', 'target': target,
+            'status': 'UNKNOWN' if status == 'UNKNOWN' else 'NEED_CONTEXT',
+            'gap': {
+                'category': category,
+                'description': _sanitized_reason(description, self.limits),
+                'missing': [_sanitized_reason(item, self.limits) for item in missing
+                            if isinstance(item, str) and item.strip()][:self.limits['max_array_items']],
+                'needed_from': 'L2',
+            },
+        }
+        validate_role_output('L3', content, limits=self.limits)
+        return self._wrap_gap(content, trajectory_id=trajectory_id, attempt_id=attempt_id)
+
+    def _result(self, *, target, edit, status, stage, reason, error_code=None,
+                test_result=None, upward_message=None, trajectory_id=None, attempt_id=None):
+        accepted = status == 'PASS'
+        reason = _sanitized_reason(reason, self.limits)
+        result = dict(
+            version=LAYERED_VERSION, kind='layered-verification-result',
+            trajectory_id=trajectory_id, attempt_id=attempt_id,
+            role='L3', role_name=role_definition('L3')['name'], layer_index=3,
+            target=target, status=status, accepted=accepted, rejected=not accepted,
+            stage=stage, reason=reason, error_code=error_code,
+            snapshot_digest=self.snapshot.base_hash, patch_digest=_digest_or_none(edit),
+            isolation=dict(
+                mode='offline-fixture', boundary='temporary-copy-only',
+                original_snapshot_mutated=False, original_workspace_mutated=False,
+                network_enabled=False, os_sandbox=False, formal_evidence=False,
+            ),
+            test_result=copy.deepcopy(test_result),
+            feedback=([] if accepted else [dict(code=error_code or 'VERIFICATION_FAILED', message=reason)]),
+            upward_message=copy.deepcopy(upward_message), training_eligible=False,
+        )
+        public(result)
+        return result
+
+    def verify(self, edit, *, projection=None, base_hash=None, test_runner=None,
+               trajectory_id=None, attempt_id=None):
+        trajectory_id = trajectory_id or ('trajectory-' + uuid.uuid4().hex)
+        attempt_id = attempt_id or ('verify-' + uuid.uuid4().hex)
+        target = projection.get('node_id') if isinstance(projection, dict) else None
+        if target is None and isinstance(edit, dict) and isinstance(edit.get('target'), str):
+            target = edit['target']
+        try:
+            validate_role_output('L3', edit, projection=projection, limits=self.limits)
+        except Exception as error:
+            detail = failure(error, 'layered.l3.verify', 'SCHEMA_ERROR')
+            reason = detail['reason']
+            upward = self._upward_gap(
+                target=target, status='NEED_CONTEXT', category='IMPLEMENTATION',
+                description='L3 output is not a valid bounded local edit: ' + reason,
+                missing=['valid L3 local edit matching response_schema'],
+                trajectory_id=trajectory_id, attempt_id=attempt_id)
+            return self._result(
+                target=target, edit=edit, status='FAIL', stage='input', reason=reason,
+                error_code='INVALID_L3_OUTPUT', upward_message=upward,
+                trajectory_id=trajectory_id, attempt_id=attempt_id)
+
+        target = edit['target']
+        if is_gap_output('L3', edit):
+            reason = 'L3 output is an explicit gap, not an executable patch: ' + edit['gap']['description']
+            upward = self._wrap_gap(edit, trajectory_id=trajectory_id, attempt_id=attempt_id)
+            return self._result(
+                target=target, edit=edit, status='UNKNOWN', stage='input', reason=reason,
+                error_code='L3_GAP_NOT_IMPLEMENTATION', upward_message=upward,
+                trajectory_id=trajectory_id, attempt_id=attempt_id)
+
+        expected_base = base_hash
+        if expected_base is None and isinstance(projection, dict):
+            expected_base = projection.get('base_hash')
+        if expected_base is not None and expected_base != self.snapshot.base_hash:
+            reason = 'L3 edit base hash does not match the verification snapshot base hash'
+            upward = self._upward_gap(
+                target=target, status='NEED_CONTEXT', category='IMPLEMENTATION',
+                description=reason, missing=['patch matched to base hash ' + self.snapshot.base_hash],
+                trajectory_id=trajectory_id, attempt_id=attempt_id)
+            return self._result(
+                target=target, edit=edit, status='FAIL', stage='snapshot-match', reason=reason,
+                error_code='BASE_HASH_MISMATCH', upward_message=upward,
+                trajectory_id=trajectory_id, attempt_id=attempt_id)
+        if edit.get('base_hash') is not None and edit['base_hash'] != self.snapshot.base_hash:
+            reason = 'L3 edit base hash does not match the verification snapshot base hash'
+            upward = self._upward_gap(
+                target=target, status='NEED_CONTEXT', category='IMPLEMENTATION',
+                description=reason, missing=['patch matched to base hash ' + self.snapshot.base_hash],
+                trajectory_id=trajectory_id, attempt_id=attempt_id)
+            return self._result(
+                target=target, edit=edit, status='FAIL', stage='snapshot-match', reason=reason,
+                error_code='BASE_HASH_MISMATCH', upward_message=upward,
+                trajectory_id=trajectory_id, attempt_id=attempt_id)
+
+        try:
+            patched = _patched_l3_text(self.snapshot, edit)
+        except PatchVerificationError as error:
+            reason = _sanitized_reason(error, self.limits)
+            upward = self._upward_gap(
+                target=target, status='NEED_CONTEXT', category='IMPLEMENTATION',
+                description=reason,
+                missing=[f'exact snapshot match for {edit["path"]} lines {edit["start_line"]}-{edit["end_line"]}'],
+                trajectory_id=trajectory_id, attempt_id=attempt_id)
+            return self._result(
+                target=target, edit=edit, status='FAIL', stage=error.stage, reason=reason,
+                error_code=error.code, upward_message=upward,
+                trajectory_id=trajectory_id, attempt_id=attempt_id)
+
+        context = dict(
+            node_id=target, path=edit['path'], start_line=edit['start_line'],
+            end_line=edit['end_line'], mode=edit['mode'],
+            base_hash=self.snapshot.base_hash, patch_digest=digest(edit),
+            isolation_mode='offline-fixture', training_eligible=False,
+        )
+        try:
+            with tempfile.TemporaryDirectory(prefix='minari-l3-verify-') as directory:
+                temp_root = Path(directory)
+                _materialize_snapshot(self.snapshot.files, temp_root, self.limits)
+                destination = temp_root / edit['path']
+                _atomic_write_bytes(destination, patched.encode('utf-8'))
+                if test_runner is None:
+                    reason = 'patch matched and applied to a temporary copy, but no independent fixture test runner was supplied'
+                    upward = self._upward_gap(
+                        target=target, status='UNKNOWN', category='VERIFICATION',
+                        description=reason, missing=['independent fixture test runner'],
+                        trajectory_id=trajectory_id, attempt_id=attempt_id)
+                    return self._result(
+                        target=target, edit=edit, status='UNKNOWN', stage='test', reason=reason,
+                        error_code='NO_TEST_RUNNER', upward_message=upward,
+                        trajectory_id=trajectory_id, attempt_id=attempt_id)
+                try:
+                    runner_method = getattr(test_runner, 'run', None)
+                    if callable(runner_method):
+                        raw_test_result = runner_method(temp_root, context=copy.deepcopy(context))
+                    elif callable(test_runner):
+                        raw_test_result = test_runner(temp_root, copy.deepcopy(context))
+                    else:
+                        raise TypeError('test_runner must provide run(root, context=...) or be callable')
+                except Exception as error:
+                    detail = failure(error, 'layered.l3.test', 'INFRASTRUCTURE_ERROR')
+                    reason = 'independent fixture test runner failed: ' + detail['reason']
+                    upward = self._upward_gap(
+                        target=target, status='UNKNOWN', category='VERIFICATION',
+                        description=reason, missing=['working independent fixture test runner'],
+                        trajectory_id=trajectory_id, attempt_id=attempt_id)
+                    return self._result(
+                        target=target, edit=edit, status='UNKNOWN', stage='test', reason=reason,
+                        error_code='TEST_RUNNER_ERROR', upward_message=upward,
+                        trajectory_id=trajectory_id, attempt_id=attempt_id)
+        except Exception as error:
+            detail = failure(error, 'layered.l3.apply', 'INFRASTRUCTURE_ERROR')
+            reason = 'temporary copy or atomic patch application failed: ' + detail['reason']
+            upward = self._upward_gap(
+                target=target, status='UNKNOWN', category='VERIFICATION',
+                description=reason, missing=['writable temporary snapshot copy'],
+                trajectory_id=trajectory_id, attempt_id=attempt_id)
+            return self._result(
+                target=target, edit=edit, status='UNKNOWN', stage='apply', reason=reason,
+                error_code='TEMP_APPLY_FAILED', upward_message=upward,
+                trajectory_id=trajectory_id, attempt_id=attempt_id)
+
+        test_result = _normalize_runner_result(raw_test_result, self.limits)
+        if test_result['status'] == 'PASS':
+            return self._result(
+                target=target, edit=edit, status='PASS', stage='test',
+                reason='patch matched, applied atomically to a temporary copy, and passed independent fixture tests',
+                test_result=test_result, trajectory_id=trajectory_id, attempt_id=attempt_id)
+        failed_cases = [row['name'] for row in test_result['cases'] if row['status'] != 'PASS']
+        if test_result['status'] == 'FAIL':
+            reason = 'independent fixture tests failed'
+            if failed_cases:
+                reason += ': ' + ', '.join(failed_cases)
+            error_code = 'TEST_FAILED'
+            upward = self._upward_gap(
+                target=target, status='NEED_CONTEXT', category='VERIFICATION',
+                description=reason,
+                missing=['implementation satisfying independent fixture tests'],
+                trajectory_id=trajectory_id, attempt_id=attempt_id)
+            return self._result(
+                target=target, edit=edit, status='FAIL', stage='test', reason=reason,
+                error_code=error_code, test_result=test_result, upward_message=upward,
+                trajectory_id=trajectory_id, attempt_id=attempt_id)
+        reason = test_result.get('reason') or 'independent fixture tests reported UNKNOWN'
+        upward = self._upward_gap(
+            target=target, status='UNKNOWN', category='VERIFICATION',
+            description=reason, missing=['conclusive independent fixture test result'],
+            trajectory_id=trajectory_id, attempt_id=attempt_id)
+        return self._result(
+            target=target, edit=edit, status='UNKNOWN', stage='test', reason=reason,
+            error_code='TEST_UNKNOWN', test_result=test_result, upward_message=upward,
+            trajectory_id=trajectory_id, attempt_id=attempt_id)
+
+
 class LayeredRuntime:
-    """Offline coordinator: stateless invocations + Runtime-owned structured handoffs."""
+    """Offline coordinator: stateless invocations + bidirectional structured handoffs."""
 
     def __init__(self, producer, *, store=None, template_dir=None, role_templates=None,
                  limits=None, repo=None):
@@ -1238,7 +1833,20 @@ class LayeredRuntime:
             raise ValueError('training_eligible must always be False')
         if (origin, to_role) not in ALLOWED_HANDOFFS:
             raise PermissionError('role handoff is not allowed: ' + str(origin) + ' -> ' + str(to_role))
-        validate_role_output(origin, message.get('content'), limits=self.limits)
+        content = validate_role_output(origin, message.get('content'), limits=self.limits)
+        direction = 'upward' if (origin, to_role) in UPWARD_HANDOFFS else 'downward'
+        if direction == 'downward':
+            if origin == 'L0' and content.get('kind') != 'l0_handoff':
+                raise ValueError('L0 interaction/tool outputs are terminal; only l0_handoff may enter L1')
+            if origin in ('L2', 'L3') and is_gap_output(origin, content):
+                raise ValueError('an information gap must be routed upward, not forced into the next professional layer')
+        else:
+            if origin == 'L3' and content.get('kind') != 'l3_need_context':
+                raise ValueError('L3 upward handoff requires l3_need_context')
+            if origin == 'L2' and content.get('kind') != 'l2_need_context':
+                raise ValueError('L2 upward handoff requires l2_need_context')
+            if origin == 'L1' and not any(row.get('blocking') is True for row in content.get('holes', [])):
+                raise ValueError('L1 upward handoff requires at least one blocking hole for external information')
         if not isinstance(local_projection, dict):
             raise ValueError('local_projection must be an object')
         forbidden = {'upstream', 'history', 'messages', 'conversation', 'conversation_history',
@@ -1248,12 +1856,61 @@ class LayeredRuntime:
             raise ValueError('Runtime owns structured handoff fields; remove: ' + ', '.join(leaked))
         projection = copy.deepcopy(local_projection)
         projection.setdefault('node_id', message.get('node_id'))
-        projection['upstream'] = dict(from_role=origin, message=copy.deepcopy(message['content']))
+        if projection.get('node_id') != message.get('node_id'):
+            raise ValueError('handoff node_id differs from the structured message node_id')
+        projection['upstream'] = dict(from_role=origin, message=copy.deepcopy(content))
         validate_role_projection(to_role, projection, limits=self.limits)
         trajectory_id = trajectory_id or message.get('trajectory_id') or ('trajectory-' + uuid.uuid4().hex)
         self.trajectory.record_handoff(trajectory_id=trajectory_id, from_role=origin, to_role=to_role,
                                        message=message, node_id=projection['node_id'])
         return projection
+
+    def _default_upward_projection(self, message, to_role):
+        origin, content = message['role'], message['content']
+        target = content.get('target') or message.get('node_id')
+        if not isinstance(target, str) or not target:
+            raise ValueError('upward message lacks a node target')
+        gap = _handoff_gap_metadata(origin, content) or {}
+        description = _sanitized_reason(gap.get('description') or 'upstream feedback requires revision', self.limits)
+        if to_role == 'L0':
+            return dict(node_id=target, request=description,
+                        constraints=['read-only', 'resolve upstream L1 blocking information only'])
+        if to_role == 'L1':
+            return dict(node_id=target, task=description, context=description)
+        if to_role in ('L2', 'L3'):
+            return dict(node_id=target, task=description)
+        raise ValueError('unsupported upward target: ' + str(to_role))
+
+    def route_upward(self, message, *, local_projection=None, trajectory_id=None, feedback=None):
+        """Route a validated L1/L2/L3 gap message one layer upward and record it."""
+        if not isinstance(message, dict) or message.get('kind') != 'layered_role_message':
+            raise ValueError('upward routing requires a layered_role_message envelope')
+        origin = message.get('role')
+        if origin not in UPWARD_TARGETS:
+            raise PermissionError('only L1, L2 or L3 may route a gap upward: ' + str(origin))
+        to_role = UPWARD_TARGETS[origin]
+        if local_projection is None:
+            local_projection = self._default_upward_projection(message, to_role)
+        else:
+            if not isinstance(local_projection, dict):
+                raise ValueError('local_projection must be an object')
+            local_projection = copy.deepcopy(local_projection)
+        if feedback:
+            if to_role not in ('L2', 'L3'):
+                raise ValueError('structured feedback arrays are only accepted by L2/L3 projections')
+            if not isinstance(feedback, list):
+                raise ValueError('feedback must be a list of {code, message} objects')
+            existing = list(local_projection.get('feedback') or [])
+            known = {canonical(row) for row in existing}
+            for row in feedback:
+                marker = canonical(row)
+                if marker not in known:
+                    existing.append(copy.deepcopy(row))
+                    known.add(marker)
+            if len(existing) > self.limits['max_array_items']:
+                raise LayeredSchemaError(to_role, 'feedback exceeds max_array_items')
+            local_projection['feedback'] = existing
+        return self.handoff(message, to_role, local_projection=local_projection, trajectory_id=trajectory_id)
 
     def call_l0_tool(self, message):
         if not isinstance(message, dict) or message.get('role') != 'L0':
@@ -1265,3 +1922,57 @@ class LayeredRuntime:
         if content.get('kind') != 'l0_tool_call':
             raise ValueError('L0 message is not an l0_tool_call')
         return self.l0_tools.call(content['tool'], content['arguments'])
+
+    def verify_l3(self, message, snapshot, *, test_runner=None, base_hash=None,
+                  projection=None, trajectory_id=None, attempt_id=None):
+        """Verify one L3 envelope in a temporary copy and record the result."""
+        if not isinstance(message, dict) or message.get('kind') != 'layered_role_message':
+            raise ValueError('L3 verification requires a layered_role_message envelope')
+        if message.get('role') != 'L3':
+            raise PermissionError('only L3 implementation output may enter L3 verification')
+        if message.get('training_eligible') is not False:
+            raise ValueError('training_eligible must always be False')
+        public(message)
+        trajectory_id = trajectory_id or message.get('trajectory_id') or ('trajectory-' + uuid.uuid4().hex)
+        attempt_id = attempt_id or ('verify-' + (message.get('invocation_id') or uuid.uuid4().hex))
+        verifier = L3PatchVerifier(snapshot, limits=self.limits)
+        result = verifier.verify(
+            message.get('content'), projection=projection, base_hash=base_hash,
+            test_runner=test_runner, trajectory_id=trajectory_id, attempt_id=attempt_id)
+        return self.trajectory.record_verification(result)
+
+    def return_verification_to_l2(self, verification, *, local_projection=None, trajectory_id=None):
+        """Return a non-PASS verification result to L2 as an upward L3 gap + feedback."""
+        if not isinstance(verification, dict) or verification.get('kind') != 'layered-verification-result':
+            raise ValueError('requires a layered-verification-result record')
+        if verification.get('training_eligible') is not False:
+            raise ValueError('training_eligible must always be False')
+        if verification.get('status') == 'PASS':
+            return None
+        upward = verification.get('upward_message')
+        if not isinstance(upward, dict):
+            raise ValueError('failed L3 verification lacks an upward gap message')
+        if local_projection is None:
+            target = verification.get('target') or upward.get('node_id')
+            if not isinstance(target, str) or not target:
+                raise ValueError('verification result lacks a node target')
+            local_projection = dict(node_id=target,
+                                    task='Resolve L3 verification gap: ' + verification.get('reason', 'unspecified'))
+        return self.route_upward(
+            upward, local_projection=local_projection,
+            trajectory_id=trajectory_id or verification.get('trajectory_id'),
+            feedback=verification.get('feedback') or [])
+
+    def verify_and_return_l3(self, message, snapshot, *, test_runner=None, base_hash=None,
+                             projection=None, local_projection=None, trajectory_id=None,
+                             attempt_id=None):
+        """Convenience flow: verify L3, and on non-PASS return the gap to L2."""
+        verification = self.verify_l3(
+            message, snapshot, test_runner=test_runner, base_hash=base_hash,
+            projection=projection, trajectory_id=trajectory_id, attempt_id=attempt_id)
+        l2_projection = None
+        if verification['status'] != 'PASS':
+            l2_projection = self.return_verification_to_l2(
+                verification, local_projection=local_projection,
+                trajectory_id=verification.get('trajectory_id'))
+        return dict(verification=verification, l2_projection=l2_projection)
