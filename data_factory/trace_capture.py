@@ -115,6 +115,8 @@ _EXACT_RECORD_CATEGORIES = {
     "teacher-tool-observation": "teacher-tool-observation",
     "teacher-model-settlement": "teacher-model-settlement",
     "teacher-model-error": "teacher-model-error",
+    "repair-attempt": "repair-attempt",
+    "repair-result": "repair-result",
 }
 
 _UNREADABLE = object()
@@ -891,6 +893,8 @@ def verify_trace_completeness(store: Any, *, run_id: str) -> dict:
         "teacher-tool-observation": 0,
         "teacher-model-settlement": 0,
         "teacher-model-error": 0,
+        "repair-attempt": 0,
+        "repair-result": 0,
     }
     unattributable = {category: 0 for category in counts}
 

@@ -113,6 +113,20 @@ class RepairQueue:
         return self._append(item_id, 'STATIC_OBSERVATION', operation_id,
                             dict(observation_ref=self.store.artifact(observation), independent_evidence=False))
 
+    def add_repair_event(self, item_id, event_type, *, operation_id, payload):
+        """Append an immutable attempt/result/blocked event to one queued item.
+
+        These events are audit-only: they never submit a Workspace action,
+        create independent verification evidence, or resolve the queue item.
+        """
+        if event_type not in {'REPAIR_ATTEMPT', 'REPAIR_RESULT', 'BLOCKED'}:
+            raise ValueError('unknown repair event type')
+        if not isinstance(payload, dict):
+            raise ValueError('repair event payload must be an object')
+        self.item(item_id)
+        public(payload)
+        return self._append(item_id, event_type, operation_id, copy.deepcopy(payload))
+
     def _record(self, record_id):
         record = self.store.get('workspace_events', record_id)
         if record is None or record.get('sha256') != digest({k: v for k, v in record.items() if k != 'sha256'}):

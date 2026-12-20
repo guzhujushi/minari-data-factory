@@ -2,6 +2,7 @@
 
 All response modes use the same local JSON Schema. Credentials stay in memory.
 """
+import copy
 import os
 import time
 import threading
@@ -11,13 +12,15 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import httpx
+from jsonschema import Draft202012Validator
 
 from .schema import canonical, digest, parse, prompt, schema, validate
+from .repair_json import adapt_mechanical_json
 from ..trace_capture import TraceScanError, redact_payload
 from .teacher_input import validate_live_teacher_input
 
 MODES = ("json_schema", "function", "json")
-ACTION_TASKS = {"reasoning_action", "workspace_action_v012", "protocol_action_v012", "teacher_exploration_v012"}
+ACTION_TASKS = {"reasoning_action", "workspace_action_v012", "protocol_action_v012", "teacher_exploration_v012", "repair_candidate_v013"}
 
 
 class ClientError(RuntimeError):
@@ -32,8 +35,11 @@ class ClientError(RuntimeError):
 
 
 class Client:
-    def __init__(self, config, store, *, transport=None, sleep=time.sleep):
+    def __init__(self, config, store, *, transport=None, sleep=time.sleep, ledger_kind='original'):
+        if ledger_kind not in {'original', 'repair'}:
+            raise ValueError('ledger kind must be original or repair')
         self.config, self.store, self.transport, self.sleep = config, store, transport, sleep
+        self.ledger_kind = ledger_kind
         self.local_lock = threading.Lock()
 
     @contextlib.contextmanager
@@ -56,7 +62,8 @@ class Client:
                 handle.flush()
                 fcntl.flock(handle, fcntl.LOCK_UN)
 
-    def request(self, route, task, visible, *, sample_id, dry_run=False, seed=None, tool_definitions=None):
+    def request(self, route, task, visible, *, sample_id, dry_run=False, seed=None, tool_definitions=None,
+                response_schema=None):
         if not isinstance(sample_id, str) or not sample_id:
             raise ClientError("independent sample ID required")
         if task == "reasoning_action":
@@ -66,13 +73,23 @@ class Client:
             from .teacher_input import _contains_evaluator_fields
             if _contains_evaluator_fields(visible):
                 raise ClientError("evaluator fields present in live workspace input")
-        if task in {"protocol_action_v012", "teacher_exploration_v012"}:
+        if task in {"protocol_action_v012", "teacher_exploration_v012", "repair_candidate_v013"}:
             from .teacher_input import _contains_evaluator_fields
             if _contains_evaluator_fields(visible):
                 raise ClientError("evaluator fields present in live protocol input")
         provider_id = self.config["routing"][route]
         provider = self.config["providers"][provider_id]
-        spec = schema(task)
+        if task == 'repair_candidate_v013':
+            if not isinstance(response_schema, dict):
+                raise ClientError('repair response schema required')
+            try:
+                Draft202012Validator.check_schema(response_schema)
+                canonical(response_schema)
+            except Exception:
+                raise ClientError('invalid repair response schema') from None
+            spec = copy.deepcopy(response_schema)
+        else:
+            spec = schema(task)
         if task == 'teacher_exploration_v012':
             from ..teacher_schema import exploration_schema
             from ..teacher_candidates import available_candidate_ids, CANDIDATE_REFERENCE_GUIDANCE
@@ -156,11 +173,12 @@ class Client:
                     if spent + cost > self.config.get("max_paid_budget", 0):
                         raise ClientError("paid budget exhausted")
                     attempt_number = db.execute(
-                        "INSERT INTO ledger(endpoint,cost) VALUES(?,?)", (digest(endpoint), cost)).lastrowid
+                        "INSERT INTO ledger(endpoint,cost,kind) VALUES(?,?,?)",
+                        (digest(endpoint), cost, self.ledger_kind)).lastrowid
                 body = {"model": model, "messages": [{"role": "system", "content": system},
                                                       {"role": "user", "content": canonical(visible)}],
                         "temperature": provider.get("temperature", 0), "stream": False}
-                if task == 'teacher_exploration_v012':
+                if task in {'teacher_exploration_v012', 'repair_candidate_v013'}:
                     body['max_tokens'] = provider.get('max_output_tokens', 4096)
                 if seed is not None:
                     body["seed"] = seed
@@ -210,13 +228,19 @@ class Client:
                     elapsed = time.monotonic() - started
                 except httpx.TransportError:
                     attempts.append({"mode": mode, "status": "TIMEOUT"})
-                    self.store.append("raw", attempt_id, {"request": signature, "attempt": attempts[-1]})
+                    attempt_record = {"request": signature, "attempt": attempts[-1]}
+                    if task == 'repair_candidate_v013':
+                        attempt_record["training_eligible"] = False
+                    self.store.append("raw", attempt_id, attempt_record)
                     if retry == self.config.get("max_retries", 2):
                         raise ClientError("request timeout") from None
                     self.sleep(min(2 ** retry, 30))
                     continue
                 attempts.append({"mode": mode, "status": response.status_code, "seconds": elapsed})
-                self.store.append("raw", attempt_id, {"request": signature, "attempt": attempts[-1]})
+                attempt_record = {"request": signature, "attempt": attempts[-1]}
+                if task == 'repair_candidate_v013':
+                    attempt_record["training_eligible"] = False
+                self.store.append("raw", attempt_id, attempt_record)
                 if response.status_code in (400, 404, 422) and requested_mode == "auto" and mode != modes[-1]:
                     break
                 if response.status_code in (429, 500, 502, 503, 504):
@@ -236,6 +260,24 @@ class Client:
                     choice = raw["choices"][0]
                     message = choice["message"]
                     public = {key: message[key] for key in ('content', 'refusal') if key in message}
+                    if task == 'repair_candidate_v013':
+                        for field in ('content', 'refusal'):
+                            if isinstance(public.get(field), str):
+                                try:
+                                    # Redact parsed JSON so a credential-shaped
+                                    # value cannot corrupt surrounding JSON syntax.
+                                    try:
+                                        parsed_value = adapt_mechanical_json(public[field])['value']
+                                        redacted_value, text_redactions, text_replay_exact = redact_payload(parsed_value)
+                                        public[field] = canonical(redacted_value)
+                                    except (ValueError, TypeError):
+                                        redacted_text, text_redactions, text_replay_exact = redact_payload(public[field])
+                                        public[field] = redacted_text
+                                    public[field + '_redactions'] = text_redactions
+                                    public[field + '_replay_exact'] = text_replay_exact
+                                except TraceScanError:
+                                    public[field + '_scan_failed'] = True
+                                    public.pop(field, None)
                     if isinstance(message.get('tool_calls'), list):
                         public['tool_calls'] = [dict(id=call.get('id'), type=call.get('type'), function={key: call.get('function', {}).get(key)
                             for key in ('name', 'arguments')}) for call in message['tool_calls'] if isinstance(call, dict)]
@@ -252,6 +294,8 @@ class Client:
                             public['reasoning_scan_failed'] = True
                     public.update(model=raw.get('model', 'UNKNOWN'), usage=raw.get('usage'),
                                   finish_reason=choice.get('finish_reason'))
+                    if task == 'repair_candidate_v013':
+                        public['training_eligible'] = False
                     try:
                         self.store.append('raw', attempt_id + ':public', public)
                     except ValueError:
@@ -280,7 +324,16 @@ class Client:
                         content = calls[0]["function"]["arguments"]
                     else:
                         content = message["content"]
-                    if not native:
+                    if task == 'repair_candidate_v013':
+                        if public.get('content_scan_failed'):
+                            raise ValueError('repair content redaction scan failed')
+                        repaired_content = public.get('content')
+                        if not isinstance(repaired_content, str):
+                            raise ValueError("missing public content")
+                        # Keep the redacted wire text for deterministic mechanical
+                        # adaptation and outer original-schema validation.
+                        data = repaired_content
+                    elif not native:
                         if not isinstance(content, str):
                             raise ValueError("missing public content")
                         data = parse(content) if task == 'teacher_exploration_v012' else validate(task, parse(content))
@@ -291,6 +344,8 @@ class Client:
                     from .feedback import failure
                     details = failure(error, 'client.response', 'PROTOCOL_ERROR')
                     details.update(request_id=key, public_response_id=attempt_id + ':public')
+                    if task == 'repair_candidate_v013':
+                        details['training_eligible'] = False
                     self.store.append('raw', attempt_id + ':error', details)
                     exception = ClientError('invalid structured response: ' + details['reason'])
                     exception.feedback = details
@@ -305,6 +360,11 @@ class Client:
                           "transport": transport_kind}
                 if task in ACTION_TASKS and mode == "json":
                     result["json_schema_in_prompt"] = True
+                if task == 'repair_candidate_v013':
+                    result["training_eligible"] = False
+                    if 'content_redactions' in public:
+                        result["content_redactions"] = copy.deepcopy(public['content_redactions'])
+                        result["content_replay_exact"] = public.get('content_replay_exact', False)
                 # Persist public output plus provider-explicit reasoning after redaction;
                 # internal/undisclosed reasoning is not captured.
                 self.store.append("raw", key + ":result", result)

@@ -65,5 +65,6 @@ def validate(name, value):
 
 def prompt(name):
     aliases = {"reverse_patch": "reverse_translate", "reasoning_action": "reasoning_teacher",
-               "project_candidate": "discover_projects", "primitive_proposal": "primitive_ingest"}
+               "project_candidate": "discover_projects", "primitive_proposal": "primitive_ingest",
+               "repair_candidate_v013": "teacher_exploration_v012"}
     return (ROOT / "prompts" / (aliases.get(name, name) + ".md")).read_text(encoding="utf-8")

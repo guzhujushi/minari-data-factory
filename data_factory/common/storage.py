@@ -35,9 +35,14 @@ class Store:
                 CREATE TABLE IF NOT EXISTS records(channel TEXT, id TEXT, hash TEXT,
                     payload TEXT, PRIMARY KEY(channel,id));
                 CREATE TABLE IF NOT EXISTS heads(name TEXT PRIMARY KEY, revision TEXT);
-                CREATE TABLE IF NOT EXISTS ledger(id INTEGER PRIMARY KEY, endpoint TEXT, cost REAL);
+                CREATE TABLE IF NOT EXISTS ledger(id INTEGER PRIMARY KEY, endpoint TEXT, cost REAL, kind TEXT NOT NULL DEFAULT 'original');
                 CREATE TABLE IF NOT EXISTS cache(key TEXT PRIMARY KEY, payload TEXT);
             """)
+            columns = {row[1] for row in db.execute("PRAGMA table_info(ledger)")}
+            if "kind" not in columns:
+                # Older stores predate per-call accounting kind; preserve every
+                # existing row as an original call and only label new rows.
+                db.execute("ALTER TABLE ledger ADD COLUMN kind TEXT NOT NULL DEFAULT 'original'")
 
     def connect(self):
         db = sqlite3.connect(self.root / "index.sqlite", timeout=10)

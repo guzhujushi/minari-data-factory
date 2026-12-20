@@ -94,6 +94,17 @@
     "global_max_paid_budget": {
       "type": "number",
       "minimum": 0
+    },
+    "one_click_enabled": {
+      "type": "boolean"
+    },
+    "one_click_env": {
+      "type": "string",
+      "minLength": 1
+    },
+    "config_env": {
+      "type": "string",
+      "minLength": 1
     }
   }
 }

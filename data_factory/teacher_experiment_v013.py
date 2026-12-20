@@ -48,7 +48,7 @@ def run_experiment(store, *, config=None, run_id='representative-v013', operator
             row['provenance'] = getattr(producer, 'mode', 'unclassified')
             producer = TeacherHarness(store, producer, job['trusted_contracts'], queries=queries,
                 tool_permissions=allowed, allow_suggestions=c['ablation'].get('suggestions_enabled', True),
-                exact_fixture_domain=c['trusted_fixture_domain'])
+                exact_fixture_domain=c['trusted_fixture_domain'], run_id=run_id)
             row['provenance'] = producer.mode
         elif job.get('suggestion') and c['ablation'].get('suggestions_enabled', True):
             # Operator-authored boundary fixture, not a model-generated suggestion.

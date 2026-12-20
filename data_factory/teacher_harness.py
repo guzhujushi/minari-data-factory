@@ -10,7 +10,7 @@ import traceback
 from pathlib import Path
 
 from .common.schema import ROOT, canonical, digest, parse, schema, validate
-from .common.feedback import failure, ProposalError
+from .common.feedback import ConstraintError, failure, ProposalError
 from .common.storage import safe
 from .teacher_tools import TeacherTools, TOOL_POLICY, public
 from .teacher_deadline import deadline, DeadlineUnavailable
@@ -18,6 +18,9 @@ from .teacher_suggestions import stage_suggestion
 from .teacher_budget import ModelBudget, commit_reserve
 from .teacher_actions import PrimitiveActionSequence
 from .teacher_candidates import candidate_key, normalized_candidate, resolve_candidate, available_candidate_ids
+from .teacher_schema import validate_exploration
+from .repair_teacher import is_repairable_failure
+from .repair_wiring import RepairBridge, failure_for_repair
 
 DEFAULT_LIMITS = dict(max_model_calls=8, max_tool_calls=16, max_tokens=32768,
     token_reservation=4096, max_seconds=120, model_timeout_seconds=30,
@@ -29,7 +32,8 @@ class TeacherHarness:
     name = 'bounded-exploring-teacher-v012'
 
     def __init__(self, store, producer, contracts, *, queries=None, limits=None,
-                 tool_permissions=None, exact_fixture_domain=False, allow_suggestions=True):
+                 tool_permissions=None, exact_fixture_domain=False, allow_suggestions=True,
+                 run_id=None, repair_adapter=None):
         # Legacy Workspace/Protocol adapters validate a different input envelope
         # and return bare actions. They were already explicitly authorized by
         # their constructors; reuse their Client configuration/transport through
@@ -59,6 +63,9 @@ class TeacherHarness:
         if client is not None and client.store.root != store.root:
             raise ValueError('exploration producer and search must share the budget/evidence Store')
         self.mode = getattr(producer, 'mode', 'mock')
+        self.run_id = run_id
+        self.repair_adapter = repair_adapter
+        self._repair_bridge = None
         self.fingerprint = digest(dict(producer=getattr(producer, 'fingerprint', None),
             adapted_from=self.adapted_from, contracts=contracts, limits=self.limits, allow_suggestions=self.allow_suggestions, permissions=sorted(self.tool_permissions) if self.tool_permissions is not None else None,
             fixture_domain=exact_fixture_domain, queries=queries.fingerprint if queries else None,
@@ -71,6 +78,22 @@ class TeacherHarness:
 
     def receipt(self, sample_id):
         return copy.deepcopy(self.receipts.get(sample_id, {}))
+
+    def _get_repair_bridge(self):
+        if self.repair_adapter is False:
+            return None
+        if self._repair_bridge is None:
+            self._repair_bridge = RepairBridge(self.store, self.repair_adapter)
+        return self._repair_bridge
+
+    @staticmethod
+    def _repair_summary(outcome, item):
+        keys = ('status', 'verified', 'reason', 'reasons', 'item_id', 'operation_id',
+                'repair_trace_ref', 'candidate_ref', 'candidate_event_id', 'transport', 'error_type')
+        summary = {key: copy.deepcopy(outcome[key]) for key in keys if key in outcome}
+        summary.setdefault('item_id', item['item_id'])
+        summary['training_eligible'] = False
+        return summary
 
     def propose(self, visible, *, sample_id, candidate_index, call_index):
         public(visible)
@@ -147,7 +170,7 @@ class TeacherHarness:
                 if isinstance(recovered_output, str):
                     recovered_output = parse(recovered_output)
                 if isinstance(recovered_output, dict) and recovered_output.get('kind') == 'workspace_action' and not error_record and state['tokens'] <= min(self.limits['max_tokens'], visible.get('budget', {}).get('remaining_tokens', self.limits['max_tokens'])) and state['seconds'] <= min(self.limits['max_seconds'], visible.get('budget', {}).get('remaining_seconds', self.limits['max_seconds'])):
-                    from .teacher_schema import exploration_schema, validate_exploration
+                    from .teacher_schema import exploration_schema
                     validate_exploration(recovered_output, exploration_schema(commit=True, candidate_ids=available_candidate_ids(tools.candidate_index(), visible.get('active_target') or visible['root'])))
                     resolved = resolve_candidate(recovered_output['action'], tools, visible)
                     action = self.actions.submit(resolved, visible, sample_id=sample_id)
@@ -237,6 +260,95 @@ class TeacherHarness:
                     consumed={key: state[key] for key in ('model_calls', 'tool_calls', 'tokens', 'seconds', 'tool_cost')})
                 response, output, raw_ref = None, None, None
                 tool_reservation = 0
+
+                def accept_output(candidate, transport_kind='mock', repair_meta=None):
+                    nonlocal tool_reservation
+                    candidate = parse(candidate) if isinstance(candidate, str) else candidate
+                    public(candidate)
+                    if state['mode'] == 'COMMIT' and candidate.get('kind') != 'workspace_action':
+                        raise ValueError('预算将尽，请提交正式动作 (kind=workspace_action)')
+                    validate_exploration(candidate, response_schema, name='teacher_exploration_v012:enabled-tools')
+                    # A failed original attempt may already have written :protocol-pass
+                    # before a downstream constraint error; the repaired acceptance is a
+                    # separate immutable record and must not collide with it.
+                    protocol_record_id = attempt_id + (':repair-protocol-pass' if repair_meta is not None else ':protocol-pass')
+                    self.store.append('raw', protocol_record_id, dict(kind='teacher-protocol-pass',
+                        scope=identity, attempt_id=attempt_id, mode=(self.mode if repair_meta is None else 'repair'),
+                        training_eligible=False))
+                    entry = dict(attempt_id=attempt_id, output=copy.deepcopy(candidate))
+                    if repair_meta is not None:
+                        entry['repair'] = copy.deepcopy(repair_meta)
+                    kind = candidate['kind']
+                    if kind == 'workspace_action':
+                        resolved = resolve_candidate(candidate['action'], tools, visible)
+                        state['final_response'] = dict(data=self.actions.submit(resolved, visible, sample_id=sample_id), transport=transport_kind,
+                            usage=(response or {}).get('usage'), generated_by='teacher', sample_id=sample_id, exploration_ref=pointer)
+                        if state['final_response']['data'] != resolved:
+                            state['final_response'].update(generated_by='harness-prerequisite',
+                                teacher_intent_ref=self.store.artifact(candidate['action']))
+                        if repair_meta is not None:
+                            state['final_response']['repair'] = copy.deepcopy(repair_meta)
+                            state['final_response']['training_eligible'] = False
+                        state['status'] = 'FINAL'
+                    elif kind == 'bir_body':
+                        key = candidate_key(candidate)
+                        if key not in state['candidate_keys']:
+                            if len(state['candidate_keys']) >= self.limits['max_candidates']:
+                                raise ValueError('candidate budget exhausted')
+                            state['candidate_keys'].append(key)
+                        entry['candidate_ref'] = tools.register_candidate(candidate)
+                        entry['observation'] = dict(status='STAGED', submitted=False, independent_evidence=False)
+                    elif kind == 'primitive_suggestion':
+                        if state['suggestions'] >= self.limits['max_suggestions']:
+                            raise ValueError('Primitive suggestion budget exhausted')
+                        state['suggestions'] += 1
+                        entry['observation'] = stage_suggestion(self.store, candidate, scope=identity,
+                            occurrence_id=attempt_id, visible=visible, failure_ids=state['failure_ids'])
+                    elif kind == 'tool_call':
+                        cached_tool = tools.cached(candidate)
+                        if not cached_tool and state['tool_calls'] >= self.limits['max_tool_calls']:
+                            raise ValueError('tool call budget exhausted')
+                        units = 0 if cached_tool else TOOL_POLICY[candidate['tool']]['cost_units']
+                        if state['tool_cost'] + units > self.limits['max_tool_cost']:
+                            raise ValueError('tool cost budget exhausted')
+                        args = candidate['arguments']
+                        content_key = None
+                        if candidate['tool'] in {'validate_body', 'validate_primitive_plan', 'translate_python_candidate'}:
+                            checked = args.get('candidate') or (tools.candidate(args['candidate_id'])
+                                if candidate['tool'] == 'validate_body' else args)
+                            try:
+                                content_key = candidate_key(checked)
+                            except ValueError:
+                                if candidate['tool'] != 'validate_primitive_plan':
+                                    raise
+                                # Preserve invalid-DAG structured preflight feedback.
+                                content_key = digest(['invalid-plan', checked['target'], checked['plan']])
+                            if content_key not in state['candidate_keys']:
+                                if len(state['candidate_keys']) >= self.limits['max_candidates']:
+                                    raise ValueError('candidate budget exhausted')
+                                state['candidate_keys'].append(content_key)
+                        state['tool_calls'] += int(not cached_tool)
+                        state['tool_cost'] += units
+                        available = self.limits['max_seconds'] - state['seconds'] + turn_seconds - (time.monotonic() - started)
+                        tool_reservation = max(0, min(TOOL_POLICY[candidate['tool']]['timeout_seconds'], available))
+                        state['seconds'] += tool_reservation
+                        state['pending'] = dict(attempt_id=attempt_id, kind='tool', call_id=candidate['call_id'], seconds_reserved=turn_seconds + tool_reservation, tool_calls_before=state['tool_calls'] - int(not cached_tool))
+                        save()
+                        entry['observation'] = tools.call(candidate, seconds_remaining=tool_reservation)
+                        if entry['observation']['status'] != 'OK':
+                            state['failure_ids'].append(candidate['call_id'])
+                    novelty = copy.deepcopy(candidate)
+                    novelty.pop('call_id', None)
+                    if kind == 'bir_body':
+                        novelty = normalized_candidate(candidate)
+                    elif kind == 'tool_call' and content_key is not None:
+                        novelty = dict(tool=candidate['tool'], content_key=content_key)
+                    key = digest(novelty)
+                    state['stagnant'] = state['stagnant'] + 1 if key in state['seen_outputs'] else 0
+                    if key not in state['seen_outputs']:
+                        state['seen_outputs'].append(key)
+                    state['history'].append(entry)
+
                 try:
                     public(prompt_view)
                     self.store.append('raw', attempt_id + ':input', dict(kind='teacher-visible-input',
@@ -256,82 +368,7 @@ class TeacherHarness:
                             ('data', 'request_hash', 'sample_id', 'provider', 'model', 'usage', 'attempts', 'transport', 'visible_ref', 'prompt_sha256', 'replay') if key in response}),
                         wire_receipt=self.producer.receipt(attempt_id) if hasattr(self.producer, 'receipt') else {},
                         training_eligible=False))
-                    output = parse(output) if isinstance(output, str) else output
-                    public(output)
-                    from .teacher_schema import validate_exploration
-                    if state['mode'] == 'COMMIT' and output.get('kind') != 'workspace_action':
-                        raise ValueError('预算将尽，请提交正式动作 (kind=workspace_action)')
-                    validate_exploration(output, response_schema, name='teacher_exploration_v012:enabled-tools')
-                    self.store.append('raw', attempt_id + ':protocol-pass', dict(kind='teacher-protocol-pass',
-                        scope=identity, attempt_id=attempt_id, mode=self.mode, training_eligible=False))
-                    entry = dict(attempt_id=attempt_id, output=copy.deepcopy(output))
-                    kind = output['kind']
-                    if kind == 'workspace_action':
-                        resolved = resolve_candidate(output['action'], tools, visible)
-                        state['final_response'] = dict(data=self.actions.submit(resolved, visible, sample_id=sample_id), transport=response.get('transport', 'mock'),
-                            usage=response.get('usage'), generated_by='teacher', sample_id=sample_id, exploration_ref=pointer)
-                        if state['final_response']['data'] != resolved:
-                            state['final_response'].update(generated_by='harness-prerequisite',
-                                teacher_intent_ref=self.store.artifact(output['action']))
-                        state['status'] = 'FINAL'
-                    elif kind == 'bir_body':
-                        key = candidate_key(output)
-                        if key not in state['candidate_keys']:
-                            if len(state['candidate_keys']) >= self.limits['max_candidates']:
-                                raise ValueError('candidate budget exhausted')
-                            state['candidate_keys'].append(key)
-                        entry['candidate_ref'] = tools.register_candidate(output)
-                        entry['observation'] = dict(status='STAGED', submitted=False, independent_evidence=False)
-                    elif kind == 'primitive_suggestion':
-                        if state['suggestions'] >= self.limits['max_suggestions']:
-                            raise ValueError('Primitive suggestion budget exhausted')
-                        state['suggestions'] += 1
-                        entry['observation'] = stage_suggestion(self.store, output, scope=identity,
-                            occurrence_id=attempt_id, visible=visible, failure_ids=state['failure_ids'])
-                    elif kind == 'tool_call':
-                        cached_tool = tools.cached(output)
-                        if not cached_tool and state['tool_calls'] >= self.limits['max_tool_calls']:
-                            raise ValueError('tool call budget exhausted')
-                        units = 0 if cached_tool else TOOL_POLICY[output['tool']]['cost_units']
-                        if state['tool_cost'] + units > self.limits['max_tool_cost']:
-                            raise ValueError('tool cost budget exhausted')
-                        args = output['arguments']
-                        content_key = None
-                        if output['tool'] in {'validate_body', 'validate_primitive_plan', 'translate_python_candidate'}:
-                            candidate = args.get('candidate') or (tools.candidate(args['candidate_id'])
-                                if output['tool'] == 'validate_body' else args)
-                            try:
-                                content_key = candidate_key(candidate)
-                            except ValueError:
-                                if output['tool'] != 'validate_primitive_plan':
-                                    raise
-                                # Preserve invalid-DAG structured preflight feedback.
-                                content_key = digest(['invalid-plan', candidate['target'], candidate['plan']])
-                            if content_key not in state['candidate_keys']:
-                                if len(state['candidate_keys']) >= self.limits['max_candidates']:
-                                    raise ValueError('candidate budget exhausted')
-                                state['candidate_keys'].append(content_key)
-                        state['tool_calls'] += int(not cached_tool)
-                        state['tool_cost'] += units
-                        available = self.limits['max_seconds'] - state['seconds'] + turn_seconds - (time.monotonic() - started)
-                        tool_reservation = max(0, min(TOOL_POLICY[output['tool']]['timeout_seconds'], available))
-                        state['seconds'] += tool_reservation
-                        state['pending'] = dict(attempt_id=attempt_id, kind='tool', call_id=output['call_id'], seconds_reserved=turn_seconds + tool_reservation, tool_calls_before=state['tool_calls'] - int(not cached_tool))
-                        save()
-                        entry['observation'] = tools.call(output, seconds_remaining=tool_reservation)
-                        if entry['observation']['status'] != 'OK':
-                            state['failure_ids'].append(output['call_id'])
-                    novelty = copy.deepcopy(output)
-                    novelty.pop('call_id', None)
-                    if kind == 'bir_body':
-                        novelty = normalized_candidate(output)
-                    elif kind == 'tool_call' and content_key is not None:
-                        novelty = dict(tool=output['tool'], content_key=content_key)
-                    key = digest(novelty)
-                    state['stagnant'] = state['stagnant'] + 1 if key in state['seen_outputs'] else 0
-                    if key not in state['seen_outputs']:
-                        state['seen_outputs'].append(key)
-                    state['history'].append(entry)
+                    accept_output(output, response.get('transport', 'mock'))
                 except (ValueError, KeyError, TypeError, IndexError, OSError, RuntimeError) as error:
                     # ValidationError.instance can point at prompt_view. Never
                     # put a live input/exception object back into its own history.
@@ -361,19 +398,87 @@ class TeacherHarness:
                         except ValueError:
                             filename = path.name
                         frames.append(dict(file=filename, line=lineno, function=frame.f_code.co_name))
-                    self.store.append('raw', attempt_id + ':error', dict(kind='teacher-model-error',
+
+                    repaired = False
+                    repair_summary = None
+                    if is_repairable_failure(error):
+                        bridge = self._get_repair_bridge()
+                        if bridge is not None:
+                            try:
+                                failure_payload = failure_for_repair(error, 'teacher.exploration')
+                                candidate_for_queue = None
+                                if output is not None:
+                                    try:
+                                        candidate_for_queue = parse(canonical(public(output)))
+                                    except (ValueError, TypeError, RecursionError):
+                                        candidate_for_queue = None
+                                item = bridge.enqueue_failure(
+                                    run_id=self.run_id or sample_id, task_id=sample_id,
+                                    target=visible.get('active_target') or visible['root'],
+                                    failure_id=attempt_id, failure=failure_payload,
+                                    before=prompt_view, after=prompt_view, context=prompt_view,
+                                    candidate=candidate_for_queue, mode=self.mode,
+                                    source_record_id=attempt_id)
+                                def validate_repaired(candidate):
+                                    public(candidate)
+                                    if state['mode'] == 'COMMIT' and candidate.get('kind') != 'workspace_action':
+                                        raise ValueError('预算将尽，请提交正式动作 (kind=workspace_action)')
+                                    validate_exploration(candidate, response_schema, name='teacher_exploration_v012:enabled-tools')
+                                    kind = candidate.get('kind')
+                                    if kind == 'workspace_action':
+                                        resolved = resolve_candidate(candidate['action'], tools, visible)
+                                        target = resolved.get('target')
+                                        if target not in visible['nodes']:
+                                            raise ConstraintError('unknown target', field='target', actual=target,
+                                                                  expected=list(visible['nodes']))
+                                        if resolved.get('base_revision') != visible['base_revision']:
+                                            raise ConstraintError('proposal differs from current context', field='base_revision',
+                                                actual=resolved.get('base_revision'), expected=visible['base_revision'])
+                                        expected = visible['nodes'][target]['obligations']
+                                        if not isinstance(resolved.get('obligations'), list) or set(resolved['obligations']) != set(expected):
+                                            raise ConstraintError('proposal differs from current context', field='obligations',
+                                                actual=resolved.get('obligations'), expected=expected)
+                                    elif kind == 'bir_body':
+                                        if candidate.get('target') not in visible['nodes']:
+                                            raise PermissionError('target is outside this decision context')
+                                        validate('bir_body_v012', candidate)
+                                    return candidate
+                                outcome = bridge.maybe_repair(item, operation_id='teacher-repair:' + attempt_id,
+                                    response_schema=response_schema, validate=validate_repaired,
+                                    validate_label='teacher_exploration_v012:enabled-tools')
+                                repair_summary = self._repair_summary(outcome, item)
+                                if outcome.get('verified') and outcome.get('output') is not None:
+                                    try:
+                                        accept_output(outcome['output'], 'repair', repair_summary)
+                                        repaired = True
+                                    except (ValueError, KeyError, TypeError, IndexError, OSError, RuntimeError) as accept_error:
+                                        repair_summary = dict(repair_summary, status='NOT_ACCEPTED',
+                                            accept_error_type=type(accept_error).__name__)
+                            except Exception as repair_error:
+                                repair_summary = dict(status='REPAIR_ERROR', verified=False,
+                                    reason='sensitive or unreadable repair failure withheld',
+                                    error_type=type(repair_error).__name__, training_eligible=False)
+                    error_record = dict(kind='teacher-model-error',
                         scope=identity, error=detail, usage=(response or {}).get('usage'), traceback_ref=self.store.artifact(dict(
-                            error_type=type(error).__name__, frames=frames)), training_eligible=False))
-                    try:
-                        failed_output = parse(canonical(public(output)))
-                    except (ValueError, RecursionError):
-                        failed_output = None
-                    state['history'].append(dict(attempt_id=attempt_id, output=failed_output, proposal_ref=raw_ref, error=detail))
-                    state['failure_ids'].append(attempt_id)
-                    if detail.get('reason') in {'call budget exhausted', 'paid budget exhausted'}:
-                        state.update(status='BUDGET', reason=detail['reason'])
-                    elif isinstance(error, DeadlineUnavailable) or detail.get('category') == 'CONFIGURATION_BLOCKED':
-                        state.update(status='BLOCKED', reason=detail['reason'])
+                            error_type=type(error).__name__, frames=frames)), training_eligible=False)
+                    if repair_summary is not None:
+                        error_record['repair'] = copy.deepcopy(repair_summary)
+                        error_record['recovered'] = bool(repaired)
+                    self.store.append('raw', attempt_id + ':error', error_record)
+                    if not repaired:
+                        try:
+                            failed_output = parse(canonical(public(output)))
+                        except (ValueError, RecursionError):
+                            failed_output = None
+                        history_error = dict(attempt_id=attempt_id, output=failed_output, proposal_ref=raw_ref, error=detail)
+                        if repair_summary is not None:
+                            history_error['repair'] = copy.deepcopy(repair_summary)
+                        state['history'].append(history_error)
+                        state['failure_ids'].append(attempt_id)
+                        if detail.get('reason') in {'call budget exhausted', 'paid budget exhausted'}:
+                            state.update(status='BUDGET', reason=detail['reason'])
+                        elif isinstance(error, DeadlineUnavailable) or detail.get('category') == 'CONFIGURATION_BLOCKED':
+                            state.update(status='BLOCKED', reason=detail['reason'])
                 elapsed = time.monotonic() - started
                 # Reserve conservatively across crashes; settle time only after a durable result.
                 state['seconds'] += elapsed - turn_seconds - tool_reservation

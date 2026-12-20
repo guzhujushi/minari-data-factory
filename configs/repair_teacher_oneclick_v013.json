@@ -1,0 +1,23 @@
+{
+  "version": "teacher-harness-0.1.3",
+  "enabled": false,
+  "network_enabled": false,
+  "paid_provider_enabled": false,
+  "one_click_enabled": true,
+  "one_click_env": "DF_REPAIR_ENABLED",
+  "config_env": "DF_REPAIR_CONFIG",
+  "max_repair_calls": 100,
+  "max_paid_budget": 20,
+  "reservation_per_call": 1,
+  "currency": "CNY",
+  "provider": {
+    "name": "deepseek-flash-repair",
+    "model_env": "DEEPSEEK_FLASH_MODEL",
+    "base_url_env": "DEEPSEEK_FLASH_BASE_URL",
+    "api_key_env": "DEEPSEEK_FLASH_API_KEY"
+  },
+  "max_output_tokens": 4096,
+  "timeout_seconds": 30,
+  "global_max_total_calls": 100,
+  "global_max_paid_budget": 20
+}

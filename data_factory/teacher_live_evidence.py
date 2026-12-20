@@ -10,6 +10,9 @@ def summarize_live_store(store):
     raw = store.records('raw')
     with store.connect() as db:
         ledger = db.execute('SELECT COUNT(*) FROM ledger').fetchone()[0]
+        ledger_by_kind = {str(kind or 'original'): dict(calls=int(count), cost=float(cost))
+                          for kind, count, cost in db.execute(
+                              "SELECT COALESCE(kind,'original'), COUNT(*), COALESCE(SUM(cost),0) FROM ledger GROUP BY COALESCE(kind,'original')")}
         public_count = db.execute("SELECT COUNT(*) FROM records WHERE channel='raw' AND id LIKE '%:public'").fetchone()[0]
     starts = [row for row in raw if row.get('kind') == 'teacher-http-attempt']
     passes = [row for row in raw if row.get('kind') == 'teacher-protocol-pass']
@@ -56,6 +59,7 @@ def summarize_live_store(store):
         workspace_gate_passes=sum(row.get('gate') == 'PASS' for row in formal),
         business_successes=int(business), business_verified=business,
         ledger_reservations=ledger,
+        ledger_by_kind=ledger_by_kind,
         real_http_started=sum(row.get('transport') == 'http' for row in starts) if instrumented or starts else None,
         fixture_http_started=sum(row.get('transport') == 'http_fixture' for row in starts),
         http_count_scope='post-entry attempts; not confirmed billing or server receipt',

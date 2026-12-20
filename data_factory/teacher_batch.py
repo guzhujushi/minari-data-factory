@@ -157,7 +157,7 @@ def run_batch(store, vault, manifest, *, run_id, search, harness_limits, transcr
                 queries = QueryRegistry(job.get('query_sources', {}))
                 producer = teacher if live else FixtureTeacher(transcripts[row['id']])
                 harness = TeacherHarness(store, producer, job['trusted_contracts'], queries=queries,
-                                         limits=harness_limits)
+                                         limits=harness_limits, run_id=run_id)
                 policy = AssemblyPolicy(store, harness, job['trusted_contracts'])
                 executor = PureExecution(store, job['trusted_contracts'], job['oracle_cases'],
                                          allow_execution=allow_execution)
