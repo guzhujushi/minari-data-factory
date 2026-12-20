@@ -1,0 +1,1267 @@
+"""Stateless four-layer demonstration-model harness skeleton.
+
+Offline fixture-oriented: no network client and no live model call are created
+here, and nothing in this module mutates a Workspace. It coexists with
+TeacherHarness and reuses the frozen BIR/BCS/Primitive/Validator surfaces
+without changing them.
+
+Layers:
+  L0 language       read-only repository comprehension / user clarification
+  L1 translation    formal goal/contract with explicit structured holes
+  L2 reasoning      strict BIR/BCS+Primitive actions only
+  L3 implementation one bounded local patch or FIM replacement
+
+Each invocation carries exactly one role, that role's injected template, that
+layer's narrow output schema and the current node's closed local projection.
+No previous-layer conversation is inherited: cross-layer transfer is a
+Runtime-built structured message and is validated before the next call. Every
+trajectory record is role-annotated and training_eligible is always False.
+"""
+from __future__ import annotations
+
+import ast
+import copy
+import io
+import os
+import re
+import tokenize
+import uuid
+from pathlib import Path
+from typing import Mapping
+
+from jsonschema import Draft202012Validator
+
+from behavior_proto.profile import BUILTINS
+
+from .common.feedback import failure
+from .common.schema import ROOT, SchemaError, canonical, digest, parse
+from .common.storage import safe
+from .teacher_schema import bir_body
+from .teacher_tools import public
+
+LAYERED_VERSION = 'layered-demo-harness-0.1'
+ROLE_IDS = ('L0', 'L1', 'L2', 'L3')
+L0_TOOL_NAMES = ('repo_overview', 'find_symbol', 'read_region', 'find_references', 'ask_user')
+DEFAULT_TEMPLATE_DIR = ROOT / 'prompts' / 'layered_harness'
+ALLOWED_HANDOFFS = (('L0', 'L1'), ('L1', 'L2'), ('L2', 'L3'))
+
+DEFAULT_LIMITS = {
+    'max_text_chars': 8000,
+    'max_code_chars': 65536,
+    'max_path_chars': 512,
+    'max_array_items': 64,
+    'max_hole_defs': 32,
+    'max_edit_region_lines': 80,
+    'max_tool_region_lines': 400,
+    'max_tool_result_chars': 131072,
+    'max_file_bytes': 524288,
+    'max_scan_files': 500,
+    'max_projection_chars': 131072,
+}
+
+ROLE_DEFINITIONS = {
+    'L0': dict(
+        id='L0', name='language', display_name='L0 语言层', layer_index=0,
+        description='Read-only repository comprehension and user clarification; no edits or execution.',
+        template_file='L0.md', output_schema='layered_l0_output_v1',
+        projection_schema='layered_l0_projection_v1',
+        allowed_tools=L0_TOOL_NAMES, can_edit=False, can_execute=False,
+    ),
+    'L1': dict(
+        id='L1', name='translation', display_name='L1 转译层', layer_index=1,
+        description='Formalize the current node into a goal/contract; unresolved parts remain explicit structured holes.',
+        template_file='L1.md', output_schema='layered_l1_output_v1',
+        projection_schema='layered_l1_projection_v1',
+        allowed_tools=(), can_edit=False, can_execute=False,
+    ),
+    'L2': dict(
+        id='L2', name='reasoning', display_name='L2 推理层', layer_index=2,
+        description='Emit only BIR bodies over projected BCS symbols or Primitive bind/plan actions; never edits BCS.',
+        template_file='L2.md', output_schema='layered_l2_output_v1',
+        projection_schema='layered_l2_projection_v1',
+        allowed_tools=(), can_edit=False, can_execute=False,
+    ),
+    'L3': dict(
+        id='L3', name='implementation', display_name='L3 实现层', layer_index=3,
+        description='Emit one bounded local patch or FIM replacement; no execution and no whole-repository edits.',
+        template_file='L3.md', output_schema='layered_l3_output_v1',
+        projection_schema='layered_l3_projection_v1',
+        allowed_tools=(), can_edit=True, can_execute=False,
+    ),
+}
+
+_TEXT_SUFFIXES = {'.py', '.md', '.txt', '.rst', '.json', '.toml', '.yaml', '.yml', '.cfg', '.ini'}
+_SKIP_DIRS = {'.git', '.venv', '.venv-df', '__pycache__', 'node_modules', '.mypy_cache', '.pytest_cache'}
+_FENCE_RE = re.compile(r'^```[ \t]*(?:[Jj][Ss][Oo][Nn])?[ \t]*\r?\n(.*?)\r?\n?[ \t]*```$', re.DOTALL)
+_IDENTIFIER_RE = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*$')
+
+
+class LayeredSchemaError(ValueError):
+    """Layer-specific structural constraint failure beyond JSON Schema."""
+
+    def __init__(self, role_id, reason, **details):
+        self.details = dict(role=role_id, reason=reason, **details)
+        super().__init__(f'{role_id}: {reason}')
+
+
+class LayeredAdaptationError(ValueError):
+    """Mechanical format adaptation failed; no semantic guess is attempted."""
+
+
+def resolve_limits(limits=None):
+    result = dict(DEFAULT_LIMITS)
+    if limits is not None:
+        unknown = set(limits) - set(result)
+        if unknown:
+            raise ValueError('unknown layered harness limit: ' + ', '.join(sorted(unknown)))
+        for key, value in limits.items():
+            if isinstance(value, bool) or type(value) is not int or value <= 0:
+                raise ValueError('positive integer limit required: ' + key)
+            result[key] = value
+    return result
+
+
+def role_definition(role_id):
+    if role_id not in ROLE_DEFINITIONS:
+        raise ValueError('unknown layered role: ' + str(role_id))
+    return copy.deepcopy(ROLE_DEFINITIONS[role_id])
+
+
+def _schema_document(value):
+    return dict(value, **{'$schema': 'https://json-schema.org/draft/2020-12/schema'})
+
+
+def _obj(properties, required=None):
+    return dict(type='object', additionalProperties=False, properties=properties,
+                required=list(properties) if required is None else list(required))
+
+
+def _arr(items, limit):
+    return dict(type='array', items=items, maxItems=limit)
+
+
+def _text(limits, min_length=1, max_chars=None):
+    return dict(type='string', minLength=min_length,
+                maxLength=limits['max_text_chars'] if max_chars is None else max_chars)
+
+
+def _identifier():
+    return {'type': 'string', 'minLength': 1, 'maxLength': 128,
+            'pattern': '^[A-Za-z0-9][A-Za-z0-9_.:-]*$'}
+
+
+def _target():
+    return {'type': 'string', 'minLength': 1, 'maxLength': 1024}
+
+
+def _relpath(limits):
+    return {'type': 'string', 'minLength': 1, 'maxLength': limits['max_path_chars'],
+            'pattern': r'^(?!/)(?!.*\\)[^\x00]+$'}
+
+
+def _is_sensitive_path(path):
+    parts = str(path).split('/')
+    name = parts[-1].lower()
+    if any(part == '.git' for part in parts):
+        return True
+    if name == '.env' or name.startswith('.env.'):
+        return True
+    if name.endswith(('.pem', '.key', '.p12', '.pfx')) or name in {'id_rsa', 'id_ed25519', 'credentials', 'credentials.json'}:
+        return True
+    return False
+
+
+def _safe_path(path, limits, role='path'):
+    if not isinstance(path, str) or not path or len(path) > limits['max_path_chars']:
+        raise LayeredSchemaError(role, 'relative path must be a bounded nonempty string')
+    if '\x00' in path or '\\' in path or path.startswith('/'):
+        raise LayeredSchemaError(role, 'relative POSIX path required', path=path)
+    parts = path.split('/')
+    if any(part in {'', '.', '..'} for part in parts):
+        raise LayeredSchemaError(role, 'dot, empty or traversal path segment is not allowed', path=path)
+    if _is_sensitive_path(path):
+        raise PermissionError('sensitive path is not accessible to layered roles: ' + path)
+    return path
+
+
+def _jsonschema_error(schema_name, error):
+    return SchemaError(schema_name, error)
+
+
+def _validate_against(schema_name, document, value):
+    errors = sorted(Draft202012Validator(document).iter_errors(value), key=lambda e: str(e.path))
+    if errors:
+        raise _jsonschema_error(schema_name, errors[0])
+
+
+def _digest_or_none(value):
+    if value is None:
+        return None
+    try:
+        return digest(value)
+    except (TypeError, ValueError):
+        return None
+
+
+# ---------------------------------------------------------------------------
+# Narrow per-layer schemas
+
+
+def _l0_tool_argument_schemas(limits):
+    return {
+        'repo_overview': _obj({'max_files': {'type': 'integer', 'minimum': 1,
+                                             'maximum': limits['max_scan_files']}}, []),
+        'find_symbol': _obj({
+            'symbol': {'type': 'string', 'minLength': 1, 'maxLength': 256},
+            'kind': {'enum': ['any', 'function', 'class', 'method', 'text']},
+            'limit': {'type': 'integer', 'minimum': 1, 'maximum': limits['max_array_items']},
+        }, ['symbol']),
+        'read_region': _obj({
+            'path': _relpath(limits),
+            'start_line': {'type': 'integer', 'minimum': 1},
+            'end_line': {'type': 'integer', 'minimum': 1},
+        }, ['path', 'start_line', 'end_line']),
+        'find_references': _obj({
+            'symbol': {'type': 'string', 'minLength': 1, 'maxLength': 256},
+            'limit': {'type': 'integer', 'minimum': 1, 'maximum': limits['max_array_items']},
+        }, ['symbol']),
+        'ask_user': _obj({
+            'question': _text(limits),
+            'options': _arr(_text(limits), limits['max_array_items']),
+        }, ['question']),
+    }
+
+
+def _l0_output_schema(limits=None):
+    limits = resolve_limits(limits)
+    args = _l0_tool_argument_schemas(limits)
+    branches = [
+        _obj({'kind': {'const': 'l0_tool_call'}, 'call_id': _identifier(), 'tool': {'const': name},
+              'arguments': args[name]}, ['kind', 'call_id', 'tool', 'arguments'])
+        for name in L0_TOOL_NAMES
+    ]
+    finding = _obj({
+        'path': _relpath(limits),
+        'line': {'type': 'integer', 'minimum': 1},
+        'symbol': {'type': 'string', 'minLength': 1, 'maxLength': 256},
+        'note': _text(limits),
+    }, ['path', 'note'])
+    branches.append(_obj({
+        'kind': {'const': 'l0_handoff'}, 'target': _target(),
+        'summary': _text(limits), 'findings': _arr(finding, limits['max_array_items']),
+    }, ['kind', 'target', 'summary', 'findings']))
+    return _schema_document({'oneOf': branches})
+
+
+def _l1_output_schema(limits=None):
+    limits = resolve_limits(limits)
+    text = _text(limits)
+    defs = {
+        'hole_id': {'type': 'string', 'minLength': 1, 'maxLength': 64,
+                    'pattern': '^[A-Za-z][A-Za-z0-9_-]*$'},
+        'hole_ref': _obj({'hole': {'$ref': '#/$defs/hole_id'}}),
+        'l1_type': {'oneOf': [
+            _obj({'builtin': {'enum': sorted(BUILTINS)}}),
+            _obj({'unknown': {'const': True}}),
+            _obj({'list': {'$ref': '#/$defs/l1_type'}}),
+            _obj({'optional': {'$ref': '#/$defs/l1_type'}}),
+            _obj({'type_ref': {'type': 'string', 'minLength': 1, 'maxLength': 256}}),
+            {'$ref': '#/$defs/hole_ref'},
+        ]},
+        'predicate': {'oneOf': [
+            _obj({'predicate': text,
+                  'refs': _arr({'type': 'string', 'minLength': 1, 'maxLength': 256}, limits['max_array_items'])},
+                 ['predicate']),
+            {'$ref': '#/$defs/hole_ref'},
+        ]},
+        'effect': {'oneOf': [
+            _obj({'effect': text, 'target': {'type': 'string', 'minLength': 1, 'maxLength': 512}}, ['effect']),
+            {'$ref': '#/$defs/hole_ref'},
+        ]},
+        'goal': {'oneOf': [
+            _obj({'statement': text, 'obligations': _arr(text, limits['max_array_items'])}, ['statement']),
+            {'$ref': '#/$defs/hole_ref'},
+        ]},
+        'input': _obj({'name': {'type': 'string', 'minLength': 1, 'maxLength': 128},
+                       'type': {'$ref': '#/$defs/l1_type'}}, ['name', 'type']),
+        'contract': _obj({
+            'inputs': {'oneOf': [_arr({'$ref': '#/$defs/input'}, limits['max_array_items']),
+                                 {'$ref': '#/$defs/hole_ref'}]},
+            'output': {'$ref': '#/$defs/l1_type'},
+            'requires': {'oneOf': [_arr({'$ref': '#/$defs/predicate'}, limits['max_array_items']),
+                                   {'$ref': '#/$defs/hole_ref'}]},
+            'ensures': {'oneOf': [_arr({'$ref': '#/$defs/predicate'}, limits['max_array_items']),
+                                  {'$ref': '#/$defs/hole_ref'}]},
+            'effects': {'oneOf': [_arr({'$ref': '#/$defs/effect'}, limits['max_array_items']),
+                                  {'$ref': '#/$defs/hole_ref'}]},
+        }, ['inputs', 'output', 'requires', 'ensures', 'effects']),
+        'hole_def': _obj({
+            'id': {'$ref': '#/$defs/hole_id'},
+            'kind': {'enum': ['goal', 'contract', 'input', 'output', 'type', 'precondition',
+                              'postcondition', 'effect', 'operation', 'implementation', 'decision', 'unknown']},
+            'description': text,
+            'question': text,
+            'blocking': {'type': 'boolean'},
+            'acceptance': text,
+        }, ['id', 'kind', 'description', 'blocking']),
+    }
+    return _schema_document({
+        'type': 'object', 'additionalProperties': False,
+        'required': ['kind', 'target', 'goal', 'contract', 'holes'],
+        'properties': {
+            'kind': {'const': 'l1_formal_goal_contract'},
+            'target': _target(),
+            'goal': {'$ref': '#/$defs/goal'},
+            'contract': {'oneOf': [{'$ref': '#/$defs/contract'}, {'$ref': '#/$defs/hole_ref'}]},
+            'holes': _arr({'$ref': '#/$defs/hole_def'}, limits['max_hole_defs']),
+            'assumptions': _arr(text, limits['max_array_items']),
+        },
+        '$defs': defs,
+    })
+
+
+def _workspace_plan_schema(allowed_primitives=None):
+    workspace = parse((ROOT / 'schemas/workspace_action_v012.schema.json').read_text())
+    implement = next(rule['then']['properties']['params'] for rule in workspace['allOf']
+                     if rule['if']['properties']['action'].get('const') == 'IMPLEMENT')
+    plan = next(copy.deepcopy(branch) for branch in implement['properties']['plan']['oneOf']
+                if branch['properties']['kind'].get('const') == 'primitives')
+    if allowed_primitives is not None:
+        enum = sorted(set(allowed_primitives))
+        plan['properties']['steps']['items']['properties']['primitive'] = {'type': 'string', 'enum': enum}
+    return plan, copy.deepcopy(workspace.get('$defs', {}))
+
+
+def _l2_output_schema(projection=None, limits=None):
+    limits = resolve_limits(limits)
+    projection = projection if isinstance(projection, dict) else {}
+    node_id = projection.get('node_id') if isinstance(projection.get('node_id'), str) and projection.get('node_id') else None
+    bcs = projection.get('bcs') if isinstance(projection.get('bcs'), dict) else None
+    symbols = None
+    if bcs is not None and 'symbols' in bcs:
+        symbols = list(bcs.get('symbols') or [])
+    primitives = list(projection.get('primitives') or []) if 'primitives' in projection else None
+
+    bir = bir_body(symbols)
+    defs = bir.pop('$defs')
+    plan, workspace_defs = _workspace_plan_schema(primitives)
+    for key, value in workspace_defs.items():
+        if key in defs and defs[key] != value:
+            raise RuntimeError('incompatible frozen schema definition: ' + key)
+        defs[key] = value
+
+    if node_id is not None:
+        bir['properties']['target'] = {'const': node_id}
+    if bcs is not None and isinstance(bcs.get('function'), str) and bcs.get('function'):
+        bir['properties']['function'] = {'const': bcs['function']}
+
+    target_schema = {'const': node_id} if node_id is not None else _target()
+    primitive_schema = ({'type': 'string', 'enum': sorted(set(primitives))} if primitives is not None
+                        else {'type': 'string', 'minLength': 1, 'maxLength': 256})
+    bind = _obj({
+        'kind': {'const': 'l2_primitive_bind'},
+        'target': copy.deepcopy(target_schema),
+        'primitive': copy.deepcopy(primitive_schema),
+    }, ['kind', 'target', 'primitive'])
+    plan_message = _obj({
+        'kind': {'const': 'l2_primitive_plan'},
+        'candidate_id': _identifier(),
+        'target': copy.deepcopy(target_schema),
+        'plan': plan,
+    }, ['kind', 'candidate_id', 'target', 'plan'])
+    return _schema_document({'oneOf': [bir, bind, plan_message], '$defs': defs})
+
+
+def _l3_output_schema(projection=None, limits=None):
+    limits = resolve_limits(limits)
+    projection = projection if isinstance(projection, dict) else {}
+    node_id = projection.get('node_id') if isinstance(projection.get('node_id'), str) and projection.get('node_id') else None
+    target_schema = {'const': node_id} if node_id is not None else _target()
+    path_schema = _relpath(limits)
+    if isinstance(projection.get('path'), str) and projection.get('path'):
+        path_schema = {'const': projection['path']}
+    region = projection.get('region') if isinstance(projection.get('region'), dict) else None
+    start_min = 1
+    end_max = None
+    if region and type(region.get('start_line')) is int and type(region.get('end_line')) is int:
+        start_min = region['start_line']
+        end_max = region['end_line']
+    start_schema = {'type': 'integer', 'minimum': start_min}
+    end_schema = {'type': 'integer', 'minimum': start_min}
+    if end_max is not None:
+        end_schema['maximum'] = end_max
+    code = {'type': 'string', 'maxLength': limits['max_code_chars']}
+    nonempty_code = {'type': 'string', 'minLength': 1, 'maxLength': limits['max_code_chars']}
+    common = {
+        'kind': {'const': 'l3_local_edit'},
+        'target': copy.deepcopy(target_schema),
+        'path': path_schema,
+        'start_line': start_schema,
+        'end_line': end_schema,
+        'replacement': code,
+    }
+    patch = _obj(dict(copy.deepcopy(common), mode={'const': 'patch'}, original=copy.deepcopy(nonempty_code)),
+                 ['kind', 'target', 'path', 'mode', 'start_line', 'end_line', 'original', 'replacement'])
+    fim = _obj(dict(copy.deepcopy(common), mode={'const': 'fim'},
+                    prefix=copy.deepcopy(nonempty_code), suffix=copy.deepcopy(nonempty_code)),
+               ['kind', 'target', 'path', 'mode', 'start_line', 'end_line', 'prefix', 'suffix', 'replacement'])
+    return _schema_document({'oneOf': [patch, fim]})
+
+
+def _upstream_schema(source_role, limits):
+    return _obj({
+        'from_role': {'const': source_role},
+        'message': {'type': 'object', 'additionalProperties': True, 'maxProperties': limits['max_array_items']},
+    }, ['from_role', 'message'])
+
+
+def _feedback_schema(limits):
+    return _arr(_obj({
+        'code': {'type': 'string', 'minLength': 1, 'maxLength': 128},
+        'message': _text(limits),
+    }, []), limits['max_array_items'])
+
+
+def _projection_schema(role_id, limits):
+    limits = resolve_limits(limits)
+    text = _text(limits)
+    constraints = _arr(text, limits['max_array_items'])
+    if role_id == 'L0':
+        repo = _obj({'label': text, 'files': _arr(_relpath(limits), limits['max_array_items'])}, ['label'])
+        return _schema_document({
+            'type': 'object', 'additionalProperties': False,
+            'required': ['node_id', 'request'],
+            'properties': {
+                'node_id': _target(), 'request': text, 'constraints': constraints, 'repo': repo,
+            },
+        })
+    if role_id == 'L1':
+        return _schema_document({
+            'type': 'object', 'additionalProperties': False,
+            'required': ['node_id', 'task'],
+            'properties': {
+                'node_id': _target(), 'task': text, 'constraints': constraints,
+                'context': text, 'upstream': _upstream_schema('L0', limits),
+            },
+        })
+    if role_id == 'L2':
+        bcs = _obj({
+            'function': {'type': 'string', 'minLength': 1, 'maxLength': 256},
+            'symbols': _arr({'type': 'string', 'minLength': 1, 'maxLength': 256}, limits['max_array_items']),
+        }, [])
+        return _schema_document({
+            'type': 'object', 'additionalProperties': False,
+            'required': ['node_id', 'task'],
+            'properties': {
+                'node_id': _target(), 'task': text, 'constraints': constraints,
+                'upstream': _upstream_schema('L1', limits), 'bcs': bcs,
+                'primitives': _arr({'type': 'string', 'minLength': 1, 'maxLength': 256}, limits['max_array_items']),
+                'feedback': _feedback_schema(limits),
+            },
+        })
+    if role_id == 'L3':
+        region = _obj({
+            'start_line': {'type': 'integer', 'minimum': 1},
+            'end_line': {'type': 'integer', 'minimum': 1},
+        }, ['start_line', 'end_line'])
+        return _schema_document({
+            'type': 'object', 'additionalProperties': False,
+            'required': ['node_id', 'task'],
+            'properties': {
+                'node_id': _target(), 'task': text, 'constraints': constraints,
+                'upstream': _upstream_schema('L2', limits), 'path': _relpath(limits),
+                'region': region, 'feedback': _feedback_schema(limits),
+            },
+        })
+    raise ValueError('unknown layered role: ' + str(role_id))
+
+
+def _role_output_schema(role_id, projection, limits):
+    if role_id == 'L0':
+        return _l0_output_schema(limits)
+    if role_id == 'L1':
+        return _l1_output_schema(limits)
+    if role_id == 'L2':
+        return _l2_output_schema(projection, limits)
+    if role_id == 'L3':
+        return _l3_output_schema(projection, limits)
+    raise ValueError('unknown layered role: ' + str(role_id))
+
+
+def role_output_schema(role_id, *, projection=None, limits=None):
+    """Return the narrow Draft 2020-12 schema for one role's structured output."""
+    role_definition(role_id)
+    resolved = resolve_limits(limits)
+    if projection is not None:
+        validate_role_projection(role_id, projection, limits=resolved)
+    return copy.deepcopy(_role_output_schema(role_id, projection, resolved))
+
+
+def role_projection_schema(role_id, *, limits=None):
+    """Return the closed local-projection schema for one role."""
+    role_definition(role_id)
+    return copy.deepcopy(_projection_schema(role_id, resolve_limits(limits)))
+
+
+# ---------------------------------------------------------------------------
+# L1 hole integrity and L0 tool-call checks
+
+
+def _collect_hole_refs(node, refs):
+    if isinstance(node, dict):
+        if set(node.keys()) == {'hole'} and isinstance(node['hole'], str):
+            refs.append(node['hole'])
+            return
+        for child in node.values():
+            _collect_hole_refs(child, refs)
+    elif isinstance(node, list):
+        for child in node:
+            _collect_hole_refs(child, refs)
+
+
+def _validate_l1_holes(value):
+    declared = [row['id'] for row in value['holes']]
+    if len(declared) != len(set(declared)):
+        raise LayeredSchemaError('L1', 'hole declarations must have unique IDs')
+    refs = []
+    _collect_hole_refs(value['goal'], refs)
+    _collect_hole_refs(value['contract'], refs)
+    missing = sorted(set(refs) - set(declared))
+    if missing:
+        raise LayeredSchemaError('L1', 'hole reference is not declared in holes', missing=missing)
+
+
+def _validate_l0_tool_call(tool, arguments, limits):
+    if tool not in L0_TOOL_NAMES:
+        raise PermissionError('tool is not in the L0 read-only tool set: ' + str(tool))
+    if tool == 'read_region':
+        _safe_path(arguments['path'], limits, 'L0')
+        start, end = arguments['start_line'], arguments['end_line']
+        if start > end:
+            raise LayeredSchemaError('L0', 'read_region start_line must not exceed end_line')
+        if end - start + 1 > limits['max_tool_region_lines']:
+            raise LayeredSchemaError('L0', 'read_region span exceeds max_tool_region_lines')
+        if type(start) is not int or type(end) is not int:
+            raise LayeredSchemaError('L0', 'read_region line numbers must be integers')
+
+
+def validate_role_projection(role_id, projection, *, limits=None):
+    """Validate one closed local projection and any upstream structured message."""
+    profile = role_definition(role_id)
+    resolved = resolve_limits(limits)
+    if not isinstance(projection, dict):
+        raise LayeredSchemaError(role_id, 'local projection must be an object')
+    public(projection)
+    _validate_against(profile['projection_schema'], _projection_schema(role_id, resolved), projection)
+    if len(canonical(projection).encode('utf-8')) > resolved['max_projection_chars']:
+        raise LayeredSchemaError(role_id, 'local projection exceeds max_projection_chars')
+    if isinstance(projection.get('upstream'), dict):
+        upstream = projection['upstream']
+        source = upstream.get('from_role')
+        validate_role_output(source, upstream.get('message'), limits=resolved)
+    if role_id == 'L0':
+        for path in (projection.get('repo') or {}).get('files', []):
+            _safe_path(path, resolved, 'L0')
+    if role_id == 'L3':
+        if 'path' in projection:
+            _safe_path(projection['path'], resolved, 'L3')
+        region = projection.get('region')
+        if region:
+            if region['start_line'] > region['end_line']:
+                raise LayeredSchemaError('L3', 'projection region start_line must not exceed end_line')
+            if region['end_line'] - region['start_line'] + 1 > resolved['max_edit_region_lines']:
+                raise LayeredSchemaError('L3', 'projection region exceeds max_edit_region_lines')
+    return projection
+
+
+def validate_role_output(role_id, value, *, projection=None, limits=None):
+    """Validate a structured output against one layer's narrow schema only.
+
+    This is a shape/formal-structure gate, not business verification and not a
+    replacement for the frozen BIR/BCS/Primitive Validator.
+    """
+    profile = role_definition(role_id)
+    resolved = resolve_limits(limits)
+    if projection is not None:
+        validate_role_projection(role_id, projection, limits=resolved)
+    public(value)
+    document = _role_output_schema(role_id, projection, resolved)
+    _validate_against(profile['output_schema'], document, value)
+    if role_id == 'L0':
+        if value['kind'] == 'l0_tool_call':
+            _validate_l0_tool_call(value['tool'], value['arguments'], resolved)
+        else:
+            for finding in value['findings']:
+                _safe_path(finding['path'], resolved, 'L0')
+    elif role_id == 'L1':
+        _validate_l1_holes(value)
+    elif role_id == 'L3':
+        _safe_path(value['path'], resolved, 'L3')
+        start, end = value['start_line'], value['end_line']
+        if start > end:
+            raise LayeredSchemaError('L3', 'start_line must not exceed end_line')
+        if end - start + 1 > resolved['max_edit_region_lines']:
+            raise LayeredSchemaError('L3', 'edit span exceeds max_edit_region_lines')
+        if projection is not None:
+            if 'path' in projection and value['path'] != projection['path']:
+                raise LayeredSchemaError('L3', 'edit path differs from projected path')
+            region = projection.get('region')
+            if region and (start < region['start_line'] or end > region['end_line']):
+                raise LayeredSchemaError('L3', 'edit lies outside projected region')
+    return value
+
+
+# ---------------------------------------------------------------------------
+# Deterministic mechanical adaptation
+
+
+def _remove_trailing_commas(text):
+    output = []
+    in_string = False
+    escaped = False
+    changed = False
+    index = 0
+    length = len(text)
+    while index < length:
+        char = text[index]
+        if in_string:
+            output.append(char)
+            if escaped:
+                escaped = False
+            elif char == '\\':
+                escaped = True
+            elif char == '"':
+                in_string = False
+            index += 1
+            continue
+        if char == '"':
+            in_string = True
+            output.append(char)
+            index += 1
+            continue
+        if char == ',':
+            ahead = index + 1
+            while ahead < length and text[ahead] in ' \t\r\n':
+                ahead += 1
+            if ahead < length and text[ahead] in '}]':
+                changed = True
+                index += 1
+                continue
+        output.append(char)
+        index += 1
+    return ''.join(output), changed
+
+
+def adapt_role_output(raw):
+    """Mechanically normalize JSON transport format; never change semantics.
+
+    Allowed repairs: BOM removal, outer whitespace trim, one outer Markdown JSON
+    fence, and trailing commas before a closing object/array outside strings.
+    Field names, values, symbols, holes and types are never rewritten.
+    """
+    applied = []
+
+    def note(step):
+        if step not in applied:
+            applied.append(step)
+
+    if isinstance(raw, dict):
+        value = copy.deepcopy(raw)
+    elif isinstance(raw, str):
+        text = raw
+        if text.startswith('\ufeff'):
+            text = text[1:]
+            note('strip_bom')
+        stripped = text.strip()
+        if stripped != text:
+            text = stripped
+            note('trim_whitespace')
+        match = _FENCE_RE.match(text)
+        if match:
+            text = match.group(1)
+            note('strip_markdown_fence')
+            stripped = text.strip()
+            if stripped != text:
+                text = stripped
+                note('trim_whitespace')
+        repaired, changed = _remove_trailing_commas(text)
+        if changed:
+            text = repaired
+            note('remove_trailing_commas')
+        try:
+            value = parse(text)
+        except (ValueError, TypeError) as error:
+            raise LayeredAdaptationError('mechanical JSON parse failed: ' + str(error)) from error
+    else:
+        raise LayeredAdaptationError('role output must be a JSON object or JSON text')
+
+    try:
+        raw_digest = digest(raw)
+        adapted_digest = digest(value)
+    except (TypeError, ValueError) as error:
+        raise LayeredAdaptationError('role output is not JSON-compatible') from error
+    report = dict(applied=applied, semantic_repairs=False,
+                  raw_digest=raw_digest, adapted_digest=adapted_digest)
+    return dict(value=value, report=report)
+
+
+# ---------------------------------------------------------------------------
+# Role prompt templates
+
+
+def load_role_template(role_id, *, template_dir=None, templates=None):
+    """Load an injectable role template file (or an explicit text override)."""
+    profile = role_definition(role_id)
+    if templates is not None and role_id in templates:
+        text = templates[role_id]
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError('injected role template must be nonempty text: ' + role_id)
+        return text
+    directory = Path(template_dir) if template_dir is not None else DEFAULT_TEMPLATE_DIR
+    path = directory / profile['template_file']
+    if not path.is_file():
+        raise FileNotFoundError('role template missing: ' + str(path))
+    text = path.read_text(encoding='utf-8')
+    if not text.strip():
+        raise ValueError('role template is empty: ' + str(path))
+    return text
+
+
+def _load_templates(role_templates=None, template_dir=None):
+    overrides = dict(role_templates or {})
+    unknown = set(overrides) - set(ROLE_IDS)
+    if unknown:
+        raise ValueError('unknown role template override: ' + ', '.join(sorted(unknown)))
+    return {role: load_role_template(role, template_dir=template_dir, templates=overrides) for role in ROLE_IDS}
+
+
+# ---------------------------------------------------------------------------
+# L0 minimal read-only tools
+
+
+class ReadOnlyRepoSnapshot:
+    """Bounded read-only text snapshot; never opens sensitive paths or executes."""
+
+    def __init__(self, source=None, *, limits=None, label=None):
+        self.limits = resolve_limits(limits)
+        self.label = label or 'in-memory-snapshot'
+        self.files = {}
+        self.truncated = False
+        if source is None:
+            return
+        if isinstance(source, ReadOnlyRepoSnapshot):
+            self.label = label or source.label
+            for path, text in source.files.items():
+                if len(self.files) >= self.limits['max_scan_files']:
+                    self.truncated = True
+                    break
+                if not _is_sensitive_path(path):
+                    self.files[path] = text
+            return
+        if isinstance(source, Mapping):
+            for raw_path, text in source.items():
+                if not isinstance(raw_path, str) or not isinstance(text, str):
+                    raise TypeError('file snapshot mapping must contain string paths and texts')
+                if _is_sensitive_path(raw_path):
+                    continue
+                path = _safe_path(raw_path, self.limits)
+                if len(self.files) >= self.limits['max_scan_files']:
+                    self.truncated = True
+                    break
+                if len(text.encode('utf-8')) > self.limits['max_file_bytes'] or '\x00' in text:
+                    self.truncated = True
+                    continue
+                self.files[path] = text
+            return
+        root = Path(source).resolve()
+        if not root.is_dir():
+            raise ValueError('repo snapshot root must be a directory')
+        self.label = label or root.name
+        for directory, dirnames, filenames in os.walk(root):
+            dirnames[:] = sorted(name for name in dirnames if name not in _SKIP_DIRS)
+            rel_dir = Path(directory).relative_to(root)
+            for filename in sorted(filenames):
+                if len(self.files) >= self.limits['max_scan_files']:
+                    self.truncated = True
+                    break
+                rel = (rel_dir / filename).as_posix()
+                if rel.startswith('./'):
+                    rel = rel[2:]
+                if _is_sensitive_path(rel):
+                    continue
+                full = Path(directory) / filename
+                if full.suffix.lower() not in _TEXT_SUFFIXES:
+                    continue
+                try:
+                    if full.is_symlink():
+                        continue
+                    if full.stat().st_size > self.limits['max_file_bytes']:
+                        self.truncated = True
+                        continue
+                    data = full.read_bytes()
+                except OSError:
+                    continue
+                if b'\x00' in data:
+                    continue
+                try:
+                    self.files[rel] = data.decode('utf-8')
+                except UnicodeDecodeError:
+                    continue
+            if self.truncated:
+                break
+
+    def overview(self, max_files=None):
+        limit = self.limits['max_scan_files'] if max_files is None else min(int(max_files), self.limits['max_scan_files'])
+        paths = sorted(self.files)
+        rows = []
+        for path in paths[:limit]:
+            text = self.files[path]
+            rows.append(dict(path=path, lines=len(text.splitlines()),
+                             bytes=len(text.encode('utf-8')), language=Path(path).suffix.lstrip('.') or 'text'))
+        return dict(label=self.label, total_files=len(paths), returned_files=len(rows),
+                    truncated=self.truncated or len(paths) > limit, files=rows)
+
+    @staticmethod
+    def _python_symbols(path, text):
+        class Visitor(ast.NodeVisitor):
+            def __init__(self):
+                self.class_depth = 0
+                self.rows = []
+
+            def visit_ClassDef(self, node):
+                self.rows.append(dict(path=path, name=node.name, kind='class',
+                                      line=node.lineno, end_line=getattr(node, 'end_lineno', node.lineno)))
+                self.class_depth += 1
+                self.generic_visit(node)
+                self.class_depth -= 1
+
+            def visit_FunctionDef(self, node):
+                self.rows.append(dict(path=path, name=node.name,
+                                      kind='method' if self.class_depth else 'function',
+                                      line=node.lineno, end_line=getattr(node, 'end_lineno', node.lineno)))
+                self.generic_visit(node)
+
+            visit_AsyncFunctionDef = visit_FunctionDef
+
+        try:
+            tree = ast.parse(text, filename=path)
+        except (SyntaxError, ValueError):
+            return []
+        visitor = Visitor()
+        visitor.visit(tree)
+        return visitor.rows
+
+    def find_symbol(self, symbol, kind='any', limit=None):
+        if not isinstance(symbol, str) or not symbol:
+            raise ValueError('symbol must be a nonempty string')
+        if kind not in {'any', 'function', 'class', 'method', 'text'}:
+            raise ValueError('unknown symbol kind: ' + str(kind))
+        limit = self.limits['max_array_items'] if limit is None else min(int(limit), self.limits['max_array_items'])
+        matches = []
+        for path in sorted(self.files):
+            text = self.files[path]
+            if path.endswith('.py'):
+                for row in self._python_symbols(path, text):
+                    if row['name'] == symbol and (kind == 'any' or row['kind'] == kind):
+                        matches.append(row)
+            elif kind in {'any', 'text'}:
+                pattern = re.compile(r'\b' + re.escape(symbol) + r'\b')
+                for number, line in enumerate(text.splitlines(), 1):
+                    if pattern.search(line):
+                        matches.append(dict(path=path, name=symbol, kind='text', line=number, end_line=number))
+        matches.sort(key=lambda row: (row['path'], row['line'], row['kind']))
+        return dict(symbol=symbol, kind=kind, total=len(matches), returned=min(len(matches), limit),
+                    truncated=len(matches) > limit, matches=matches[:limit])
+
+    def read_region(self, path, start_line, end_line):
+        _safe_path(path, self.limits, 'L0')
+        if path not in self.files:
+            raise KeyError('path is not in the read-only snapshot: ' + str(path))
+        if type(start_line) is not int or type(end_line) is not int or start_line < 1 or end_line < 1:
+            raise ValueError('line numbers must be positive integers')
+        if start_line > end_line:
+            raise ValueError('start_line must not exceed end_line')
+        if end_line - start_line + 1 > self.limits['max_tool_region_lines']:
+            raise ValueError('read region exceeds max_tool_region_lines')
+        lines = self.files[path].splitlines()
+        if end_line > len(lines):
+            raise ValueError('end_line exceeds file line count')
+        return dict(path=path, start_line=start_line, end_line=end_line, total_lines=len(lines),
+                    text='\n'.join(lines[start_line - 1:end_line]))
+
+    def find_references(self, symbol, limit=None):
+        if not isinstance(symbol, str) or not symbol:
+            raise ValueError('symbol must be a nonempty string')
+        limit = self.limits['max_array_items'] if limit is None else min(int(limit), self.limits['max_array_items'])
+        rows = []
+        pattern = re.compile(r'\b' + re.escape(symbol) + r'\b')
+        for path in sorted(self.files):
+            text = self.files[path]
+            lines = text.splitlines()
+            if path.endswith('.py') and _IDENTIFIER_RE.match(symbol):
+                found = []
+                try:
+                    for token in tokenize.generate_tokens(io.StringIO(text).readline):
+                        if token.type == tokenize.NAME and token.string == symbol:
+                            line_no = token.start[0]
+                            line_text = lines[line_no - 1] if 0 < line_no <= len(lines) else ''
+                            found.append(dict(path=path, line=line_no, column=token.start[1] + 1, text=line_text))
+                except (tokenize.TokenError, IndentationError):
+                    found = []
+                if found:
+                    rows.extend(found)
+                    continue
+            for number, line in enumerate(lines, 1):
+                match = pattern.search(line)
+                if match:
+                    rows.append(dict(path=path, line=number, column=match.start() + 1, text=line))
+        rows.sort(key=lambda row: (row['path'], row['line'], row['column']))
+        return dict(symbol=symbol, total=len(rows), returned=min(len(rows), limit),
+                    truncated=len(rows) > limit, references=rows[:limit])
+
+    def ask_user(self, question, options=None):
+        if not isinstance(question, str) or not question.strip():
+            raise ValueError('question must be a nonempty string')
+        options = list(options or [])
+        if len(options) > self.limits['max_array_items']:
+            raise ValueError('too many user options')
+        return dict(status='AWAITING_USER', question=question, options=options)
+
+
+class L0ReadOnlyTools:
+    """Minimal L0 read-only tool surface; editing and execution are absent."""
+
+    DESCRIPTIONS = {
+        'repo_overview': 'List bounded text files in the read-only repository snapshot.',
+        'find_symbol': 'Find a function, method, class or text symbol in the snapshot.',
+        'read_region': 'Read a bounded line range from one snapshot file.',
+        'find_references': 'Find bounded identifier occurrences in the snapshot.',
+        'ask_user': 'Emit a structured clarification request; never contacts a live user.',
+    }
+
+    def __init__(self, repo=None, *, limits=None, label=None):
+        self.limits = resolve_limits(limits)
+        if isinstance(repo, ReadOnlyRepoSnapshot):
+            self.repo = ReadOnlyRepoSnapshot(repo, limits=self.limits, label=label)
+        else:
+            self.repo = ReadOnlyRepoSnapshot(repo, limits=self.limits, label=label)
+
+    def tool_names(self):
+        return L0_TOOL_NAMES
+
+    def definitions(self):
+        arguments = _l0_tool_argument_schemas(self.limits)
+        return [dict(type='function',
+                     function=dict(name=name, description=self.DESCRIPTIONS[name],
+                                   parameters=copy.deepcopy(arguments[name])),
+                     policy=dict(permission='l0:read-only', read_only=True, mutates=False, executes=False))
+                for name in L0_TOOL_NAMES]
+
+    def _dispatch(self, name, arguments):
+        if name == 'repo_overview':
+            return self.repo.overview(arguments.get('max_files'))
+        if name == 'find_symbol':
+            return self.repo.find_symbol(arguments['symbol'], arguments.get('kind', 'any'), arguments.get('limit'))
+        if name == 'read_region':
+            return self.repo.read_region(arguments['path'], arguments['start_line'], arguments['end_line'])
+        if name == 'find_references':
+            return self.repo.find_references(arguments['symbol'], arguments.get('limit'))
+        if name == 'ask_user':
+            return self.repo.ask_user(arguments['question'], arguments.get('options'))
+        raise KeyError('tool is not registered: ' + str(name))
+
+    def call(self, name, arguments):
+        if name not in L0_TOOL_NAMES:
+            raise PermissionError('tool is not in the L0 read-only tool set: ' + str(name))
+        if not isinstance(arguments, dict):
+            raise TypeError('L0 tool arguments must be an object')
+        public(arguments)
+        _validate_against('layered_l0_tool_arguments_v1', _l0_tool_argument_schemas(self.limits)[name], arguments)
+        _validate_l0_tool_call(name, arguments, self.limits)
+        data = public(self._dispatch(name, arguments))
+        result = dict(kind='l0_tool_observation', tool=name, status='OK', read_only=True,
+                      authority='observation-only', data=data, training_eligible=False)
+        public(result)
+        if len(canonical(result).encode('utf-8')) > self.limits['max_tool_result_chars']:
+            raise ValueError('L0 tool result exceeds max_tool_result_chars')
+        return result
+
+
+# ---------------------------------------------------------------------------
+# Role-annotated trajectory and stateless invocation
+
+
+def _trajectory_error(error):
+    category = ('PERMISSION_DENIED' if isinstance(error, PermissionError) else
+                'ADAPTATION_ERROR' if isinstance(error, LayeredAdaptationError) else
+                'SCHEMA_ERROR' if isinstance(error, (SchemaError, LayeredSchemaError)) else
+                'PROTOCOL_ERROR')
+    try:
+        detail = failure(error, 'layered.invoke', category)
+        public(detail)
+        return detail
+    except (ValueError, TypeError):
+        return dict(stage='layered.invoke', category=category,
+                    reason='sensitive or private diagnostic withheld', error_type=type(error).__name__)
+
+
+class LayeredTrajectory:
+    """Append-only trajectory records; every role invocation is role-annotated."""
+
+    def __init__(self, store=None):
+        self.store = store
+        self.records = []
+        self.handoffs = []
+
+    def _artifact(self, value):
+        if self.store is None or value is None:
+            return None
+        try:
+            public(value)
+        except (ValueError, TypeError):
+            return None
+        return self.store.artifact(value)
+
+    def record(self, entry):
+        entry = copy.deepcopy(entry)
+        if entry.get('training_eligible') is True:
+            raise ValueError('training_eligible must remain False')
+        role_id = entry.get('role')
+        if role_id in ROLE_IDS:
+            profile = role_definition(role_id)
+            entry.setdefault('role_name', profile['name'])
+            entry.setdefault('layer_index', profile['layer_index'])
+        entry['training_eligible'] = False
+        entry.setdefault('version', LAYERED_VERSION)
+        entry.setdefault('kind', 'layered-role-trajectory')
+        public(entry)
+        if self.store is not None:
+            record_id = 'layered-record:' + digest([entry.get('trajectory_id'), entry.get('invocation_id'),
+                                                    entry.get('role'), entry.get('kind')])
+            self.store.append('raw', record_id, entry)
+        self.records.append(copy.deepcopy(entry))
+        return copy.deepcopy(entry)
+
+    def record_invocation(self, *, role_id, trajectory_id, invocation_id, node_id, status,
+                          projection=None, raw=None, adapted=None, message=None,
+                          adaptation=None, transport=None, template_digest=None,
+                          schema_digest=None, error=None):
+        profile = role_definition(role_id)
+        entry = dict(
+            version=LAYERED_VERSION, kind='layered-role-trajectory',
+            trajectory_id=trajectory_id, invocation_id=invocation_id,
+            role=role_id, role_name=profile['name'], layer_index=profile['layer_index'],
+            node_id=node_id, status=status, transport=transport or 'unspecified',
+            session_policy='stateless-single-role',
+            projection_digest=_digest_or_none(projection),
+            raw_digest=_digest_or_none(raw),
+            adapted_digest=_digest_or_none(adapted),
+            message_digest=_digest_or_none(message),
+            template_digest=template_digest, schema_digest=schema_digest,
+            adaptation=copy.deepcopy(adaptation or {'applied': [], 'semantic_repairs': False}),
+            training_eligible=False,
+        )
+        if error is not None:
+            entry['error'] = _trajectory_error(error)
+        for field, value in (('projection_ref', projection), ('raw_ref', raw),
+                             ('adapted_ref', adapted), ('message_ref', message)):
+            ref = self._artifact(value)
+            if ref is not None:
+                entry[field] = ref
+        public(entry)
+        if self.store is not None:
+            record_id = 'layered-trajectory:' + digest([trajectory_id, invocation_id])
+            self.store.append('raw', record_id, entry)
+        self.records.append(copy.deepcopy(entry))
+        return copy.deepcopy(entry)
+
+    def record_handoff(self, *, trajectory_id, from_role, to_role, message, node_id):
+        profile = role_definition(from_role)
+        entry = dict(
+            version=LAYERED_VERSION, kind='layered-handoff',
+            trajectory_id=trajectory_id, from_role=from_role, to_role=to_role,
+            role=from_role, role_name=profile['name'], layer_index=profile['layer_index'],
+            from_invocation_id=message.get('invocation_id'), node_id=node_id,
+            message_digest=digest(message['content']),
+            session_policy='runtime-structured-message', training_eligible=False,
+        )
+        public(entry)
+        if self.store is not None:
+            record_id = 'layered-handoff:' + digest([trajectory_id, from_role, to_role, entry['message_digest']])
+            self.store.append('raw', record_id, entry)
+        self.handoffs.append(copy.deepcopy(entry))
+        return copy.deepcopy(entry)
+
+
+class StatelessRoleInvoker:
+    """Invoke one role at a time with a fresh request; keep no conversation history."""
+
+    def __init__(self, producer, *, template_dir=None, role_templates=None, limits=None, trajectory=None):
+        if not (callable(getattr(producer, 'propose', None)) or callable(producer)):
+            raise TypeError('producer must provide propose(request) or be callable')
+        self.producer = producer
+        self.limits = resolve_limits(limits)
+        self.templates = _load_templates(role_templates=role_templates, template_dir=template_dir)
+        self.trajectory = trajectory
+
+    def template(self, role_id):
+        role_definition(role_id)
+        return self.templates[role_id]
+
+    def build_request(self, role_id, projection):
+        profile = role_definition(role_id)
+        validate_role_projection(role_id, projection, limits=self.limits)
+        projection_copy = copy.deepcopy(projection)
+        schema = _role_output_schema(role_id, projection_copy, self.limits)
+        request = dict(
+            version=LAYERED_VERSION,
+            role=dict((key, copy.deepcopy(list(profile[key]) if key == 'allowed_tools' else profile[key])) for key in
+                      ('id', 'name', 'display_name', 'layer_index', 'description', 'allowed_tools', 'can_edit', 'can_execute')),
+            system_prompt=self.templates[role_id],
+            response_schema=copy.deepcopy(schema),
+            projection=projection_copy,
+            session_policy=dict(stateless=True, single_role=True, conversation_history=False,
+                                cross_layer_transport='runtime-structured-message'),
+        )
+        # The operator-injected prompt is trusted config and is never persisted;
+        # scan only the structured payload/schema/projection for private fields.
+        public({key: value for key, value in request.items() if key != 'system_prompt'})
+        return request
+
+    def _call_producer(self, request):
+        method = getattr(self.producer, 'propose', None)
+        if not callable(method):
+            method = self.producer
+        return method(copy.deepcopy(request))
+
+    @staticmethod
+    def _unwrap(response):
+        if isinstance(response, dict) and 'data' in response and 'kind' not in response:
+            transport = response.get('transport')
+            return response.get('data'), (transport if isinstance(transport, str) and transport else 'unspecified')
+        return response, 'unspecified'
+
+    def _remember(self, **kwargs):
+        if self.trajectory is not None:
+            return self.trajectory.record_invocation(**kwargs)
+        return None
+
+    def invoke(self, role_id, projection, *, trajectory_id=None, invocation_id=None):
+        profile = role_definition(role_id)
+        trajectory_id = trajectory_id or ('trajectory-' + uuid.uuid4().hex)
+        invocation_id = invocation_id or ('inv-' + uuid.uuid4().hex)
+        node_id = projection.get('node_id') if isinstance(projection, dict) and isinstance(projection.get('node_id'), str) else None
+        template_digest = digest(self.templates[role_id])
+        try:
+            request = self.build_request(role_id, projection)
+        except Exception as error:
+            safe_projection = projection
+            try:
+                public(projection)
+            except (ValueError, TypeError):
+                safe_projection = None
+            try:
+                self._remember(role_id=role_id, trajectory_id=trajectory_id, invocation_id=invocation_id,
+                               node_id=node_id, status='REJECTED', projection=safe_projection,
+                               template_digest=template_digest, error=error)
+            except Exception:
+                pass
+            raise
+
+        schema_digest = digest(request['response_schema'])
+        raw = None
+        raw_safe = False
+        adapted = None
+        transport = 'unspecified'
+        recorded = False
+        try:
+            response = self._call_producer(request)
+            raw, transport = self._unwrap(response)
+            safe(raw)
+            public(raw)
+            raw_safe = True
+            adapted = adapt_role_output(raw)
+            public(adapted['value'])
+            message = validate_role_output(role_id, adapted['value'], projection=request['projection'], limits=self.limits)
+            envelope = dict(
+                version=LAYERED_VERSION, kind='layered_role_message',
+                role=role_id, role_name=profile['name'], layer_index=profile['layer_index'],
+                node_id=request['projection']['node_id'],
+                invocation_id=invocation_id, trajectory_id=trajectory_id,
+                content=copy.deepcopy(message), adaptation=copy.deepcopy(adapted['report']),
+                transport=transport, training_eligible=False,
+            )
+            public(envelope)
+            self._remember(role_id=role_id, trajectory_id=trajectory_id, invocation_id=invocation_id,
+                           node_id=node_id, status='ACCEPTED', projection=request['projection'],
+                           raw=raw, adapted=adapted['value'], message=message,
+                           adaptation=adapted['report'], transport=transport,
+                           template_digest=template_digest, schema_digest=schema_digest)
+            recorded = True
+            return envelope
+        except Exception as error:
+            if not recorded:
+                try:
+                    self._remember(role_id=role_id, trajectory_id=trajectory_id, invocation_id=invocation_id,
+                                   node_id=node_id, status='REJECTED', projection=request['projection'],
+                                   raw=raw if raw_safe else None, adapted=(adapted['value'] if adapted else None),
+                                   adaptation=(adapted['report'] if adapted else None), transport=transport,
+                                   template_digest=template_digest, schema_digest=schema_digest, error=error)
+                except Exception:
+                    pass
+            raise
+
+
+class LayeredRuntime:
+    """Offline coordinator: stateless invocations + Runtime-owned structured handoffs."""
+
+    def __init__(self, producer, *, store=None, template_dir=None, role_templates=None,
+                 limits=None, repo=None):
+        self.limits = resolve_limits(limits)
+        self.trajectory = LayeredTrajectory(store)
+        self.l0_tools = L0ReadOnlyTools(repo, limits=self.limits)
+        self.invoker = StatelessRoleInvoker(producer, template_dir=template_dir,
+                                            role_templates=role_templates,
+                                            limits=self.limits, trajectory=self.trajectory)
+
+    def invoke(self, role_id, projection, *, trajectory_id=None, invocation_id=None):
+        return self.invoker.invoke(role_id, projection, trajectory_id=trajectory_id,
+                                   invocation_id=invocation_id)
+
+    def handoff(self, message, to_role, *, local_projection, trajectory_id=None):
+        if not isinstance(message, dict) or message.get('kind') != 'layered_role_message':
+            raise ValueError('Runtime handoff requires a layered_role_message envelope')
+        origin = message.get('role')
+        if origin not in ROLE_IDS:
+            raise ValueError('message lacks a valid role annotation')
+        if message.get('training_eligible') is not False:
+            raise ValueError('training_eligible must always be False')
+        if (origin, to_role) not in ALLOWED_HANDOFFS:
+            raise PermissionError('role handoff is not allowed: ' + str(origin) + ' -> ' + str(to_role))
+        validate_role_output(origin, message.get('content'), limits=self.limits)
+        if not isinstance(local_projection, dict):
+            raise ValueError('local_projection must be an object')
+        forbidden = {'upstream', 'history', 'messages', 'conversation', 'conversation_history',
+                     'system_prompt', 'response_schema', 'role'}
+        leaked = sorted(forbidden.intersection(local_projection))
+        if leaked:
+            raise ValueError('Runtime owns structured handoff fields; remove: ' + ', '.join(leaked))
+        projection = copy.deepcopy(local_projection)
+        projection.setdefault('node_id', message.get('node_id'))
+        projection['upstream'] = dict(from_role=origin, message=copy.deepcopy(message['content']))
+        validate_role_projection(to_role, projection, limits=self.limits)
+        trajectory_id = trajectory_id or message.get('trajectory_id') or ('trajectory-' + uuid.uuid4().hex)
+        self.trajectory.record_handoff(trajectory_id=trajectory_id, from_role=origin, to_role=to_role,
+                                       message=message, node_id=projection['node_id'])
+        return projection
+
+    def call_l0_tool(self, message):
+        if not isinstance(message, dict) or message.get('role') != 'L0':
+            raise PermissionError('only L0 may call L0 read-only tools')
+        if message.get('kind') != 'layered_role_message':
+            raise ValueError('L0 tool call requires a layered_role_message envelope')
+        content = message.get('content')
+        validate_role_output('L0', content, limits=self.limits)
+        if content.get('kind') != 'l0_tool_call':
+            raise ValueError('L0 message is not an l0_tool_call')
+        return self.l0_tools.call(content['tool'], content['arguments'])
