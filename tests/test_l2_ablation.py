@@ -373,7 +373,8 @@ class L2AblationTests(unittest.TestCase):
 
     def _run(self, script, *, limit=60, max_retries=0, min_interval=0.0, clock=None,
              sleep=None, allow_synthetic=True, tasks_override=None, store_root=None,
-             rate_backoff=0.0, transport_backoff=0.0):
+             rate_backoff=0.0, transport_backoff=0.0, retrieval_top_n=10,
+             retrieval_max_chars=32000):
         transport = httpx.MockTransport(script.handler)
         kwargs = dict(
             environ=TEST_ENV, transport=transport,
@@ -385,6 +386,8 @@ class L2AblationTests(unittest.TestCase):
             rate_limit_backoff_seconds=rate_backoff,
             allow_synthetic_repair=allow_synthetic,
             tasks_override=tasks_override,
+            retrieval_top_n=retrieval_top_n,
+            retrieval_max_chars=retrieval_max_chars,
         )
         if clock is not None:
             kwargs['clock'] = clock.clock
@@ -449,6 +452,39 @@ class L2AblationTests(unittest.TestCase):
             result = expand._run_hidden_cases(
                 root, path=task['path'], function=task['function'], cases=task['hidden_cases'])
             self.assertEqual(result['status'], 'FAIL')
+
+    def test_arm_c_l2_projection_uses_real_retrieval_without_binding(self):
+        task = TASKS['ablation:canonical_csv_row']
+        script = Script()
+        result = self._run(script, tasks_override=[task], retrieval_top_n=3,
+                           retrieval_max_chars=12000)
+        self.assertEqual(result['status'], 'COMPLETED')
+        self.assertEqual(result['retrieval']['top_n'], 3)
+        self.assertEqual(result['retrieval']['max_chars'], 12000)
+        self.assertIs(result['retrieval']['binding_authorized'], False)
+        self.assertIs(result['retrieval']['training_eligible'], False)
+
+        l2_calls = [call for call in script.calls
+                    if call['node'] == task['id'] and call['role'] == 'L2']
+        self.assertEqual(len(l2_calls), 1)
+        projection = l2_calls[0]['projection']
+        self.assertEqual(projection['primitives'], [])
+        self.assertEqual([row['id'] for row in projection['symbol_scope']['external']],
+                         task['symbols'])
+        self.assertNotIn('只使用', projection['task'])
+        self.assertFalse(any(row.endswith('/sym:result') for row in projection['bcs']['symbols']))
+        retrieved = projection['primitive_projection']
+        self.assertEqual(retrieved['evidence']['top_n'], 3)
+        self.assertEqual(retrieved['evidence']['max_chars'], 12000)
+        self.assertTrue(retrieved['evidence']['injection']['injected_ids'])
+        self.assertLessEqual(retrieved['evidence']['injection']['returned_count'], 3)
+        self.assertFalse(retrieved['evidence']['binding_authorized'])
+        self.assertFalse(retrieved['evidence']['execution_eligible'])
+        self.assertTrue(retrieved['evidence']['catalog']['digest'])
+        self.assertTrue(retrieved['evidence']['providers']['digest'])
+        self.assertEqual(retrieved['evidence']['injection']['formal_ids'], [])
+        self.assertTrue(all(row['candidate_class'] == 'reference_candidate'
+                            for row in retrieved['reference_candidates']))
 
     def test_three_arm_sequences_rotation_budget_and_decoding_params(self):
         script = Script()

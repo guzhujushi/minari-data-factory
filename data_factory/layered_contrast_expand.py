@@ -231,11 +231,15 @@ def _task_record(*, task_id, function, path, signature, return_type, description
                  hidden_cases=(), group, injected=False, injection_kind=None):
     source = _task_source(function, signature, return_type)
     snapshot = layered.L3PatchSnapshot({path: source})
+    # ``names``/``local_name`` remain accepted for fixture compatibility, but
+    # only real signature parameters become external BCS symbols. Internal
+    # locals are L3 implementation details, not L1/BCS declarations.
+    symbols = _symbols(function, *layered.signature_parameters(signature))
     return dict(
         id=task_id, function=function, path=path, source=source,
         task=description, constraints=list(constraints),
         primitives=list(primitives) or list(EXPERIMENT_PRIMITIVES.get(function, [])),
-        symbols=_symbols(function, *names), local_symbol=_symbols(function, local_name)[0],
+        symbols=symbols,
         output_type=copy.deepcopy(output_type),
         region=dict(start_line=1, end_line=len(source.splitlines())),
         base_hash=snapshot.base_hash,

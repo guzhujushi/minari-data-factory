@@ -1,0 +1,3786 @@
+{
+  "api_calls_made": 0,
+  "arms": {
+    "A": {
+      "artifacts": 18,
+      "available": true,
+      "counts": {
+        "artifacts": 18,
+        "business_failures": 0,
+        "calls": 6,
+        "handoffs": 0,
+        "l2_gaps": 0,
+        "records": 12,
+        "repair_items": 0,
+        "repair_results": 0,
+        "retries": 0,
+        "routes": 0,
+        "trajectories": 6,
+        "transport_failures": 0
+      },
+      "observed_tasks": [
+        {
+          "calls": [
+            {
+              "attempt": 1,
+              "call_kind": "original",
+              "completed": true,
+              "completion_tokens": 714,
+              "duration_ms": 138158,
+              "error_keywords": null,
+              "error_length": 0,
+              "error_type": null,
+              "layer": "L3",
+              "outcome": "VALID",
+              "prompt_tokens": 1611,
+              "status": "ACCEPTED",
+              "task_id": "ablation:acl_decision",
+              "total_tokens": 2325,
+              "training_eligible": false
+            }
+          ],
+          "handoffs": [],
+          "observed_roles": [
+            "L3"
+          ],
+          "retries": [],
+          "routes": [],
+          "task_id": "ablation:acl_decision",
+          "trajectories": [
+            {
+              "adaptation": {
+                "adapted_digest": "5efaaef415d3ccea0c64d88c375136042a75fbbfac9761d163d0c6063338fd8a",
+                "applied": [],
+                "raw_digest": "7dc1b750c039943191ef3d1fb237a365d56a759df2517beb43c8ec6bd14cf3dd",
+                "semantic_repairs": false
+              },
+              "attempt": 1,
+              "call_kind": "original",
+              "error_length": 0,
+              "error_type": null,
+              "invocation_id": "df-l2-ablation-20261221-A:l2-ablation:ablation:acl_decision:L3",
+              "layer_index": 3,
+              "message": {
+                "base_hash_present": true,
+                "kind": "l3_local_edit",
+                "mode": "patch",
+                "original_length": 112,
+                "path": "src/backend/acl_eval.py",
+                "prefix_length": 0,
+                "present": true,
+                "replacement_length": 2140,
+                "suffix_length": 0,
+                "target": "ablation:acl_decision"
+              },
+              "projection": {
+                "bcs_function": null,
+                "bcs_symbol_count": 0,
+                "bcs_symbols": [],
+                "constraints_count": 5,
+                "keys": [
+                  "base_hash",
+                  "constraints",
+                  "node_id",
+                  "path",
+                  "region",
+                  "task"
+                ],
+                "legacy_result_only_hint": false,
+                "primitives": [],
+                "primitives_count": 0,
+                "projection_digest": "4721db74ad8700830c28af1068e7bef121c3035f02c06c495f0985c8ebdd3ff2",
+                "schema_digest": "c37c0e66cfcfff4717beac7780ee77755e5aa433ffe954517081ba65113e6609",
+                "task_length": 805,
+                "upstream_from_role": null,
+                "upstream_holes_count": 0,
+                "upstream_message_kind": null,
+                "upstream_present": false
+              },
+              "role": "L3",
+              "status": "ACCEPTED",
+              "training_eligible": false,
+              "transport": "http"
+            }
+          ]
+        },
+        {
+          "calls": [
+            {
+              "attempt": 1,
+              "call_kind": "original",
+              "completed": true,
+              "completion_tokens": 449,
+              "duration_ms": 20708,
+              "error_keywords": null,
+              "error_length": 0,
+              "error_type": null,
+              "layer": "L3",
+              "outcome": "VALID",
+              "prompt_tokens": 1598,
+              "status": "ACCEPTED",
+              "task_id": "ablation:canonical_csv_row",
+              "total_tokens": 2047,
+              "training_eligible": false
+            }
+          ],
+          "handoffs": [],
+          "observed_roles": [
+            "L3"
+          ],
+          "retries": [],
+          "routes": [],
+          "task_id": "ablation:canonical_csv_row",
+          "trajectories": [
+            {
+              "adaptation": {
+                "adapted_digest": "9f6428ac1768f4916dc1d0310465b5d336180971c448b68aedb3565f1357718b",
+                "applied": [],
+                "raw_digest": "5ff72c2941b8c44681362a37ba4365db584468e6e3db880d275955384eac73e0",
+                "semantic_repairs": false
+              },
+              "attempt": 1,
+              "call_kind": "original",
+              "error_length": 0,
+              "error_type": null,
+              "invocation_id": "df-l2-ablation-20261221-A:l2-ablation:ablation:canonical_csv_row:L3",
+              "layer_index": 3,
+              "message": {
+                "base_hash_present": true,
+                "kind": "l3_local_edit",
+                "mode": "patch",
+                "original_length": 96,
+                "path": "src/backend/export_csv.py",
+                "prefix_length": 0,
+                "present": true,
+                "replacement_length": 1009,
+                "suffix_length": 0,
+                "target": "ablation:canonical_csv_row"
+              },
+              "projection": {
+                "bcs_function": null,
+                "bcs_symbol_count": 0,
+                "bcs_symbols": [],
+                "constraints_count": 5,
+                "keys": [
+                  "base_hash",
+                  "constraints",
+                  "node_id",
+                  "path",
+                  "region",
+                  "task"
+                ],
+                "legacy_result_only_hint": false,
+                "primitives": [],
+                "primitives_count": 0,
+                "projection_digest": "6ba66f7ad45c0fd4bd038fff8d80f26a39116382c43a420142f43a5b82dd0647",
+                "schema_digest": "0453d5a970cfa79a40b0d0362a4025b765001b8a6cf9fbfe8b915fabde3f35bb",
+                "task_length": 631,
+                "upstream_from_role": null,
+                "upstream_holes_count": 0,
+                "upstream_message_kind": null,
+                "upstream_present": false
+              },
+              "role": "L3",
+              "status": "ACCEPTED",
+              "training_eligible": false,
+              "transport": "http"
+            }
+          ]
+        },
+        {
+          "calls": [
+            {
+              "attempt": 1,
+              "call_kind": "original",
+              "completed": true,
+              "completion_tokens": 395,
+              "duration_ms": 75120,
+              "error_keywords": null,
+              "error_length": 0,
+              "error_type": null,
+              "layer": "L3",
+              "outcome": "VALID",
+              "prompt_tokens": 1587,
+              "status": "ACCEPTED",
+              "task_id": "ablation:fnv1a_shard",
+              "total_tokens": 1982,
+              "training_eligible": false
+            }
+          ],
+          "handoffs": [],
+          "observed_roles": [
+            "L3"
+          ],
+          "retries": [],
+          "routes": [],
+          "task_id": "ablation:fnv1a_shard",
+          "trajectories": [
+            {
+              "adaptation": {
+                "adapted_digest": "28ad613b2f88605dbf0f5eb28ff6b82900e654b8106ba979cc4cc58d7714cb98",
+                "applied": [],
+                "raw_digest": "0ec1896a5144b1363ca9eedbeb84e323ad40bb4f3044147bf1380eccb92705cf",
+                "semantic_repairs": false
+              },
+              "attempt": 1,
+              "call_kind": "original",
+              "error_length": 0,
+              "error_type": null,
+              "invocation_id": "df-l2-ablation-20261221-A:l2-ablation:ablation:fnv1a_shard:L3",
+              "layer_index": 3,
+              "message": {
+                "base_hash_present": true,
+                "kind": "l3_local_edit",
+                "mode": "patch",
+                "original_length": 81,
+                "path": "src/backend/shard_router.py",
+                "prefix_length": 0,
+                "present": true,
+                "replacement_length": 714,
+                "suffix_length": 0,
+                "target": "ablation:fnv1a_shard"
+              },
+              "projection": {
+                "bcs_function": null,
+                "bcs_symbol_count": 0,
+                "bcs_symbols": [],
+                "constraints_count": 4,
+                "keys": [
+                  "base_hash",
+                  "constraints",
+                  "node_id",
+                  "path",
+                  "region",
+                  "task"
+                ],
+                "legacy_result_only_hint": false,
+                "primitives": [],
+                "primitives_count": 0,
+                "projection_digest": "a275059425ea6bce01e06281b5e16ebb9193e00810f498cceb1f2ff1d6b382ea",
+                "schema_digest": "4c96dc1feb7539a4a0bafcb900fa3a0b37e50a9946178454b4f74a9e45474b6b",
+                "task_length": 620,
+                "upstream_from_role": null,
+                "upstream_holes_count": 0,
+                "upstream_message_kind": null,
+                "upstream_present": false
+              },
+              "role": "L3",
+              "status": "ACCEPTED",
+              "training_eligible": false,
+              "transport": "http"
+            }
+          ]
+        },
+        {
+          "calls": [
+            {
+              "attempt": 1,
+              "call_kind": "original",
+              "completed": true,
+              "completion_tokens": 594,
+              "duration_ms": 198294,
+              "error_keywords": null,
+              "error_length": 0,
+              "error_type": null,
+              "layer": "L3",
+              "outcome": "VALID",
+              "prompt_tokens": 1611,
+              "status": "ACCEPTED",
+              "task_id": "ablation:semver_bump",
+              "total_tokens": 2205,
+              "training_eligible": false
+            }
+          ],
+          "handoffs": [],
+          "observed_roles": [
+            "L3"
+          ],
+          "retries": [],
+          "routes": [],
+          "task_id": "ablation:semver_bump",
+          "trajectories": [
+            {
+              "adaptation": {
+                "adapted_digest": "b6ba654b823b04c0dd29789a8034ef282ce6de6c97fb4bec09516234d73a816e",
+                "applied": [],
+                "raw_digest": "27d8d20508ff59692599f3fe6525e9ca5f8f1bcc34788933213111fbe60b068e",
+                "semantic_repairs": false
+              },
+              "attempt": 1,
+              "call_kind": "original",
+              "error_length": 0,
+              "error_type": null,
+              "invocation_id": "df-l2-ablation-20261221-A:l2-ablation:ablation:semver_bump:L3",
+              "layer_index": 3,
+              "message": {
+                "base_hash_present": true,
+                "kind": "l3_local_edit",
+                "mode": "patch",
+                "original_length": 83,
+                "path": "src/backend/semver_bump.py",
+                "prefix_length": 0,
+                "present": true,
+                "replacement_length": 1297,
+                "suffix_length": 0,
+                "target": "ablation:semver_bump"
+              },
+              "projection": {
+                "bcs_function": null,
+                "bcs_symbol_count": 0,
+                "bcs_symbols": [],
+                "constraints_count": 5,
+                "keys": [
+                  "base_hash",
+                  "constraints",
+                  "node_id",
+                  "path",
+                  "region",
+                  "task"
+                ],
+                "legacy_result_only_hint": false,
+                "primitives": [],
+                "primitives_count": 0,
+                "projection_digest": "d6e8acaba1df74b3cc8d495eb1e9bdb4dad3f0dbde1ada3d7011b75c2ebc21a0",
+                "schema_digest": "1014a27d787119098c9a16979048646ff26c54b217b72b433f4e6d282a58651d",
+                "task_length": 662,
+                "upstream_from_role": null,
+                "upstream_holes_count": 0,
+                "upstream_message_kind": null,
+                "upstream_present": false
+              },
+              "role": "L3",
+              "status": "ACCEPTED",
+              "training_eligible": false,
+              "transport": "http"
+            }
+          ]
+        },
+        {
+          "calls": [
+            {
+              "attempt": 1,
+              "call_kind": "original",
+              "completed": true,
+              "completion_tokens": 507,
+              "duration_ms": 168023,
+              "error_keywords": null,
+              "error_length": 0,
+              "error_type": null,
+              "layer": "L3",
+              "outcome": "VALID",
+              "prompt_tokens": 1657,
+              "status": "ACCEPTED",
+              "task_id": "ablation:uvarint_cursor",
+              "total_tokens": 2164,
+              "training_eligible": false
+            }
+          ],
+          "handoffs": [],
+          "observed_roles": [
+            "L3"
+          ],
+          "retries": [],
+          "routes": [],
+          "task_id": "ablation:uvarint_cursor",
+          "trajectories": [
+            {
+              "adaptation": {
+                "adapted_digest": "a822f16c9cfb41151d634f65bda2fef88450accb6c9ab63ff438d441799ff185",
+                "applied": [],
+                "raw_digest": "9887c01097a6ae2d3bdd502c2b82e3eee4873c368960a15451646e7f0edcf57d",
+                "semantic_repairs": false
+              },
+              "attempt": 1,
+              "call_kind": "original",
+              "error_length": 0,
+              "error_type": null,
+              "invocation_id": "df-l2-ablation-20261221-A:l2-ablation:ablation:uvarint_cursor:L3",
+              "layer_index": 3,
+              "message": {
+                "base_hash_present": true,
+                "kind": "l3_local_edit",
+                "mode": "patch",
+                "original_length": 89,
+                "path": "src/backend/wire_uvarint.py",
+                "prefix_length": 0,
+                "present": true,
+                "replacement_length": 1167,
+                "suffix_length": 0,
+                "target": "ablation:uvarint_cursor"
+              },
+              "projection": {
+                "bcs_function": null,
+                "bcs_symbol_count": 0,
+                "bcs_symbols": [],
+                "constraints_count": 5,
+                "keys": [
+                  "base_hash",
+                  "constraints",
+                  "node_id",
+                  "path",
+                  "region",
+                  "task"
+                ],
+                "legacy_result_only_hint": false,
+                "primitives": [],
+                "primitives_count": 0,
+                "projection_digest": "40acfadf775318d709cca61c3b63c62bfc35f6cddb5c189aa230d1f05027c930",
+                "schema_digest": "4ba3e74439b4d58f8a5afee128fb36b20a1f95cdc420bbffb326555060677b7b",
+                "task_length": 724,
+                "upstream_from_role": null,
+                "upstream_holes_count": 0,
+                "upstream_message_kind": null,
+                "upstream_present": false
+              },
+              "role": "L3",
+              "status": "ACCEPTED",
+              "training_eligible": false,
+              "transport": "http"
+            }
+          ]
+        },
+        {
+          "calls": [
+            {
+              "attempt": 1,
+              "call_kind": "original",
+              "completed": true,
+              "completion_tokens": 295,
+              "duration_ms": 36199,
+              "error_keywords": null,
+              "error_length": 0,
+              "error_type": null,
+              "layer": "L3",
+              "outcome": "VALID",
+              "prompt_tokens": 1504,
+              "status": "ACCEPTED",
+              "task_id": "ablation:window_max",
+              "total_tokens": 1799,
+              "training_eligible": false
+            }
+          ],
+          "handoffs": [],
+          "observed_roles": [
+            "L3"
+          ],
+          "retries": [],
+          "routes": [],
+          "task_id": "ablation:window_max",
+          "trajectories": [
+            {
+              "adaptation": {
+                "adapted_digest": "ab09505f7dd3c4f39132388a03161849dc00f0a6abf25a8adeb6ca79ab7f79fc",
+                "applied": [],
+                "raw_digest": "0b115b4c7cb3dbdf940c7266f95ff54902edc7ddfd531f205789c9bbfbc9e842",
+                "semantic_repairs": false
+              },
+              "attempt": 1,
+              "call_kind": "original",
+              "error_length": 0,
+              "error_type": null,
+              "invocation_id": "df-l2-ablation-20261221-A:l2-ablation:ablation:window_max:L3",
+              "layer_index": 3,
+              "message": {
+                "base_hash_present": true,
+                "kind": "l3_local_edit",
+                "mode": "patch",
+                "original_length": 88,
+                "path": "src/backend/window_metrics.py",
+                "prefix_length": 0,
+                "present": true,
+                "replacement_length": 497,
+                "suffix_length": 0,
+                "target": "ablation:window_max"
+              },
+              "projection": {
+                "bcs_function": null,
+                "bcs_symbol_count": 0,
+                "bcs_symbols": [],
+                "constraints_count": 5,
+                "keys": [
+                  "base_hash",
+                  "constraints",
+                  "node_id",
+                  "path",
+                  "region",
+                  "task"
+                ],
+                "legacy_result_only_hint": false,
+                "primitives": [],
+                "primitives_count": 0,
+                "projection_digest": "cc3dfbef4c16153ad8712aa92d0e4ce0665809d281eb624d8727de509d7d11f6",
+                "schema_digest": "019956e6096cc4990ac6afa808b44f9ade3989029edc14cdaaaf0577fe8b78b6",
+                "task_length": 577,
+                "upstream_from_role": null,
+                "upstream_holes_count": 0,
+                "upstream_message_kind": null,
+                "upstream_present": false
+              },
+              "role": "L3",
+              "status": "ACCEPTED",
+              "training_eligible": false,
+              "transport": "http"
+            }
+          ]
+        }
+      ],
+      "records": 12
+    },
+    "B": {
+      "artifacts": 39,
+      "available": true,
+      "counts": {
+        "artifacts": 39,
+        "business_failures": 1,
+        "calls": 13,
+        "handoffs": 0,
+        "l2_gaps": 0,
+        "records": 31,
+        "repair_items": 1,
+        "repair_results": 1,
+        "retries": 1,
+        "routes": 1,
+        "trajectories": 12,
+        "transport_failures": 0
+      },
+      "observed_tasks": [
+        {
+          "b_unique_failure": {
+            "failed_count": 9,
+            "failure_category": "MODEL_ERROR",
+            "failure_error_type": "BusinessVerificationError",
+            "failure_stage": "l2_ablation.business_verification",
+            "passed_count": 3,
+            "repair_candidate": {
+              "failure_category": "PROTOCOL_ERROR",
+              "failure_error_type": "BusinessVerificationError",
+              "failure_reason_length": 41,
+              "status": "REJECTED",
+              "training_eligible": false,
+              "verified": false
+            },
+            "repair_item_category": "MODEL_ERROR",
+            "repair_item_initial_status": "READY",
+            "repair_item_mode": "real",
+            "repair_item_present": true,
+            "route": {
+              "category": "BUSINESS_SEMANTIC",
+              "layer": "L3",
+              "outcome_status": "REJECTED",
+              "repair_allowed": true,
+              "repair_attempted": true,
+              "repair_status": "REJECTED",
+              "revalidated": true,
+              "route": "REPAIR_BUSINESS",
+              "training_eligible": false
+            },
+            "total_count": 12,
+            "verification_executed": true,
+            "verification_status": "FAIL"
+          },
+          "calls": [
+            {
+              "attempt": 1,
+              "call_kind": "original",
+              "completed": true,
+              "completion_tokens": 1301,
+              "duration_ms": 614907,
+              "error_keywords": null,
+              "error_length": 0,
+              "error_type": null,
+              "layer": "L1",
+              "outcome": "VALID",
+              "prompt_tokens": 1874,
+              "status": "ACCEPTED",
+              "task_id": "ablation:acl_decision",
+              "total_tokens": 3175,
+              "training_eligible": false
+            },
+            {
+              "attempt": 1,
+              "call_kind": "original",
+              "completed": true,
+              "completion_tokens": 730,
+              "duration_ms": 41699,
+              "error_keywords": null,
+              "error_length": 0,
+              "error_type": null,
+              "layer": "L3",
+              "outcome": "VALID",
+              "prompt_tokens": 2526,
+              "status": "ACCEPTED",
+              "task_id": "ablation:acl_decision",
+              "total_tokens": 3256,
+              "training_eligible": false
+            },
+            {
+              "attempt": 3,
+              "call_kind": "repair",
+              "completed": true,
+              "completion_tokens": 1057,
+              "duration_ms": 0,
+              "error_keywords": {
+                "connection_observed": false,
+                "error_text_length": 67,
+                "rate_limit_observed": false,
+                "timeout_observed": false,
+                "transport_observed": false
+              },
+              "error_length": 41,
+              "error_type": "BusinessVerificationError",
+              "layer": "L3",
+              "outcome": null,
+              "prompt_tokens": 4135,
+              "status": "REJECTED",
+              "task_id": "ablation:acl_decision",
+              "total_tokens": 5192,
+              "training_eligible": false
+            }
+          ],
+          "handoffs": [],
+          "observed_roles": [
+            "L1",
+            "L3"
+          ],
+          "retries": [
+            {
+              "backoff_seconds": 2.0,
+              "error_keywords": {
+                "connection_observed": false,
+                "error_text_length": 25,
+                "rate_limit_observed": false,
+                "timeout_observed": false,
+                "transport_observed": true
+              },
+              "error_type": "ProviderCallError",
+              "layer": "L1",
+              "retry_index": 1,
+              "retry_reason": "transport"
+            }
+          ],
+          "routes": [
+            {
+              "category": "BUSINESS_SEMANTIC",
+              "layer": "L3",
+              "outcome_status": "REJECTED",
+              "repair_allowed": true,
+              "repair_attempted": true,
+              "repair_status": "REJECTED",
+              "revalidated": true,
+              "route": "REPAIR_BUSINESS",
+              "training_eligible": false
+            }
+          ],
+          "task_id": "ablation:acl_decision",
+          "trajectories": [
+            {
+              "adaptation": {
+                "adapted_digest": "b6990aa8364a993f6f4c3be8c2536dc153875d0f44f6246bb711c4798ca78e7a",
+                "applied": [],
+                "raw_digest": "0c71afd56f915f747971deba387c578ec6a05a06e5a83ee7d2f8d44cefc01550",
+                "semantic_repairs": false
+              },
+              "attempt": 1,
+              "call_kind": "original",
+              "error_length": 0,
+              "error_type": null,
+              "invocation_id": "df-l2-ablation-20261221-B:l2-ablation:ablation:acl_decision:L1",
+              "layer_index": 1,
+              "message": {
+                "blocking_holes_count": 0,
+                "contract_effects_count": 1,
+                "contract_ensures_count": 5,
+                "contract_inputs_count": 4,
+                "contract_output_type": {
+                  "builtin": "bool"
+                },
+                "contract_requires_count": 9,
+                "goal_obligations_count": 5,
+                "goal_statement_length": 155,
+                "holes_count": 0,
+                "kind": "l1_formal_goal_contract",
+                "present": true,
+                "target": "ablation:acl_decision"
+              },
+              "projection": {
+                "bcs_function": null,
+                "bcs_symbol_count": 0,
+                "bcs_symbols": [],
+                "constraints_count": 5,
+                "keys": [
+                  "constraints",
+                  "context",
+                  "node_id",
+                  "task"
+                ],
+                "legacy_result_only_hint": false,
+                "primitives": [],
+                "primitives_count": 0,
+                "projection_digest": "7f7809c4c63474129891574a1868414ae5eabaaec039fa7c0b19a4025afe2754",
+                "schema_digest": "3e694c611152eb00442da7ff4acbe7b4b16821f69b69e162091e8ae757b8b906",
+                "task_length": 511,
+                "upstream_from_role": null,
+                "upstream_holes_count": 0,
+                "upstream_message_kind": null,
+                "upstream_present": false
+              },
+              "role": "L1",
+              "status": "ACCEPTED",
+              "training_eligible": false,
+              "transport": "http"
+            },
+            {
+              "adaptation": {
+                "adapted_digest": "d5d4fa42d0bc3ac81a36ef2edbe6b84bfcf723e221c4559a901c79d833b7462e",
+                "applied": [],
+                "raw_digest": "8cbf2691f3f9b1bb36723bd27c67294a5839dbd0ec3e075dc4f9462b6a421ed5",
+                "semantic_repairs": false
+              },
+              "attempt": 1,
+              "call_kind": "original",
+              "error_length": 0,
+              "error_type": null,
+              "invocation_id": "df-l2-ablation-20261221-B:l2-ablation:ablation:acl_decision:L3",
+              "layer_index": 3,
+              "message": {
+                "base_hash_present": true,
+                "kind": "l3_local_edit",
+                "mode": "patch",
+                "original_length": 112,
+                "path": "src/backend/acl_eval.py",
+                "prefix_length": 0,
+                "present": true,
+                "replacement_length": 2244,
+                "suffix_length": 0,
+                "target": "ablation:acl_decision"
+              },
+              "projection": {
+                "bcs_function": null,
+                "bcs_symbol_count": 0,
+                "bcs_symbols": [],
+                "constraints_count": 6,
+                "keys": [
+                  "base_hash",
+                  "constraints",
+                  "node_id",
+                  "path",
+                  "region",
+                  "task"
+                ],
+                "legacy_result_only_hint": false,
+                "primitives": [],
+                "primitives_count": 0,
+                "projection_digest": "a8d3045eaea9239084285625353114f3f775315101a7dd491b8ef389d30eb849",
+                "schema_digest": "c37c0e66cfcfff4717beac7780ee77755e5aa433ffe954517081ba65113e6609",
+                "task_length": 805,
+                "upstream_from_role": null,
+                "upstream_holes_count": 0,
+                "upstream_message_kind": null,
+                "upstream_present": false
+              },
+              "role": "L3",
+              "status": "ACCEPTED",
+              "training_eligible": false,
+              "transport": "http"
+            }
+          ]
+        },
+        {
+          "calls": [
+            {
+              "attempt": 1,
+              "call_kind": "original",
+              "completed": true,
+              "completion_tokens": 429,
+              "duration_ms": 27397,
+              "error_keywords": null,
+              "error_length": 0,
+              "error_type": null,
+              "layer": "L3",
+              "outcome": "VALID",
+              "prompt_tokens": 2152,
+              "status": "ACCEPTED",
+              "task_id": "ablation:canonical_csv_row",
+              "total_tokens": 2581,
+              "training_eligible": false
+            },
+            {
+              "attempt": 1,
+              "call_kind": "original",
+              "completed": true,
+              "completion_tokens": 754,
+              "duration_ms": 268043,
+              "error_keywords": null,
+              "error_length": 0,
+              "error_type": null,
+              "layer": "L1",
+              "outcome": "VALID",
+              "prompt_tokens": 1844,
+              "status": "ACCEPTED",
+              "task_id": "ablation:canonical_csv_row",
+              "total_tokens": 2598,
+              "training_eligible": false
+            }
+          ],
+          "handoffs": [],
+          "observed_roles": [
+            "L1",
+            "L3"
+          ],
+          "retries": [],
+          "routes": [],
+          "task_id": "ablation:canonical_csv_row",
+          "trajectories": [
+            {
+              "adaptation": {
+                "adapted_digest": "dacc96d2293fe2e1876d393a13c45e1a367faf75206b731c58f60aac3b8caa84",
+                "applied": [],
+                "raw_digest": "a17a679ce0f444461594198e2d57fd088107438916a6354d8012f8def507f86d",
+                "semantic_repairs": false
+              },
+              "attempt": 1,
+              "call_kind": "original",
+              "error_length": 0,
+              "error_type": null,
+              "invocation_id": "df-l2-ablation-20261221-B:l2-ablation:ablation:canonical_csv_row:L1",
+              "layer_index": 1,
+              "message": {
+                "blocking_holes_count": 0,
+                "contract_effects_count": 1,
+                "contract_ensures_count": 5,
+                "contract_inputs_count": 2,
+                "contract_output_type": {
+                  "builtin": "str"
+                },
+                "contract_requires_count": 2,
+                "goal_obligations_count": 7,
+                "goal_statement_length": 119,
+                "holes_count": 0,
+                "kind": "l1_formal_goal_contract",
+                "present": true,
+                "target": "ablation:canonical_csv_row"
+              },
+              "projection": {
+                "bcs_function": null,
+                "bcs_symbol_count": 0,
+                "bcs_symbols": [],
+                "constraints_count": 5,
+                "keys": [
+                  "constraints",
+                  "context",
+                  "node_id",
+                  "task"
+                ],
+                "legacy_result_only_hint": false,
+                "primitives": [],
+                "primitives_count": 0,
+                "projection_digest": "731c09a852bd01f6e6468ae9b1b1a516a5f12b89476a6f7ffdbd04ef8b463485",
+                "schema_digest": "3e694c611152eb00442da7ff4acbe7b4b16821f69b69e162091e8ae757b8b906",
+                "task_length": 340,
+                "upstream_from_role": null,
+                "upstream_holes_count": 0,
+                "upstream_message_kind": null,
+                "upstream_present": false
+              },
+              "role": "L1",
+              "status": "ACCEPTED",
+              "training_eligible": false,
+              "transport": "http"
+            },
+            {
+              "adaptation": {
+                "adapted_digest": "1d80e51116b70ed567dff4763ace16f4bd5bc00143f58ba8569ab37050ecd4cf",
+                "applied": [],
+                "raw_digest": "a07d986724619fafbcc24e214ebbdffa4a056072ea7539bba244bfd79e1ce28b",
+                "semantic_repairs": false
+              },
+              "attempt": 1,
+              "call_kind": "original",
+              "error_length": 0,
+              "error_type": null,
+              "invocation_id": "df-l2-ablation-20261221-B:l2-ablation:ablation:canonical_csv_row:L3",
+              "layer_index": 3,
+              "message": {
+                "base_hash_present": true,
+                "kind": "l3_local_edit",
+                "mode": "patch",
+                "original_length": 96,
+                "path": "src/backend/export_csv.py",
+                "prefix_length": 0,
+                "present": true,
+                "replacement_length": 923,
+                "suffix_length": 0,
+                "target": "ablation:canonical_csv_row"
+              },
+              "projection": {
+                "bcs_function": null,
+                "bcs_symbol_count": 0,
+                "bcs_symbols": [],
+                "constraints_count": 6,
+                "keys": [
+                  "base_hash",
+                  "constraints",
+                  "node_id",
+                  "path",
+                  "region",
+                  "task"
+                ],
+                "legacy_result_only_hint": false,
+                "primitives": [],
+                "primitives_count": 0,
+                "projection_digest": "758828b9cb8585c79ed3902b4f8987d03f1f727cda2022e6fb5734400b54dd5f",
+                "schema_digest": "0453d5a970cfa79a40b0d0362a4025b765001b8a6cf9fbfe8b915fabde3f35bb",
+                "task_length": 631,
+                "upstream_from_role": null,
+                "upstream_holes_count": 0,
+                "upstream_message_kind": null,
+                "upstream_present": false
+              },
+              "role": "L3",
+              "status": "ACCEPTED",
+              "training_eligible": false,
+              "transport": "http"
+            }
+          ]
+        },
+        {
+          "calls": [
+            {
+              "attempt": 1,
+              "call_kind": "original",
+              "completed": true,
+              "completion_tokens": 645,
+              "duration_ms": 56304,
+              "error_keywords": null,
+              "error_length": 0,
+              "error_type": null,
+              "layer": "L1",
+              "outcome": "VALID",
+              "prompt_tokens": 1846,
+              "status": "ACCEPTED",
+              "task_id": "ablation:fnv1a_shard",
+              "total_tokens": 2491,
+              "training_eligible": false
+            },
+            {
+              "attempt": 1,
+              "call_kind": "original",
+              "completed": true,
+              "completion_tokens": 395,
+              "duration_ms": 69430,
+              "error_keywords": null,
+              "error_length": 0,
+              "error_type": null,
+              "layer": "L3",
+              "outcome": "VALID",
+              "prompt_tokens": 2082,
+              "status": "ACCEPTED",
+              "task_id": "ablation:fnv1a_shard",
+              "total_tokens": 2477,
+              "training_eligible": false
+            }
+          ],
+          "handoffs": [],
+          "observed_roles": [
+            "L1",
+            "L3"
+          ],
+          "retries": [],
+          "routes": [],
+          "task_id": "ablation:fnv1a_shard",
+          "trajectories": [
+            {
+              "adaptation": {
+                "adapted_digest": "ec8b88e9ee51a021f98abdf1b2b4a8411abb3919e4ff076f9fa437c1e2921803",
+                "applied": [],
+                "raw_digest": "d722ce0612304a9736eb8e948e83b4a67560689e314a696ad65de1d2ec275411",
+                "semantic_repairs": false
+              },
+              "attempt": 1,
+              "call_kind": "original",
+              "error_length": 0,
+              "error_type": null,
+              "invocation_id": "df-l2-ablation-20261221-B:l2-ablation:ablation:fnv1a_shard:L1",
+              "layer_index": 1,
+              "message": {
+                "blocking_holes_count": 0,
+                "contract_effects_count": 0,
+                "contract_ensures_count": 2,
+                "contract_inputs_count": 2,
+                "contract_output_type": {
+                  "builtin": "int"
+                },
+                "contract_requires_count": 3,
+                "goal_obligations_count": 5,
+                "goal_statement_length": 115,
+                "holes_count": 0,
+                "kind": "l1_formal_goal_contract",
+                "present": true,
+                "target": "ablation:fnv1a_shard"
+              },
+              "projection": {
+                "bcs_function": null,
+                "bcs_symbol_count": 0,
+                "bcs_symbols": [],
+                "constraints_count": 4,
+                "keys": [
+                  "constraints",
+                  "context",
+                  "node_id",
+                  "task"
+                ],
+                "legacy_result_only_hint": false,
+                "primitives": [],
+                "primitives_count": 0,
+                "projection_digest": "76a1cb4029e1c3c619e121dcb624eac94a4d282899364e25361b5a9878b4f9b3",
+                "schema_digest": "3e694c611152eb00442da7ff4acbe7b4b16821f69b69e162091e8ae757b8b906",
+                "task_length": 354,
+                "upstream_from_role": null,
+                "upstream_holes_count": 0,
+                "upstream_message_kind": null,
+                "upstream_present": false
+              },
+              "role": "L1",
+              "status": "ACCEPTED",
+              "training_eligible": false,
+              "transport": "http"
+            },
+            {
+              "adaptation": {
+                "adapted_digest": "28ad613b2f88605dbf0f5eb28ff6b82900e654b8106ba979cc4cc58d7714cb98",
+                "applied": [],
+                "raw_digest": "0ec1896a5144b1363ca9eedbeb84e323ad40bb4f3044147bf1380eccb92705cf",
+                "semantic_repairs": false
+              },
+              "attempt": 1,
+              "call_kind": "original",
+              "error_length": 0,
+              "error_type": null,
+              "invocation_id": "df-l2-ablation-20261221-B:l2-ablation:ablation:fnv1a_shard:L3",
+              "layer_index": 3,
+              "message": {
+                "base_hash_present": true,
+                "kind": "l3_local_edit",
+                "mode": "patch",
+                "original_length": 81,
+                "path": "src/backend/shard_router.py",
+                "prefix_length": 0,
+                "present": true,
+                "replacement_length": 714,
+                "suffix_length": 0,
+                "target": "ablation:fnv1a_shard"
+              },
+              "projection": {
+                "bcs_function": null,
+                "bcs_symbol_count": 0,
+                "bcs_symbols": [],
+                "constraints_count": 5,
+                "keys": [
+                  "base_hash",
+                  "constraints",
+                  "node_id",
+                  "path",
+                  "region",
+                  "task"
+                ],
+                "legacy_result_only_hint": false,
+                "primitives": [],
+                "primitives_count": 0,
+                "projection_digest": "6b762fff91a4209bf917f8a8567570bc2849ef16d84cd057d280272a5d58132a",
+                "schema_digest": "4c96dc1feb7539a4a0bafcb900fa3a0b37e50a9946178454b4f74a9e45474b6b",
+                "task_length": 620,
+                "upstream_from_role": null,
+                "upstream_holes_count": 0,
+                "upstream_message_kind": null,
+                "upstream_present": false
+              },
+              "role": "L3",
+              "status": "ACCEPTED",
+              "training_eligible": false,
+              "transport": "http"
+            }
+          ]
+        },
+        {
+          "calls": [
+            {
+              "attempt": 1,
+              "call_kind": "original",
+              "completed": true,
+              "completion_tokens": 644,
+              "duration_ms": 100277,
+              "error_keywords": null,
+              "error_length": 0,
+              "error_type": null,
+              "layer": "L1",
+              "outcome": "VALID",
+              "prompt_tokens": 1849,
+              "status": "ACCEPTED",
+              "task_id": "ablation:semver_bump",
+              "total_tokens": 2493,
+              "training_eligible": false
+            },
+            {
+              "attempt": 1,
+              "call_kind": "original",
+              "completed": true,
+              "completion_tokens": 633,
+              "duration_ms": 54564,
+              "error_keywords": null,
+              "error_length": 0,
+              "error_type": null,
+              "layer": "L3",
+              "outcome": "VALID",
+              "prompt_tokens": 2103,
+              "status": "ACCEPTED",
+              "task_id": "ablation:semver_bump",
+              "total_tokens": 2736,
+              "training_eligible": false
+            }
+          ],
+          "handoffs": [],
+          "observed_roles": [
+            "L1",
+            "L3"
+          ],
+          "retries": [],
+          "routes": [],
+          "task_id": "ablation:semver_bump",
+          "trajectories": [
+            {
+              "adaptation": {
+                "adapted_digest": "5bad064aa68f57b625c49594bd6029baf8dba0b7b17fe8fb699e1d76fc74997b",
+                "applied": [],
+                "raw_digest": "6597b27552f9bad208bf608b0d3403e49400bd76c7480b96f20ef01387b11af2",
+                "semantic_repairs": false
+              },
+              "attempt": 1,
+              "call_kind": "original",
+              "error_length": 0,
+              "error_type": null,
+              "invocation_id": "df-l2-ablation-20261221-B:l2-ablation:ablation:semver_bump:L1",
+              "layer_index": 1,
+              "message": {
+                "blocking_holes_count": 0,
+                "contract_effects_count": 0,
+                "contract_ensures_count": 4,
+                "contract_inputs_count": 2,
+                "contract_output_type": {
+                  "builtin": "str"
+                },
+                "contract_requires_count": 2,
+                "goal_obligations_count": 5,
+                "goal_statement_length": 66,
+                "holes_count": 0,
+                "kind": "l1_formal_goal_contract",
+                "present": true,
+                "target": "ablation:semver_bump"
+              },
+              "projection": {
+                "bcs_function": null,
+                "bcs_symbol_count": 0,
+                "bcs_symbols": [],
+                "constraints_count": 5,
+                "keys": [
+                  "constraints",
+                  "context",
+                  "node_id",
+                  "task"
+                ],
+                "legacy_result_only_hint": false,
+                "primitives": [],
+                "primitives_count": 0,
+                "projection_digest": "5c5dc8194f8c0cf17ee0f6d33ee2b9002cb3630b9523054ba00c81ecc6999c84",
+                "schema_digest": "3e694c611152eb00442da7ff4acbe7b4b16821f69b69e162091e8ae757b8b906",
+                "task_length": 390,
+                "upstream_from_role": null,
+                "upstream_holes_count": 0,
+                "upstream_message_kind": null,
+                "upstream_present": false
+              },
+              "role": "L1",
+              "status": "ACCEPTED",
+              "training_eligible": false,
+              "transport": "http"
+            },
+            {
+              "adaptation": {
+                "adapted_digest": "c31f460cbebd57dc26475e236b6ce8dbe76424a99729dd081bbfecd12ae13859",
+                "applied": [],
+                "raw_digest": "1d86552e8bf93e3539e5ce419ce28cf979c37530ab56f3f036a444d0daa23a8a",
+                "semantic_repairs": false
+              },
+              "attempt": 1,
+              "call_kind": "original",
+              "error_length": 0,
+              "error_type": null,
+              "invocation_id": "df-l2-ablation-20261221-B:l2-ablation:ablation:semver_bump:L3",
+              "layer_index": 3,
+              "message": {
+                "base_hash_present": true,
+                "kind": "l3_local_edit",
+                "mode": "patch",
+                "original_length": 83,
+                "path": "src/backend/semver_bump.py",
+                "prefix_length": 0,
+                "present": true,
+                "replacement_length": 1379,
+                "suffix_length": 0,
+                "target": "ablation:semver_bump"
+              },
+              "projection": {
+                "bcs_function": null,
+                "bcs_symbol_count": 0,
+                "bcs_symbols": [],
+                "constraints_count": 6,
+                "keys": [
+                  "base_hash",
+                  "constraints",
+                  "node_id",
+                  "path",
+                  "region",
+                  "task"
+                ],
+                "legacy_result_only_hint": false,
+                "primitives": [],
+                "primitives_count": 0,
+                "projection_digest": "4917e68064a18daf1d66c75a749e36497640acdd39cc622a7847131300676cb5",
+                "schema_digest": "1014a27d787119098c9a16979048646ff26c54b217b72b433f4e6d282a58651d",
+                "task_length": 662,
+                "upstream_from_role": null,
+                "upstream_holes_count": 0,
+                "upstream_message_kind": null,
+                "upstream_present": false
+              },
+              "role": "L3",
+              "status": "ACCEPTED",
+              "training_eligible": false,
+              "transport": "http"
+            }
+          ]
+        },
+        {
+          "calls": [
+            {
+              "attempt": 1,
+              "call_kind": "original",
+              "completed": true,
+              "completion_tokens": 482,
+              "duration_ms": 112132,
+              "error_keywords": null,
+              "error_length": 0,
+              "error_type": null,
+              "layer": "L3",
+              "outcome": "VALID",
+              "prompt_tokens": 2246,
+              "status": "ACCEPTED",
+              "task_id": "ablation:uvarint_cursor",
+              "total_tokens": 2728,
+              "training_eligible": false
+            },
+            {
+              "attempt": 1,
+              "call_kind": "original",
+              "completed": true,
+              "completion_tokens": 797,
+              "duration_ms": 325330,
+              "error_keywords": null,
+              "error_length": 0,
+              "error_type": null,
+              "layer": "L1",
+              "outcome": "VALID",
+              "prompt_tokens": 1918,
+              "status": "ACCEPTED",
+              "task_id": "ablation:uvarint_cursor",
+              "total_tokens": 2715,
+              "training_eligible": false
+            }
+          ],
+          "handoffs": [],
+          "observed_roles": [
+            "L1",
+            "L3"
+          ],
+          "retries": [],
+          "routes": [],
+          "task_id": "ablation:uvarint_cursor",
+          "trajectories": [
+            {
+              "adaptation": {
+                "adapted_digest": "a3359c2171d3cc2ef2e4ce1124859e22f651316a21ad422c73bd7c6c3890971f",
+                "applied": [],
+                "raw_digest": "13b5637d08fb4e2c2f033a12eddd83465219cd752e9268c608c327fc3a09b545",
+                "semantic_repairs": false
+              },
+              "attempt": 1,
+              "call_kind": "original",
+              "error_length": 0,
+              "error_type": null,
+              "invocation_id": "df-l2-ablation-20261221-B:l2-ablation:ablation:uvarint_cursor:L1",
+              "layer_index": 1,
+              "message": {
+                "blocking_holes_count": 0,
+                "contract_effects_count": 1,
+                "contract_ensures_count": 3,
+                "contract_inputs_count": 2,
+                "contract_output_type": {
+                  "list": {
+                    "builtin": "int"
+                  }
+                },
+                "contract_requires_count": 3,
+                "goal_obligations_count": 5,
+                "goal_statement_length": 177,
+                "holes_count": 0,
+                "kind": "l1_formal_goal_contract",
+                "present": true,
+                "target": "ablation:uvarint_cursor"
+              },
+              "projection": {
+                "bcs_function": null,
+                "bcs_symbol_count": 0,
+                "bcs_symbols": [],
+                "constraints_count": 5,
+                "keys": [
+                  "constraints",
+                  "context",
+                  "node_id",
+                  "task"
+                ],
+                "legacy_result_only_hint": false,
+                "primitives": [],
+                "primitives_count": 0,
+                "projection_digest": "5d07cbdfe96289d97b77dc08946f32463a606d224288cc86ae1a414a47b57489",
+                "schema_digest": "3e694c611152eb00442da7ff4acbe7b4b16821f69b69e162091e8ae757b8b906",
+                "task_length": 440,
+                "upstream_from_role": null,
+                "upstream_holes_count": 0,
+                "upstream_message_kind": null,
+                "upstream_present": false
+              },
+              "role": "L1",
+              "status": "ACCEPTED",
+              "training_eligible": false,
+              "transport": "http"
+            },
+            {
+              "adaptation": {
+                "adapted_digest": "7fa97379fb6f8d9bf8063104da2e3cd7b5fc0f0af8febf568aa18067ddf60183",
+                "applied": [],
+                "raw_digest": "452b0d806bfebe1c839466fdb0bd39fc38d87954655e693333a19d842a847e6c",
+                "semantic_repairs": false
+              },
+              "attempt": 1,
+              "call_kind": "original",
+              "error_length": 0,
+              "error_type": null,
+              "invocation_id": "df-l2-ablation-20261221-B:l2-ablation:ablation:uvarint_cursor:L3",
+              "layer_index": 3,
+              "message": {
+                "base_hash_present": true,
+                "kind": "l3_local_edit",
+                "mode": "patch",
+                "original_length": 89,
+                "path": "src/backend/wire_uvarint.py",
+                "prefix_length": 0,
+                "present": true,
+                "replacement_length": 1092,
+                "suffix_length": 0,
+                "target": "ablation:uvarint_cursor"
+              },
+              "projection": {
+                "bcs_function": null,
+                "bcs_symbol_count": 0,
+                "bcs_symbols": [],
+                "constraints_count": 6,
+                "keys": [
+                  "base_hash",
+                  "constraints",
+                  "node_id",
+                  "path",
+                  "region",
+                  "task"
+                ],
+                "legacy_result_only_hint": false,
+                "primitives": [],
+                "primitives_count": 0,
+                "projection_digest": "c7324401f17f8953a57ffa20e51bc035310be97d5ee6d8de0f5443a162860ab6",
+                "schema_digest": "4ba3e74439b4d58f8a5afee128fb36b20a1f95cdc420bbffb326555060677b7b",
+                "task_length": 724,
+                "upstream_from_role": null,
+                "upstream_holes_count": 0,
+                "upstream_message_kind": null,
+                "upstream_present": false
+              },
+              "role": "L3",
+              "status": "ACCEPTED",
+              "training_eligible": false,
+              "transport": "http"
+            }
+          ]
+        },
+        {
+          "calls": [
+            {
+              "attempt": 1,
+              "call_kind": "original",
+              "completed": true,
+              "completion_tokens": 646,
+              "duration_ms": 278563,
+              "error_keywords": null,
+              "error_length": 0,
+              "error_type": null,
+              "layer": "L1",
+              "outcome": "VALID",
+              "prompt_tokens": 1770,
+              "status": "ACCEPTED",
+              "task_id": "ablation:window_max",
+              "total_tokens": 2416,
+              "training_eligible": false
+            },
+            {
+              "attempt": 1,
+              "call_kind": "original",
+              "completed": true,
+              "completion_tokens": 295,
+              "duration_ms": 9208,
+              "error_keywords": null,
+              "error_length": 0,
+              "error_type": null,
+              "layer": "L3",
+              "outcome": "VALID",
+              "prompt_tokens": 1962,
+              "status": "ACCEPTED",
+              "task_id": "ablation:window_max",
+              "total_tokens": 2257,
+              "training_eligible": false
+            }
+          ],
+          "handoffs": [],
+          "observed_roles": [
+            "L1",
+            "L3"
+          ],
+          "retries": [],
+          "routes": [],
+          "task_id": "ablation:window_max",
+          "trajectories": [
+            {
+              "adaptation": {
+                "adapted_digest": "05b66d5e35a8fffc2857c12f78d5d26aa2d892fa3da03bc1ccbcd4b09d608571",
+                "applied": [],
+                "raw_digest": "8b2184b6cdb31629fa582f48fefdf17b2e4320da8bcc80ed3a36157e62086fe2",
+                "semantic_repairs": false
+              },
+              "attempt": 1,
+              "call_kind": "original",
+              "error_length": 0,
+              "error_type": null,
+              "invocation_id": "df-l2-ablation-20261221-B:l2-ablation:ablation:window_max:L1",
+              "layer_index": 1,
+              "message": {
+                "blocking_holes_count": 0,
+                "contract_effects_count": 1,
+                "contract_ensures_count": 3,
+                "contract_inputs_count": 2,
+                "contract_output_type": {
+                  "list": {
+                    "builtin": "int"
+                  }
+                },
+                "contract_requires_count": 2,
+                "goal_obligations_count": 5,
+                "goal_statement_length": 163,
+                "holes_count": 0,
+                "kind": "l1_formal_goal_contract",
+                "present": true,
+                "target": "ablation:window_max"
+              },
+              "projection": {
+                "bcs_function": null,
+                "bcs_symbol_count": 0,
+                "bcs_symbols": [],
+                "constraints_count": 5,
+                "keys": [
+                  "constraints",
+                  "context",
+                  "node_id",
+                  "task"
+                ],
+                "legacy_result_only_hint": false,
+                "primitives": [],
+                "primitives_count": 0,
+                "projection_digest": "6b08b4320d57cafda9f1d0ae4105e0d8f6c4519a0ca48f77b5693628a85165d9",
+                "schema_digest": "3e694c611152eb00442da7ff4acbe7b4b16821f69b69e162091e8ae757b8b906",
+                "task_length": 295,
+                "upstream_from_role": null,
+                "upstream_holes_count": 0,
+                "upstream_message_kind": null,
+                "upstream_present": false
+              },
+              "role": "L1",
+              "status": "ACCEPTED",
+              "training_eligible": false,
+              "transport": "http"
+            },
+            {
+              "adaptation": {
+                "adapted_digest": "ab09505f7dd3c4f39132388a03161849dc00f0a6abf25a8adeb6ca79ab7f79fc",
+                "applied": [],
+                "raw_digest": "0b115b4c7cb3dbdf940c7266f95ff54902edc7ddfd531f205789c9bbfbc9e842",
+                "semantic_repairs": false
+              },
+              "attempt": 1,
+              "call_kind": "original",
+              "error_length": 0,
+              "error_type": null,
+              "invocation_id": "df-l2-ablation-20261221-B:l2-ablation:ablation:window_max:L3",
+              "layer_index": 3,
+              "message": {
+                "base_hash_present": true,
+                "kind": "l3_local_edit",
+                "mode": "patch",
+                "original_length": 88,
+                "path": "src/backend/window_metrics.py",
+                "prefix_length": 0,
+                "present": true,
+                "replacement_length": 497,
+                "suffix_length": 0,
+                "target": "ablation:window_max"
+              },
+              "projection": {
+                "bcs_function": null,
+                "bcs_symbol_count": 0,
+                "bcs_symbols": [],
+                "constraints_count": 6,
+                "keys": [
+                  "base_hash",
+                  "constraints",
+                  "node_id",
+                  "path",
+                  "region",
+                  "task"
+                ],
+                "legacy_result_only_hint": false,
+                "primitives": [],
+                "primitives_count": 0,
+                "projection_digest": "ff4c3ee78c663dfff016bf62823e1836b301d2db18a7f63dca97928f96c34522",
+                "schema_digest": "019956e6096cc4990ac6afa808b44f9ade3989029edc14cdaaaf0577fe8b78b6",
+                "task_length": 577,
+                "upstream_from_role": null,
+                "upstream_holes_count": 0,
+                "upstream_message_kind": null,
+                "upstream_present": false
+              },
+              "role": "L3",
+              "status": "ACCEPTED",
+              "training_eligible": false,
+              "transport": "http"
+            }
+          ]
+        }
+      ],
+      "records": 31
+    },
+    "C": {
+      "artifacts": 34,
+      "available": true,
+      "counts": {
+        "artifacts": 34,
+        "business_failures": 0,
+        "calls": 12,
+        "handoffs": 11,
+        "l2_gaps": 5,
+        "records": 43,
+        "repair_items": 0,
+        "repair_results": 0,
+        "retries": 2,
+        "routes": 6,
+        "trajectories": 12,
+        "transport_failures": 1
+      },
+      "observed_tasks": [
+        {
+          "calls": [
+            {
+              "attempt": 1,
+              "call_kind": "original",
+              "completed": true,
+              "completion_tokens": 1172,
+              "duration_ms": 257148,
+              "error_keywords": null,
+              "error_length": 0,
+              "error_type": null,
+              "layer": "L1",
+              "outcome": "VALID",
+              "prompt_tokens": 1874,
+              "status": "ACCEPTED",
+              "task_id": "ablation:acl_decision",
+              "total_tokens": 3046,
+              "training_eligible": false
+            },
+            {
+              "attempt": 1,
+              "call_kind": "original",
+              "completed": true,
+              "completion_tokens": 0,
+              "duration_ms": 1086608,
+              "error_keywords": {
+                "connection_observed": false,
+                "error_text_length": 43,
+                "rate_limit_observed": false,
+                "timeout_observed": false,
+                "transport_observed": true
+              },
+              "error_length": 25,
+              "error_type": "ProviderCallError",
+              "layer": "L2",
+              "outcome": "ENVIRONMENT_INFRASTRUCTURE",
+              "prompt_tokens": 5351,
+              "status": "INFRASTRUCTURE_ERROR",
+              "task_id": "ablation:acl_decision",
+              "total_tokens": 5351,
+              "training_eligible": false
+            }
+          ],
+          "classification": {
+            "categories": [
+              "TRANSPORT_TIMEOUT"
+            ],
+            "category_labels": [
+              "传输超时/传输故障"
+            ],
+            "evidence_codes": [
+              "PROVIDER_CALL_ERROR",
+              "TRANSPORT_RETRIES_EXHAUSTED",
+              "ENVIRONMENT_REPORT_ONLY",
+              "STORE_CONFIRMS_TRANSPORT_ONLY"
+            ],
+            "primary_category": "TRANSPORT_TIMEOUT",
+            "primary_label": "传输超时/传输故障",
+            "signal_scores": {
+              "TRANSPORT_TIMEOUT": 10
+            },
+            "signals": {
+              "error_types": [
+                "ProviderCallError",
+                "ProviderCallError"
+              ],
+              "retry_count": 2,
+              "retry_reasons": [
+                "transport",
+                "transport"
+              ],
+              "timeout_literal_observed": false,
+              "transport_observed": true
+            }
+          },
+          "handoffs": [
+            {
+              "from_role": "L1",
+              "gap": null,
+              "handoff_kind": "forward",
+              "to_role": "L2"
+            }
+          ],
+          "observed_roles": [
+            "L1",
+            "L2"
+          ],
+          "retries": [
+            {
+              "backoff_seconds": 2.0,
+              "error_keywords": {
+                "connection_observed": false,
+                "error_text_length": 25,
+                "rate_limit_observed": false,
+                "timeout_observed": false,
+                "transport_observed": true
+              },
+              "error_type": "ProviderCallError",
+              "layer": "L2",
+              "retry_index": 1,
+              "retry_reason": "transport"
+            },
+            {
+              "backoff_seconds": 4.0,
+              "error_keywords": {
+                "connection_observed": false,
+                "error_text_length": 25,
+                "rate_limit_observed": false,
+                "timeout_observed": false,
+                "transport_observed": true
+              },
+              "error_type": "ProviderCallError",
+              "layer": "L2",
+              "retry_index": 2,
+              "retry_reason": "transport"
+            }
+          ],
+          "routes": [
+            {
+              "category": "ENVIRONMENT_INFRASTRUCTURE",
+              "layer": "L2",
+              "outcome_status": "INFRASTRUCTURE_ERROR",
+              "repair_allowed": false,
+              "repair_attempted": false,
+              "repair_status": null,
+              "revalidated": false,
+              "route": "ENVIRONMENT_REPORT_ONLY",
+              "training_eligible": false
+            }
+          ],
+          "task_id": "ablation:acl_decision",
+          "trajectories": [
+            {
+              "adaptation": {
+                "adapted_digest": "6eb2374f713b3edf9db263fa1af833bc0b0a721120f47b57ac9c74fdf1767b1f",
+                "applied": [],
+                "raw_digest": "4b08b1db33495da1fc1ff1d77871687fc78b8dcd25163c13096eafa2b5b7749c",
+                "semantic_repairs": false
+              },
+              "attempt": 1,
+              "call_kind": "original",
+              "error_length": 0,
+              "error_type": null,
+              "invocation_id": "df-l2-ablation-20261221-C:l2-ablation:ablation:acl_decision:L1",
+              "layer_index": 1,
+              "message": {
+                "blocking_holes_count": 0,
+                "contract_effects_count": 1,
+                "contract_ensures_count": 4,
+                "contract_inputs_count": 4,
+                "contract_output_type": {
+                  "builtin": "bool"
+                },
+                "contract_requires_count": 9,
+                "goal_obligations_count": 5,
+                "goal_statement_length": 155,
+                "holes_count": 0,
+                "kind": "l1_formal_goal_contract",
+                "present": true,
+                "target": "ablation:acl_decision"
+              },
+              "projection": {
+                "bcs_function": null,
+                "bcs_symbol_count": 0,
+                "bcs_symbols": [],
+                "constraints_count": 5,
+                "keys": [
+                  "constraints",
+                  "context",
+                  "node_id",
+                  "task"
+                ],
+                "legacy_result_only_hint": false,
+                "primitives": [],
+                "primitives_count": 0,
+                "projection_digest": "7f7809c4c63474129891574a1868414ae5eabaaec039fa7c0b19a4025afe2754",
+                "schema_digest": "3e694c611152eb00442da7ff4acbe7b4b16821f69b69e162091e8ae757b8b906",
+                "task_length": 511,
+                "upstream_from_role": null,
+                "upstream_holes_count": 0,
+                "upstream_message_kind": null,
+                "upstream_present": false
+              },
+              "role": "L1",
+              "status": "ACCEPTED",
+              "training_eligible": false,
+              "transport": "http"
+            },
+            {
+              "adaptation": {
+                "applied": [],
+                "semantic_repairs": false
+              },
+              "attempt": 1,
+              "call_kind": "original",
+              "error_length": 25,
+              "error_type": "ProviderCallError",
+              "invocation_id": "df-l2-ablation-20261221-C:l2-ablation:ablation:acl_decision:L2",
+              "layer_index": 2,
+              "message": {
+                "present": false
+              },
+              "projection": {
+                "bcs_function": "acl_decision",
+                "bcs_symbol_count": 15,
+                "bcs_symbols": [
+                  "fn:acl_decision/sym:data",
+                  "fn:acl_decision/sym:offset",
+                  "fn:acl_decision/sym:fields",
+                  "fn:acl_decision/sym:quote_all",
+                  "fn:acl_decision/sym:key",
+                  "fn:acl_decision/sym:shard_count",
+                  "fn:acl_decision/sym:principal",
+                  "fn:acl_decision/sym:action",
+                  "fn:acl_decision/sym:resource",
+                  "fn:acl_decision/sym:rules",
+                  "fn:acl_decision/sym:version",
+                  "fn:acl_decision/sym:part",
+                  "fn:acl_decision/sym:values",
+                  "fn:acl_decision/sym:window",
+                  "fn:acl_decision/sym:result"
+                ],
+                "constraints_count": 5,
+                "keys": [
+                  "bcs",
+                  "constraints",
+                  "node_id",
+                  "primitives",
+                  "task",
+                  "upstream"
+                ],
+                "legacy_result_only_hint": true,
+                "primitives": [],
+                "primitives_count": 0,
+                "projection_digest": "60c30ee865511701fa2d83d9ab35010dd02242394acfd4172559e4aaa299732e",
+                "schema_digest": "c004c90d9fce1312a86e16ee3c7568bf2a4cb179e199a63f00536982f9189759",
+                "schema_summary": {
+                  "allows_bind": true,
+                  "allows_bir": true,
+                  "allows_gap": true,
+                  "allows_plan": true,
+                  "available": true,
+                  "bir_symbol_count": 15,
+                  "bir_symbols": [
+                    "fn:acl_decision/sym:data",
+                    "fn:acl_decision/sym:offset",
+                    "fn:acl_decision/sym:fields",
+                    "fn:acl_decision/sym:quote_all",
+                    "fn:acl_decision/sym:key",
+                    "fn:acl_decision/sym:shard_count",
+                    "fn:acl_decision/sym:principal",
+                    "fn:acl_decision/sym:action",
+                    "fn:acl_decision/sym:resource",
+                    "fn:acl_decision/sym:rules",
+                    "fn:acl_decision/sym:version",
+                    "fn:acl_decision/sym:part",
+                    "fn:acl_decision/sym:values",
+                    "fn:acl_decision/sym:window",
+                    "fn:acl_decision/sym:result"
+                  ],
+                  "branches": [
+                    "bir_body",
+                    "l2_primitive_bind",
+                    "l2_primitive_plan",
+                    "l2_need_context"
+                  ],
+                  "primitive_bind_enum": [],
+                  "primitive_plan_enum": []
+                },
+                "task_length": 619,
+                "upstream_from_role": "L1",
+                "upstream_holes_count": 0,
+                "upstream_message_kind": "l1_formal_goal_contract",
+                "upstream_present": true
+              },
+              "role": "L2",
+              "status": "REJECTED",
+              "training_eligible": false,
+              "transport": "unspecified"
+            }
+          ],
+          "transport_summary": {
+            "calls": [
+              {
+                "attempt": 1,
+                "call_kind": "original",
+                "completed": true,
+                "completion_tokens": 0,
+                "duration_ms": 1086608,
+                "error_keywords": {
+                  "connection_observed": false,
+                  "error_text_length": 43,
+                  "rate_limit_observed": false,
+                  "timeout_observed": false,
+                  "transport_observed": true
+                },
+                "error_length": 25,
+                "error_type": "ProviderCallError",
+                "layer": "L2",
+                "outcome": "ENVIRONMENT_INFRASTRUCTURE",
+                "prompt_tokens": 5351,
+                "status": "INFRASTRUCTURE_ERROR",
+                "task_id": "ablation:acl_decision",
+                "total_tokens": 5351,
+                "training_eligible": false
+              }
+            ],
+            "l2_message_present": false,
+            "retries": [
+              {
+                "backoff_seconds": 2.0,
+                "error_keywords": {
+                  "connection_observed": false,
+                  "error_text_length": 25,
+                  "rate_limit_observed": false,
+                  "timeout_observed": false,
+                  "transport_observed": true
+                },
+                "error_type": "ProviderCallError",
+                "layer": "L2",
+                "retry_index": 1,
+                "retry_reason": "transport"
+              },
+              {
+                "backoff_seconds": 4.0,
+                "error_keywords": {
+                  "connection_observed": false,
+                  "error_text_length": 25,
+                  "rate_limit_observed": false,
+                  "timeout_observed": false,
+                  "transport_observed": true
+                },
+                "error_type": "ProviderCallError",
+                "layer": "L2",
+                "retry_index": 2,
+                "retry_reason": "transport"
+              }
+            ],
+            "route": {
+              "category": "ENVIRONMENT_INFRASTRUCTURE",
+              "layer": "L2",
+              "outcome_status": "INFRASTRUCTURE_ERROR",
+              "repair_allowed": false,
+              "repair_attempted": false,
+              "repair_status": null,
+              "revalidated": false,
+              "route": "ENVIRONMENT_REPORT_ONLY",
+              "training_eligible": false
+            }
+          }
+        },
+        {
+          "calls": [
+            {
+              "attempt": 1,
+              "call_kind": "original",
+              "completed": true,
+              "completion_tokens": 756,
+              "duration_ms": 214865,
+              "error_keywords": null,
+              "error_length": 0,
+              "error_type": null,
+              "layer": "L1",
+              "outcome": "VALID",
+              "prompt_tokens": 1844,
+              "status": "ACCEPTED",
+              "task_id": "ablation:canonical_csv_row",
+              "total_tokens": 2600,
+              "training_eligible": false
+            },
+            {
+              "attempt": 1,
+              "call_kind": "original",
+              "completed": true,
+              "completion_tokens": 452,
+              "duration_ms": 124876,
+              "error_keywords": null,
+              "error_length": 0,
+              "error_type": null,
+              "layer": "L2",
+              "outcome": "UNKNOWN_INSUFFICIENT_INFO",
+              "prompt_tokens": 5471,
+              "status": "ACCEPTED",
+              "task_id": "ablation:canonical_csv_row",
+              "total_tokens": 5923,
+              "training_eligible": false
+            }
+          ],
+          "classification": {
+            "categories": [
+              "EXPRESSION_LIMITATION",
+              "CANDIDATE_INSUFFICIENCY"
+            ],
+            "category_labels": [
+              "表达限制",
+              "候选不足"
+            ],
+            "evidence_codes": [
+              "L1_NO_BLOCKING_HOLES",
+              "TASK_TEXT_PRESENT",
+              "ZERO_PRIMITIVE_CANDIDATES",
+              "PROJECTION_HAS_LEGACY_RESULT_ONLY_HINT",
+              "GAP_MENTIONS_BIR_OR_EXPRESSION",
+              "GAP_MENTIONS_PRIMITIVE_OR_CAPABILITY",
+              "NO_RUNTIME_EVIDENCE_OF_MISSING_PROJECTION_FACT"
+            ],
+            "primary_category": "CANDIDATE_INSUFFICIENCY",
+            "primary_label": "候选不足",
+            "signal_scores": {
+              "CANDIDATE_INSUFFICIENCY": 11,
+              "EXPRESSION_LIMITATION": 10,
+              "REAL_MISSING": 0,
+              "SYMBOL_LIMITATION": 0,
+              "TRANSPORT_TIMEOUT": 0
+            },
+            "signals": {
+              "expression_mention_count": 8,
+              "legacy_result_only_hint": true,
+              "local_mention_count": 0,
+              "operation_mention_count": 6,
+              "primitive_mention_count": 4,
+              "result_token_in_local_context": false,
+              "runtime_real_missing": false,
+              "symbol_mention_count": 0,
+              "zero_primitive_candidates": true
+            }
+          },
+          "gap_summary": {
+            "category": "INFORMATION",
+            "description_length": 250,
+            "evidence_count": 3,
+            "evidence_lengths": [
+              152,
+              26,
+              37
+            ],
+            "missing_count": 6,
+            "missing_lengths": [
+              84,
+              47,
+              52,
+              32,
+              34,
+              39
+            ],
+            "needed_from": "L0",
+            "status": null
+          },
+          "handoffs": [
+            {
+              "from_role": "L1",
+              "gap": null,
+              "handoff_kind": "forward",
+              "to_role": "L2"
+            },
+            {
+              "from_role": "L2",
+              "gap": {
+                "category": "INFORMATION",
+                "description_length": 250,
+                "evidence_count": 0,
+                "evidence_lengths": [],
+                "missing_count": 6,
+                "missing_lengths": [
+                  84,
+                  47,
+                  52,
+                  32,
+                  34,
+                  39
+                ],
+                "needed_from": "L0",
+                "status": "NEED_CONTEXT"
+              },
+              "handoff_kind": "gap",
+              "to_role": "L1"
+            }
+          ],
+          "observed_roles": [
+            "L1",
+            "L2"
+          ],
+          "retries": [],
+          "routes": [
+            {
+              "category": "UNKNOWN_INSUFFICIENT_INFO",
+              "layer": "L2",
+              "outcome_status": "NEED_CONTEXT",
+              "repair_allowed": false,
+              "repair_attempted": false,
+              "repair_status": null,
+              "revalidated": false,
+              "route": "UPWARD_NO_REPAIR",
+              "training_eligible": false
+            }
+          ],
+          "task_id": "ablation:canonical_csv_row",
+          "trajectories": [
+            {
+              "adaptation": {
+                "adapted_digest": "0255fb519566aa50422524ef3f5c004303ceb3b6e8b39108160c6203fb55976c",
+                "applied": [],
+                "raw_digest": "925a76c1f338b765b45098a08649ebbed3d65e6de2274989fdf65ebf967a20f6",
+                "semantic_repairs": false
+              },
+              "attempt": 1,
+              "call_kind": "original",
+              "error_length": 0,
+              "error_type": null,
+              "invocation_id": "df-l2-ablation-20261221-C:l2-ablation:ablation:canonical_csv_row:L1",
+              "layer_index": 1,
+              "message": {
+                "blocking_holes_count": 0,
+                "contract_effects_count": 1,
+                "contract_ensures_count": 5,
+                "contract_inputs_count": 2,
+                "contract_output_type": {
+                  "builtin": "str"
+                },
+                "contract_requires_count": 2,
+                "goal_obligations_count": 7,
+                "goal_statement_length": 119,
+                "holes_count": 0,
+                "kind": "l1_formal_goal_contract",
+                "present": true,
+                "target": "ablation:canonical_csv_row"
+              },
+              "projection": {
+                "bcs_function": null,
+                "bcs_symbol_count": 0,
+                "bcs_symbols": [],
+                "constraints_count": 5,
+                "keys": [
+                  "constraints",
+                  "context",
+                  "node_id",
+                  "task"
+                ],
+                "legacy_result_only_hint": false,
+                "primitives": [],
+                "primitives_count": 0,
+                "projection_digest": "731c09a852bd01f6e6468ae9b1b1a516a5f12b89476a6f7ffdbd04ef8b463485",
+                "schema_digest": "3e694c611152eb00442da7ff4acbe7b4b16821f69b69e162091e8ae757b8b906",
+                "task_length": 340,
+                "upstream_from_role": null,
+                "upstream_holes_count": 0,
+                "upstream_message_kind": null,
+                "upstream_present": false
+              },
+              "role": "L1",
+              "status": "ACCEPTED",
+              "training_eligible": false,
+              "transport": "http"
+            },
+            {
+              "adaptation": {
+                "adapted_digest": "b3742b4a5f83f4afff0778532dd3ccef041a3a224978bd8a206ea30a8550b345",
+                "applied": [],
+                "raw_digest": "313c01b0e3d7bee5176665f7415041cde14ef063144d9fc2d08ba29b768b5a5f",
+                "semantic_repairs": false
+              },
+              "attempt": 1,
+              "call_kind": "original",
+              "error_length": 0,
+              "error_type": null,
+              "invocation_id": "df-l2-ablation-20261221-C:l2-ablation:ablation:canonical_csv_row:L2",
+              "layer_index": 2,
+              "message": {
+                "gap": {
+                  "category": "INFORMATION",
+                  "description_length": 250,
+                  "evidence_count": 3,
+                  "evidence_lengths": [
+                    152,
+                    26,
+                    37
+                  ],
+                  "missing_count": 6,
+                  "missing_lengths": [
+                    84,
+                    47,
+                    52,
+                    32,
+                    34,
+                    39
+                  ],
+                  "needed_from": "L0",
+                  "status": null
+                },
+                "kind": "l2_need_context",
+                "present": true,
+                "status": "NEED_CONTEXT",
+                "target": "ablation:canonical_csv_row"
+              },
+              "projection": {
+                "bcs_function": "build_canonical_csv_row",
+                "bcs_symbol_count": 15,
+                "bcs_symbols": [
+                  "fn:build_canonical_csv_row/sym:data",
+                  "fn:build_canonical_csv_row/sym:offset",
+                  "fn:build_canonical_csv_row/sym:fields",
+                  "fn:build_canonical_csv_row/sym:quote_all",
+                  "fn:build_canonical_csv_row/sym:key",
+                  "fn:build_canonical_csv_row/sym:shard_count",
+                  "fn:build_canonical_csv_row/sym:principal",
+                  "fn:build_canonical_csv_row/sym:action",
+                  "fn:build_canonical_csv_row/sym:resource",
+                  "fn:build_canonical_csv_row/sym:rules",
+                  "fn:build_canonical_csv_row/sym:version",
+                  "fn:build_canonical_csv_row/sym:part",
+                  "fn:build_canonical_csv_row/sym:values",
+                  "fn:build_canonical_csv_row/sym:window",
+                  "fn:build_canonical_csv_row/sym:result"
+                ],
+                "constraints_count": 5,
+                "keys": [
+                  "bcs",
+                  "constraints",
+                  "node_id",
+                  "primitives",
+                  "task",
+                  "upstream"
+                ],
+                "legacy_result_only_hint": true,
+                "primitives": [],
+                "primitives_count": 0,
+                "projection_digest": "610983a3cf4e71cb3346539737a42536f1e8bd3db8b02c253daf49a1880d2b97",
+                "schema_digest": "fdcf2f054a24d5e2f71bdc408ef990f265528266f7e186d4e62609d1b367e672",
+                "schema_summary": {
+                  "allows_bind": true,
+                  "allows_bir": true,
+                  "allows_gap": true,
+                  "allows_plan": true,
+                  "available": true,
+                  "bir_symbol_count": 15,
+                  "bir_symbols": [
+                    "fn:build_canonical_csv_row/sym:data",
+                    "fn:build_canonical_csv_row/sym:offset",
+                    "fn:build_canonical_csv_row/sym:fields",
+                    "fn:build_canonical_csv_row/sym:quote_all",
+                    "fn:build_canonical_csv_row/sym:key",
+                    "fn:build_canonical_csv_row/sym:shard_count",
+                    "fn:build_canonical_csv_row/sym:principal",
+                    "fn:build_canonical_csv_row/sym:action",
+                    "fn:build_canonical_csv_row/sym:resource",
+                    "fn:build_canonical_csv_row/sym:rules",
+                    "fn:build_canonical_csv_row/sym:version",
+                    "fn:build_canonical_csv_row/sym:part",
+                    "fn:build_canonical_csv_row/sym:values",
+                    "fn:build_canonical_csv_row/sym:window",
+                    "fn:build_canonical_csv_row/sym:result"
+                  ],
+                  "branches": [
+                    "bir_body",
+                    "l2_primitive_bind",
+                    "l2_primitive_plan",
+                    "l2_need_context"
+                  ],
+                  "primitive_bind_enum": [],
+                  "primitive_plan_enum": []
+                },
+                "task_length": 459,
+                "upstream_from_role": "L1",
+                "upstream_holes_count": 0,
+                "upstream_message_kind": "l1_formal_goal_contract",
+                "upstream_present": true
+              },
+              "role": "L2",
+              "status": "ACCEPTED",
+              "training_eligible": false,
+              "transport": "http"
+            }
+          ]
+        },
+        {
+          "calls": [
+            {
+              "attempt": 1,
+              "call_kind": "original",
+              "completed": true,
+              "completion_tokens": 297,
+              "duration_ms": 85131,
+              "error_keywords": null,
+              "error_length": 0,
+              "error_type": null,
+              "layer": "L2",
+              "outcome": "UNKNOWN_INSUFFICIENT_INFO",
+              "prompt_tokens": 5527,
+              "status": "ACCEPTED",
+              "task_id": "ablation:fnv1a_shard",
+              "total_tokens": 5824,
+              "training_eligible": false
+            },
+            {
+              "attempt": 1,
+              "call_kind": "original",
+              "completed": true,
+              "completion_tokens": 645,
+              "duration_ms": 294314,
+              "error_keywords": null,
+              "error_length": 0,
+              "error_type": null,
+              "layer": "L1",
+              "outcome": "VALID",
+              "prompt_tokens": 1846,
+              "status": "ACCEPTED",
+              "task_id": "ablation:fnv1a_shard",
+              "total_tokens": 2491,
+              "training_eligible": false
+            }
+          ],
+          "classification": {
+            "categories": [
+              "EXPRESSION_LIMITATION",
+              "CANDIDATE_INSUFFICIENCY"
+            ],
+            "category_labels": [
+              "表达限制",
+              "候选不足"
+            ],
+            "evidence_codes": [
+              "L1_NO_BLOCKING_HOLES",
+              "TASK_TEXT_PRESENT",
+              "ZERO_PRIMITIVE_CANDIDATES",
+              "PROJECTION_HAS_LEGACY_RESULT_ONLY_HINT",
+              "GAP_MENTIONS_BIR_OR_EXPRESSION",
+              "GAP_MENTIONS_PRIMITIVE_OR_CAPABILITY",
+              "NO_RUNTIME_EVIDENCE_OF_MISSING_PROJECTION_FACT"
+            ],
+            "primary_category": "EXPRESSION_LIMITATION",
+            "primary_label": "表达限制",
+            "signal_scores": {
+              "CANDIDATE_INSUFFICIENCY": 5,
+              "EXPRESSION_LIMITATION": 9,
+              "REAL_MISSING": 0,
+              "SYMBOL_LIMITATION": 0,
+              "TRANSPORT_TIMEOUT": 0
+            },
+            "signals": {
+              "expression_mention_count": 7,
+              "legacy_result_only_hint": true,
+              "local_mention_count": 0,
+              "operation_mention_count": 2,
+              "primitive_mention_count": 1,
+              "result_token_in_local_context": false,
+              "runtime_real_missing": false,
+              "symbol_mention_count": 0,
+              "zero_primitive_candidates": true
+            }
+          },
+          "gap_summary": {
+            "category": "INFORMATION",
+            "description_length": 58,
+            "evidence_count": 3,
+            "evidence_lengths": [
+              147,
+              32,
+              63
+            ],
+            "missing_count": 5,
+            "missing_lengths": [
+              20,
+              10,
+              24,
+              9,
+              11
+            ],
+            "needed_from": "L0",
+            "status": null
+          },
+          "handoffs": [
+            {
+              "from_role": "L2",
+              "gap": {
+                "category": "INFORMATION",
+                "description_length": 58,
+                "evidence_count": 0,
+                "evidence_lengths": [],
+                "missing_count": 5,
+                "missing_lengths": [
+                  20,
+                  10,
+                  24,
+                  9,
+                  11
+                ],
+                "needed_from": "L0",
+                "status": "NEED_CONTEXT"
+              },
+              "handoff_kind": "gap",
+              "to_role": "L1"
+            },
+            {
+              "from_role": "L1",
+              "gap": null,
+              "handoff_kind": "forward",
+              "to_role": "L2"
+            }
+          ],
+          "observed_roles": [
+            "L1",
+            "L2"
+          ],
+          "retries": [],
+          "routes": [
+            {
+              "category": "UNKNOWN_INSUFFICIENT_INFO",
+              "layer": "L2",
+              "outcome_status": "NEED_CONTEXT",
+              "repair_allowed": false,
+              "repair_attempted": false,
+              "repair_status": null,
+              "revalidated": false,
+              "route": "UPWARD_NO_REPAIR",
+              "training_eligible": false
+            }
+          ],
+          "task_id": "ablation:fnv1a_shard",
+          "trajectories": [
+            {
+              "adaptation": {
+                "adapted_digest": "ec8b88e9ee51a021f98abdf1b2b4a8411abb3919e4ff076f9fa437c1e2921803",
+                "applied": [],
+                "raw_digest": "d722ce0612304a9736eb8e948e83b4a67560689e314a696ad65de1d2ec275411",
+                "semantic_repairs": false
+              },
+              "attempt": 1,
+              "call_kind": "original",
+              "error_length": 0,
+              "error_type": null,
+              "invocation_id": "df-l2-ablation-20261221-C:l2-ablation:ablation:fnv1a_shard:L1",
+              "layer_index": 1,
+              "message": {
+                "blocking_holes_count": 0,
+                "contract_effects_count": 0,
+                "contract_ensures_count": 2,
+                "contract_inputs_count": 2,
+                "contract_output_type": {
+                  "builtin": "int"
+                },
+                "contract_requires_count": 3,
+                "goal_obligations_count": 5,
+                "goal_statement_length": 115,
+                "holes_count": 0,
+                "kind": "l1_formal_goal_contract",
+                "present": true,
+                "target": "ablation:fnv1a_shard"
+              },
+              "projection": {
+                "bcs_function": null,
+                "bcs_symbol_count": 0,
+                "bcs_symbols": [],
+                "constraints_count": 4,
+                "keys": [
+                  "constraints",
+                  "context",
+                  "node_id",
+                  "task"
+                ],
+                "legacy_result_only_hint": false,
+                "primitives": [],
+                "primitives_count": 0,
+                "projection_digest": "76a1cb4029e1c3c619e121dcb624eac94a4d282899364e25361b5a9878b4f9b3",
+                "schema_digest": "3e694c611152eb00442da7ff4acbe7b4b16821f69b69e162091e8ae757b8b906",
+                "task_length": 354,
+                "upstream_from_role": null,
+                "upstream_holes_count": 0,
+                "upstream_message_kind": null,
+                "upstream_present": false
+              },
+              "role": "L1",
+              "status": "ACCEPTED",
+              "training_eligible": false,
+              "transport": "http"
+            },
+            {
+              "adaptation": {
+                "adapted_digest": "bd282d7f25637f311db33066570eb105a3669835958a365b054d48994a0e7f4f",
+                "applied": [],
+                "raw_digest": "22926b1eb6f3d32342ce379ca2eb8b60fc05da61f27e897a5e50add506bf5bd2",
+                "semantic_repairs": false
+              },
+              "attempt": 1,
+              "call_kind": "original",
+              "error_length": 0,
+              "error_type": null,
+              "invocation_id": "df-l2-ablation-20261221-C:l2-ablation:ablation:fnv1a_shard:L2",
+              "layer_index": 2,
+              "message": {
+                "gap": {
+                  "category": "INFORMATION",
+                  "description_length": 58,
+                  "evidence_count": 3,
+                  "evidence_lengths": [
+                    147,
+                    32,
+                    63
+                  ],
+                  "missing_count": 5,
+                  "missing_lengths": [
+                    20,
+                    10,
+                    24,
+                    9,
+                    11
+                  ],
+                  "needed_from": "L0",
+                  "status": null
+                },
+                "kind": "l2_need_context",
+                "present": true,
+                "status": "NEED_CONTEXT",
+                "target": "ablation:fnv1a_shard"
+              },
+              "projection": {
+                "bcs_function": "fnv1a_shard",
+                "bcs_symbol_count": 15,
+                "bcs_symbols": [
+                  "fn:fnv1a_shard/sym:data",
+                  "fn:fnv1a_shard/sym:offset",
+                  "fn:fnv1a_shard/sym:fields",
+                  "fn:fnv1a_shard/sym:quote_all",
+                  "fn:fnv1a_shard/sym:key",
+                  "fn:fnv1a_shard/sym:shard_count",
+                  "fn:fnv1a_shard/sym:principal",
+                  "fn:fnv1a_shard/sym:action",
+                  "fn:fnv1a_shard/sym:resource",
+                  "fn:fnv1a_shard/sym:rules",
+                  "fn:fnv1a_shard/sym:version",
+                  "fn:fnv1a_shard/sym:part",
+                  "fn:fnv1a_shard/sym:values",
+                  "fn:fnv1a_shard/sym:window",
+                  "fn:fnv1a_shard/sym:result"
+                ],
+                "constraints_count": 4,
+                "keys": [
+                  "bcs",
+                  "constraints",
+                  "node_id",
+                  "primitives",
+                  "task",
+                  "upstream"
+                ],
+                "legacy_result_only_hint": true,
+                "primitives": [],
+                "primitives_count": 0,
+                "projection_digest": "9b45bf2313d77e6c7538e5b17799b2b9be1a7b5e3eb26134b3006406c7bc501a",
+                "schema_digest": "6952a8209a4b4713bcbc4368afabc498ef481ccf642ff19308104aba270115c6",
+                "schema_summary": {
+                  "allows_bind": true,
+                  "allows_bir": true,
+                  "allows_gap": true,
+                  "allows_plan": true,
+                  "available": true,
+                  "bir_symbol_count": 15,
+                  "bir_symbols": [
+                    "fn:fnv1a_shard/sym:data",
+                    "fn:fnv1a_shard/sym:offset",
+                    "fn:fnv1a_shard/sym:fields",
+                    "fn:fnv1a_shard/sym:quote_all",
+                    "fn:fnv1a_shard/sym:key",
+                    "fn:fnv1a_shard/sym:shard_count",
+                    "fn:fnv1a_shard/sym:principal",
+                    "fn:fnv1a_shard/sym:action",
+                    "fn:fnv1a_shard/sym:resource",
+                    "fn:fnv1a_shard/sym:rules",
+                    "fn:fnv1a_shard/sym:version",
+                    "fn:fnv1a_shard/sym:part",
+                    "fn:fnv1a_shard/sym:values",
+                    "fn:fnv1a_shard/sym:window",
+                    "fn:fnv1a_shard/sym:result"
+                  ],
+                  "branches": [
+                    "bir_body",
+                    "l2_primitive_bind",
+                    "l2_primitive_plan",
+                    "l2_need_context"
+                  ],
+                  "primitive_bind_enum": [],
+                  "primitive_plan_enum": []
+                },
+                "task_length": 461,
+                "upstream_from_role": "L1",
+                "upstream_holes_count": 0,
+                "upstream_message_kind": "l1_formal_goal_contract",
+                "upstream_present": true
+              },
+              "role": "L2",
+              "status": "ACCEPTED",
+              "training_eligible": false,
+              "transport": "http"
+            }
+          ]
+        },
+        {
+          "calls": [
+            {
+              "attempt": 1,
+              "call_kind": "original",
+              "completed": true,
+              "completion_tokens": 690,
+              "duration_ms": 285353,
+              "error_keywords": null,
+              "error_length": 0,
+              "error_type": null,
+              "layer": "L1",
+              "outcome": "VALID",
+              "prompt_tokens": 1849,
+              "status": "ACCEPTED",
+              "task_id": "ablation:semver_bump",
+              "total_tokens": 2539,
+              "training_eligible": false
+            },
+            {
+              "attempt": 1,
+              "call_kind": "original",
+              "completed": true,
+              "completion_tokens": 395,
+              "duration_ms": 71085,
+              "error_keywords": null,
+              "error_length": 0,
+              "error_type": null,
+              "layer": "L2",
+              "outcome": "UNKNOWN_INSUFFICIENT_INFO",
+              "prompt_tokens": 5413,
+              "status": "ACCEPTED",
+              "task_id": "ablation:semver_bump",
+              "total_tokens": 5808,
+              "training_eligible": false
+            }
+          ],
+          "classification": {
+            "categories": [
+              "EXPRESSION_LIMITATION",
+              "CANDIDATE_INSUFFICIENCY"
+            ],
+            "category_labels": [
+              "表达限制",
+              "候选不足"
+            ],
+            "evidence_codes": [
+              "L1_NO_BLOCKING_HOLES",
+              "TASK_TEXT_PRESENT",
+              "ZERO_PRIMITIVE_CANDIDATES",
+              "PROJECTION_HAS_LEGACY_RESULT_ONLY_HINT",
+              "GAP_MENTIONS_BIR_OR_EXPRESSION",
+              "GAP_MENTIONS_PRIMITIVE_OR_CAPABILITY",
+              "NO_RUNTIME_EVIDENCE_OF_MISSING_PROJECTION_FACT"
+            ],
+            "primary_category": "CANDIDATE_INSUFFICIENCY",
+            "primary_label": "候选不足",
+            "signal_scores": {
+              "CANDIDATE_INSUFFICIENCY": 11,
+              "EXPRESSION_LIMITATION": 9,
+              "REAL_MISSING": 0,
+              "SYMBOL_LIMITATION": 1,
+              "TRANSPORT_TIMEOUT": 0
+            },
+            "signals": {
+              "expression_mention_count": 7,
+              "legacy_result_only_hint": true,
+              "local_mention_count": 0,
+              "operation_mention_count": 10,
+              "primitive_mention_count": 4,
+              "result_token_in_local_context": false,
+              "runtime_real_missing": false,
+              "symbol_mention_count": 1,
+              "zero_primitive_candidates": true
+            }
+          },
+          "gap_summary": {
+            "category": "INFORMATION",
+            "description_length": 158,
+            "evidence_count": 4,
+            "evidence_lengths": [
+              161,
+              127,
+              67,
+              24
+            ],
+            "missing_count": 8,
+            "missing_lengths": [
+              15,
+              18,
+              18,
+              7,
+              7,
+              10,
+              9,
+              19
+            ],
+            "needed_from": "L1",
+            "status": null
+          },
+          "handoffs": [
+            {
+              "from_role": "L2",
+              "gap": {
+                "category": "INFORMATION",
+                "description_length": 158,
+                "evidence_count": 0,
+                "evidence_lengths": [],
+                "missing_count": 8,
+                "missing_lengths": [
+                  15,
+                  18,
+                  18,
+                  7,
+                  7,
+                  10,
+                  9,
+                  19
+                ],
+                "needed_from": "L1",
+                "status": "NEED_CONTEXT"
+              },
+              "handoff_kind": "gap",
+              "to_role": "L1"
+            },
+            {
+              "from_role": "L1",
+              "gap": null,
+              "handoff_kind": "forward",
+              "to_role": "L2"
+            }
+          ],
+          "observed_roles": [
+            "L1",
+            "L2"
+          ],
+          "retries": [],
+          "routes": [
+            {
+              "category": "UNKNOWN_INSUFFICIENT_INFO",
+              "layer": "L2",
+              "outcome_status": "NEED_CONTEXT",
+              "repair_allowed": false,
+              "repair_attempted": false,
+              "repair_status": null,
+              "revalidated": false,
+              "route": "UPWARD_NO_REPAIR",
+              "training_eligible": false
+            }
+          ],
+          "task_id": "ablation:semver_bump",
+          "trajectories": [
+            {
+              "adaptation": {
+                "adapted_digest": "904c95744c06ee289d2f8164f20768f87202dfaa0c9c45c596de423f38f54efb",
+                "applied": [],
+                "raw_digest": "633845567a350f52eddae2c5f998ccaf4578ef22eaf2c46f4a8961f6016ff251",
+                "semantic_repairs": false
+              },
+              "attempt": 1,
+              "call_kind": "original",
+              "error_length": 0,
+              "error_type": null,
+              "invocation_id": "df-l2-ablation-20261221-C:l2-ablation:ablation:semver_bump:L1",
+              "layer_index": 1,
+              "message": {
+                "blocking_holes_count": 0,
+                "contract_effects_count": 0,
+                "contract_ensures_count": 4,
+                "contract_inputs_count": 2,
+                "contract_output_type": {
+                  "builtin": "str"
+                },
+                "contract_requires_count": 2,
+                "goal_obligations_count": 7,
+                "goal_statement_length": 200,
+                "holes_count": 0,
+                "kind": "l1_formal_goal_contract",
+                "present": true,
+                "target": "ablation:semver_bump"
+              },
+              "projection": {
+                "bcs_function": null,
+                "bcs_symbol_count": 0,
+                "bcs_symbols": [],
+                "constraints_count": 5,
+                "keys": [
+                  "constraints",
+                  "context",
+                  "node_id",
+                  "task"
+                ],
+                "legacy_result_only_hint": false,
+                "primitives": [],
+                "primitives_count": 0,
+                "projection_digest": "5c5dc8194f8c0cf17ee0f6d33ee2b9002cb3630b9523054ba00c81ecc6999c84",
+                "schema_digest": "3e694c611152eb00442da7ff4acbe7b4b16821f69b69e162091e8ae757b8b906",
+                "task_length": 390,
+                "upstream_from_role": null,
+                "upstream_holes_count": 0,
+                "upstream_message_kind": null,
+                "upstream_present": false
+              },
+              "role": "L1",
+              "status": "ACCEPTED",
+              "training_eligible": false,
+              "transport": "http"
+            },
+            {
+              "adaptation": {
+                "adapted_digest": "eb733ba11465cdec49d0f78aa42f2cec3cbaca0ca7dac286fea2217f30509ff0",
+                "applied": [],
+                "raw_digest": "d982aaf3d9f181ad6a54e2bd170d7a949398b16e233ecf90ea1d42806da1a85e",
+                "semantic_repairs": false
+              },
+              "attempt": 1,
+              "call_kind": "original",
+              "error_length": 0,
+              "error_type": null,
+              "invocation_id": "df-l2-ablation-20261221-C:l2-ablation:ablation:semver_bump:L2",
+              "layer_index": 2,
+              "message": {
+                "gap": {
+                  "category": "INFORMATION",
+                  "description_length": 158,
+                  "evidence_count": 4,
+                  "evidence_lengths": [
+                    161,
+                    127,
+                    67,
+                    24
+                  ],
+                  "missing_count": 8,
+                  "missing_lengths": [
+                    15,
+                    18,
+                    18,
+                    7,
+                    7,
+                    10,
+                    9,
+                    19
+                  ],
+                  "needed_from": "L1",
+                  "status": null
+                },
+                "kind": "l2_need_context",
+                "present": true,
+                "status": "NEED_CONTEXT",
+                "target": "ablation:semver_bump"
+              },
+              "projection": {
+                "bcs_function": "bump_semver_core",
+                "bcs_symbol_count": 15,
+                "bcs_symbols": [
+                  "fn:bump_semver_core/sym:data",
+                  "fn:bump_semver_core/sym:offset",
+                  "fn:bump_semver_core/sym:fields",
+                  "fn:bump_semver_core/sym:quote_all",
+                  "fn:bump_semver_core/sym:key",
+                  "fn:bump_semver_core/sym:shard_count",
+                  "fn:bump_semver_core/sym:principal",
+                  "fn:bump_semver_core/sym:action",
+                  "fn:bump_semver_core/sym:resource",
+                  "fn:bump_semver_core/sym:rules",
+                  "fn:bump_semver_core/sym:version",
+                  "fn:bump_semver_core/sym:part",
+                  "fn:bump_semver_core/sym:values",
+                  "fn:bump_semver_core/sym:window",
+                  "fn:bump_semver_core/sym:result"
+                ],
+                "constraints_count": 5,
+                "keys": [
+                  "bcs",
+                  "constraints",
+                  "node_id",
+                  "primitives",
+                  "task",
+                  "upstream"
+                ],
+                "legacy_result_only_hint": true,
+                "primitives": [],
+                "primitives_count": 0,
+                "projection_digest": "b56ccd8f72a569108f2121bf52af81f01a21a17b7ca2751b57fd9d4c0b9c4a1a",
+                "schema_digest": "2527385dc33b138e3173ad84fadf137e1b9bb6454cc6ada03c034ec977fd4bbb",
+                "schema_summary": {
+                  "allows_bind": true,
+                  "allows_bir": true,
+                  "allows_gap": true,
+                  "allows_plan": true,
+                  "available": true,
+                  "bir_symbol_count": 15,
+                  "bir_symbols": [
+                    "fn:bump_semver_core/sym:data",
+                    "fn:bump_semver_core/sym:offset",
+                    "fn:bump_semver_core/sym:fields",
+                    "fn:bump_semver_core/sym:quote_all",
+                    "fn:bump_semver_core/sym:key",
+                    "fn:bump_semver_core/sym:shard_count",
+                    "fn:bump_semver_core/sym:principal",
+                    "fn:bump_semver_core/sym:action",
+                    "fn:bump_semver_core/sym:resource",
+                    "fn:bump_semver_core/sym:rules",
+                    "fn:bump_semver_core/sym:version",
+                    "fn:bump_semver_core/sym:part",
+                    "fn:bump_semver_core/sym:values",
+                    "fn:bump_semver_core/sym:window",
+                    "fn:bump_semver_core/sym:result"
+                  ],
+                  "branches": [
+                    "bir_body",
+                    "l2_primitive_bind",
+                    "l2_primitive_plan",
+                    "l2_need_context"
+                  ],
+                  "primitive_bind_enum": [],
+                  "primitive_plan_enum": []
+                },
+                "task_length": 502,
+                "upstream_from_role": "L1",
+                "upstream_holes_count": 0,
+                "upstream_message_kind": "l1_formal_goal_contract",
+                "upstream_present": true
+              },
+              "role": "L2",
+              "status": "ACCEPTED",
+              "training_eligible": false,
+              "transport": "http"
+            }
+          ]
+        },
+        {
+          "calls": [
+            {
+              "attempt": 1,
+              "call_kind": "original",
+              "completed": true,
+              "completion_tokens": 399,
+              "duration_ms": 70921,
+              "error_keywords": null,
+              "error_length": 0,
+              "error_type": null,
+              "layer": "L2",
+              "outcome": "UNKNOWN_INSUFFICIENT_INFO",
+              "prompt_tokens": 5588,
+              "status": "ACCEPTED",
+              "task_id": "ablation:uvarint_cursor",
+              "total_tokens": 5987,
+              "training_eligible": false
+            },
+            {
+              "attempt": 1,
+              "call_kind": "original",
+              "completed": true,
+              "completion_tokens": 798,
+              "duration_ms": 333056,
+              "error_keywords": null,
+              "error_length": 0,
+              "error_type": null,
+              "layer": "L1",
+              "outcome": "VALID",
+              "prompt_tokens": 1918,
+              "status": "ACCEPTED",
+              "task_id": "ablation:uvarint_cursor",
+              "total_tokens": 2716,
+              "training_eligible": false
+            }
+          ],
+          "classification": {
+            "categories": [
+              "EXPRESSION_LIMITATION",
+              "SYMBOL_LIMITATION",
+              "CANDIDATE_INSUFFICIENCY"
+            ],
+            "category_labels": [
+              "表达限制",
+              "符号限制",
+              "候选不足"
+            ],
+            "evidence_codes": [
+              "L1_NO_BLOCKING_HOLES",
+              "TASK_TEXT_PRESENT",
+              "ZERO_PRIMITIVE_CANDIDATES",
+              "PROJECTION_HAS_LEGACY_RESULT_ONLY_HINT",
+              "GAP_MENTIONS_BIR_OR_EXPRESSION",
+              "GAP_MENTIONS_PRIMITIVE_OR_CAPABILITY",
+              "GAP_MENTIONS_LOCAL_VARIABLE_OR_SYMBOL_RESTRICTION",
+              "NO_RUNTIME_EVIDENCE_OF_MISSING_PROJECTION_FACT"
+            ],
+            "primary_category": "SYMBOL_LIMITATION",
+            "primary_label": "符号限制",
+            "signal_scores": {
+              "CANDIDATE_INSUFFICIENCY": 7,
+              "EXPRESSION_LIMITATION": 6,
+              "REAL_MISSING": 0,
+              "SYMBOL_LIMITATION": 17,
+              "TRANSPORT_TIMEOUT": 0
+            },
+            "signals": {
+              "expression_mention_count": 6,
+              "legacy_result_only_hint": true,
+              "local_mention_count": 3,
+              "operation_mention_count": 0,
+              "primitive_mention_count": 2,
+              "result_token_in_local_context": true,
+              "runtime_real_missing": false,
+              "symbol_mention_count": 3,
+              "zero_primitive_candidates": true
+            }
+          },
+          "gap_summary": {
+            "category": "INFORMATION",
+            "description_length": 228,
+            "evidence_count": 4,
+            "evidence_lengths": [
+              155,
+              134,
+              33,
+              22
+            ],
+            "missing_count": 5,
+            "missing_lengths": [
+              20,
+              23,
+              11,
+              19,
+              20
+            ],
+            "needed_from": "L1",
+            "status": null
+          },
+          "handoffs": [
+            {
+              "from_role": "L2",
+              "gap": {
+                "category": "INFORMATION",
+                "description_length": 228,
+                "evidence_count": 0,
+                "evidence_lengths": [],
+                "missing_count": 5,
+                "missing_lengths": [
+                  20,
+                  23,
+                  11,
+                  19,
+                  20
+                ],
+                "needed_from": "L1",
+                "status": "NEED_CONTEXT"
+              },
+              "handoff_kind": "gap",
+              "to_role": "L1"
+            },
+            {
+              "from_role": "L1",
+              "gap": null,
+              "handoff_kind": "forward",
+              "to_role": "L2"
+            }
+          ],
+          "observed_roles": [
+            "L1",
+            "L2"
+          ],
+          "retries": [],
+          "routes": [
+            {
+              "category": "UNKNOWN_INSUFFICIENT_INFO",
+              "layer": "L2",
+              "outcome_status": "NEED_CONTEXT",
+              "repair_allowed": false,
+              "repair_attempted": false,
+              "repair_status": null,
+              "revalidated": false,
+              "route": "UPWARD_NO_REPAIR",
+              "training_eligible": false
+            }
+          ],
+          "task_id": "ablation:uvarint_cursor",
+          "trajectories": [
+            {
+              "adaptation": {
+                "adapted_digest": "622eb9af1e750c6a37f3fe38692b73bbd95d2fba51fb2450c565ac157f69e49b",
+                "applied": [],
+                "raw_digest": "d6509827ffb2ae3147ea7f1f8a9c9c2684428465c3defe278cccb2eae633d105",
+                "semantic_repairs": false
+              },
+              "attempt": 1,
+              "call_kind": "original",
+              "error_length": 0,
+              "error_type": null,
+              "invocation_id": "df-l2-ablation-20261221-C:l2-ablation:ablation:uvarint_cursor:L1",
+              "layer_index": 1,
+              "message": {
+                "blocking_holes_count": 0,
+                "contract_effects_count": 1,
+                "contract_ensures_count": 3,
+                "contract_inputs_count": 2,
+                "contract_output_type": {
+                  "list": {
+                    "builtin": "int"
+                  }
+                },
+                "contract_requires_count": 3,
+                "goal_obligations_count": 5,
+                "goal_statement_length": 177,
+                "holes_count": 0,
+                "kind": "l1_formal_goal_contract",
+                "present": true,
+                "target": "ablation:uvarint_cursor"
+              },
+              "projection": {
+                "bcs_function": null,
+                "bcs_symbol_count": 0,
+                "bcs_symbols": [],
+                "constraints_count": 5,
+                "keys": [
+                  "constraints",
+                  "context",
+                  "node_id",
+                  "task"
+                ],
+                "legacy_result_only_hint": false,
+                "primitives": [],
+                "primitives_count": 0,
+                "projection_digest": "5d07cbdfe96289d97b77dc08946f32463a606d224288cc86ae1a414a47b57489",
+                "schema_digest": "3e694c611152eb00442da7ff4acbe7b4b16821f69b69e162091e8ae757b8b906",
+                "task_length": 440,
+                "upstream_from_role": null,
+                "upstream_holes_count": 0,
+                "upstream_message_kind": null,
+                "upstream_present": false
+              },
+              "role": "L1",
+              "status": "ACCEPTED",
+              "training_eligible": false,
+              "transport": "http"
+            },
+            {
+              "adaptation": {
+                "adapted_digest": "9502ef4d4c73e9d98c20ec81dc124ad451e4c6e8a604046da820f7f30452e661",
+                "applied": [],
+                "raw_digest": "725eddbae3ba6fefaa2af2c1cae94564b9fc7528cc2912690a2e89795bcec485",
+                "semantic_repairs": false
+              },
+              "attempt": 1,
+              "call_kind": "original",
+              "error_length": 0,
+              "error_type": null,
+              "invocation_id": "df-l2-ablation-20261221-C:l2-ablation:ablation:uvarint_cursor:L2",
+              "layer_index": 2,
+              "message": {
+                "gap": {
+                  "category": "INFORMATION",
+                  "description_length": 228,
+                  "evidence_count": 4,
+                  "evidence_lengths": [
+                    155,
+                    134,
+                    33,
+                    22
+                  ],
+                  "missing_count": 5,
+                  "missing_lengths": [
+                    20,
+                    23,
+                    11,
+                    19,
+                    20
+                  ],
+                  "needed_from": "L1",
+                  "status": null
+                },
+                "kind": "l2_need_context",
+                "present": true,
+                "status": "NEED_CONTEXT",
+                "target": "ablation:uvarint_cursor"
+              },
+              "projection": {
+                "bcs_function": "decode_uvarint_cursor",
+                "bcs_symbol_count": 15,
+                "bcs_symbols": [
+                  "fn:decode_uvarint_cursor/sym:data",
+                  "fn:decode_uvarint_cursor/sym:offset",
+                  "fn:decode_uvarint_cursor/sym:fields",
+                  "fn:decode_uvarint_cursor/sym:quote_all",
+                  "fn:decode_uvarint_cursor/sym:key",
+                  "fn:decode_uvarint_cursor/sym:shard_count",
+                  "fn:decode_uvarint_cursor/sym:principal",
+                  "fn:decode_uvarint_cursor/sym:action",
+                  "fn:decode_uvarint_cursor/sym:resource",
+                  "fn:decode_uvarint_cursor/sym:rules",
+                  "fn:decode_uvarint_cursor/sym:version",
+                  "fn:decode_uvarint_cursor/sym:part",
+                  "fn:decode_uvarint_cursor/sym:values",
+                  "fn:decode_uvarint_cursor/sym:window",
+                  "fn:decode_uvarint_cursor/sym:result"
+                ],
+                "constraints_count": 5,
+                "keys": [
+                  "bcs",
+                  "constraints",
+                  "node_id",
+                  "primitives",
+                  "task",
+                  "upstream"
+                ],
+                "legacy_result_only_hint": true,
+                "primitives": [],
+                "primitives_count": 0,
+                "projection_digest": "6eb9d38259e82c6650a525e3d67cf766a8155b4ed57848e32d4cfb967c21ecb7",
+                "schema_digest": "2f6e972475746b282bfd3711b72e7901305481cb388b9db76872f8194dfc621e",
+                "schema_summary": {
+                  "allows_bind": true,
+                  "allows_bir": true,
+                  "allows_gap": true,
+                  "allows_plan": true,
+                  "available": true,
+                  "bir_symbol_count": 15,
+                  "bir_symbols": [
+                    "fn:decode_uvarint_cursor/sym:data",
+                    "fn:decode_uvarint_cursor/sym:offset",
+                    "fn:decode_uvarint_cursor/sym:fields",
+                    "fn:decode_uvarint_cursor/sym:quote_all",
+                    "fn:decode_uvarint_cursor/sym:key",
+                    "fn:decode_uvarint_cursor/sym:shard_count",
+                    "fn:decode_uvarint_cursor/sym:principal",
+                    "fn:decode_uvarint_cursor/sym:action",
+                    "fn:decode_uvarint_cursor/sym:resource",
+                    "fn:decode_uvarint_cursor/sym:rules",
+                    "fn:decode_uvarint_cursor/sym:version",
+                    "fn:decode_uvarint_cursor/sym:part",
+                    "fn:decode_uvarint_cursor/sym:values",
+                    "fn:decode_uvarint_cursor/sym:window",
+                    "fn:decode_uvarint_cursor/sym:result"
+                  ],
+                  "branches": [
+                    "bir_body",
+                    "l2_primitive_bind",
+                    "l2_primitive_plan",
+                    "l2_need_context"
+                  ],
+                  "primitive_bind_enum": [],
+                  "primitive_plan_enum": []
+                },
+                "task_length": 557,
+                "upstream_from_role": "L1",
+                "upstream_holes_count": 0,
+                "upstream_message_kind": "l1_formal_goal_contract",
+                "upstream_present": true
+              },
+              "role": "L2",
+              "status": "ACCEPTED",
+              "training_eligible": false,
+              "transport": "http"
+            }
+          ]
+        },
+        {
+          "calls": [
+            {
+              "attempt": 1,
+              "call_kind": "original",
+              "completed": true,
+              "completion_tokens": 307,
+              "duration_ms": 112088,
+              "error_keywords": null,
+              "error_length": 0,
+              "error_type": null,
+              "layer": "L2",
+              "outcome": "UNKNOWN_INSUFFICIENT_INFO",
+              "prompt_tokens": 5198,
+              "status": "ACCEPTED",
+              "task_id": "ablation:window_max",
+              "total_tokens": 5505,
+              "training_eligible": false
+            },
+            {
+              "attempt": 1,
+              "call_kind": "original",
+              "completed": true,
+              "completion_tokens": 630,
+              "duration_ms": 266982,
+              "error_keywords": null,
+              "error_length": 0,
+              "error_type": null,
+              "layer": "L1",
+              "outcome": "VALID",
+              "prompt_tokens": 1770,
+              "status": "ACCEPTED",
+              "task_id": "ablation:window_max",
+              "total_tokens": 2400,
+              "training_eligible": false
+            }
+          ],
+          "classification": {
+            "categories": [
+              "EXPRESSION_LIMITATION",
+              "SYMBOL_LIMITATION",
+              "CANDIDATE_INSUFFICIENCY"
+            ],
+            "category_labels": [
+              "表达限制",
+              "符号限制",
+              "候选不足"
+            ],
+            "evidence_codes": [
+              "L1_NO_BLOCKING_HOLES",
+              "TASK_TEXT_PRESENT",
+              "ZERO_PRIMITIVE_CANDIDATES",
+              "PROJECTION_HAS_LEGACY_RESULT_ONLY_HINT",
+              "GAP_MENTIONS_BIR_OR_EXPRESSION",
+              "GAP_MENTIONS_PRIMITIVE_OR_CAPABILITY",
+              "GAP_MENTIONS_LOCAL_VARIABLE_OR_SYMBOL_RESTRICTION",
+              "NO_RUNTIME_EVIDENCE_OF_MISSING_PROJECTION_FACT"
+            ],
+            "primary_category": "EXPRESSION_LIMITATION",
+            "primary_label": "表达限制",
+            "signal_scores": {
+              "CANDIDATE_INSUFFICIENCY": 13,
+              "EXPRESSION_LIMITATION": 16,
+              "REAL_MISSING": 0,
+              "SYMBOL_LIMITATION": 6,
+              "TRANSPORT_TIMEOUT": 0
+            },
+            "signals": {
+              "expression_mention_count": 14,
+              "legacy_result_only_hint": true,
+              "local_mention_count": 1,
+              "operation_mention_count": 4,
+              "primitive_mention_count": 5,
+              "result_token_in_local_context": false,
+              "runtime_real_missing": false,
+              "symbol_mention_count": 3,
+              "zero_primitive_candidates": true
+            }
+          },
+          "gap_summary": {
+            "category": "INFORMATION",
+            "description_length": 80,
+            "evidence_count": 3,
+            "evidence_lengths": [
+              129,
+              60,
+              56
+            ],
+            "missing_count": 4,
+            "missing_lengths": [
+              29,
+              36,
+              25,
+              26
+            ],
+            "needed_from": "L1",
+            "status": null
+          },
+          "handoffs": [
+            {
+              "from_role": "L2",
+              "gap": {
+                "category": "INFORMATION",
+                "description_length": 80,
+                "evidence_count": 0,
+                "evidence_lengths": [],
+                "missing_count": 4,
+                "missing_lengths": [
+                  29,
+                  36,
+                  25,
+                  26
+                ],
+                "needed_from": "L1",
+                "status": "NEED_CONTEXT"
+              },
+              "handoff_kind": "gap",
+              "to_role": "L1"
+            },
+            {
+              "from_role": "L1",
+              "gap": null,
+              "handoff_kind": "forward",
+              "to_role": "L2"
+            }
+          ],
+          "observed_roles": [
+            "L1",
+            "L2"
+          ],
+          "retries": [],
+          "routes": [
+            {
+              "category": "UNKNOWN_INSUFFICIENT_INFO",
+              "layer": "L2",
+              "outcome_status": "NEED_CONTEXT",
+              "repair_allowed": false,
+              "repair_attempted": false,
+              "repair_status": null,
+              "revalidated": false,
+              "route": "UPWARD_NO_REPAIR",
+              "training_eligible": false
+            }
+          ],
+          "task_id": "ablation:window_max",
+          "trajectories": [
+            {
+              "adaptation": {
+                "adapted_digest": "48b9f3bcd63931235588cd9deacbf0251fb8c81ff556219c32addbe1ac73d7eb",
+                "applied": [],
+                "raw_digest": "8effc2e96feab94fb43f8885c21e3ed83035eddab78e938cf3ccb12a1ff533ae",
+                "semantic_repairs": false
+              },
+              "attempt": 1,
+              "call_kind": "original",
+              "error_length": 0,
+              "error_type": null,
+              "invocation_id": "df-l2-ablation-20261221-C:l2-ablation:ablation:window_max:L1",
+              "layer_index": 1,
+              "message": {
+                "blocking_holes_count": 0,
+                "contract_effects_count": 1,
+                "contract_ensures_count": 3,
+                "contract_inputs_count": 2,
+                "contract_output_type": {
+                  "list": {
+                    "builtin": "int"
+                  }
+                },
+                "contract_requires_count": 2,
+                "goal_obligations_count": 5,
+                "goal_statement_length": 158,
+                "holes_count": 0,
+                "kind": "l1_formal_goal_contract",
+                "present": true,
+                "target": "ablation:window_max"
+              },
+              "projection": {
+                "bcs_function": null,
+                "bcs_symbol_count": 0,
+                "bcs_symbols": [],
+                "constraints_count": 5,
+                "keys": [
+                  "constraints",
+                  "context",
+                  "node_id",
+                  "task"
+                ],
+                "legacy_result_only_hint": false,
+                "primitives": [],
+                "primitives_count": 0,
+                "projection_digest": "6b08b4320d57cafda9f1d0ae4105e0d8f6c4519a0ca48f77b5693628a85165d9",
+                "schema_digest": "3e694c611152eb00442da7ff4acbe7b4b16821f69b69e162091e8ae757b8b906",
+                "task_length": 295,
+                "upstream_from_role": null,
+                "upstream_holes_count": 0,
+                "upstream_message_kind": null,
+                "upstream_present": false
+              },
+              "role": "L1",
+              "status": "ACCEPTED",
+              "training_eligible": false,
+              "transport": "http"
+            },
+            {
+              "adaptation": {
+                "adapted_digest": "51fd4e4691ef2156c393aea4fe8cefe1174b2a82e8c507e79c9a545aeec1a1d5",
+                "applied": [],
+                "raw_digest": "1323b07e8f59c68fdae5792992ecd7d41ebf1d46e0927b0fe0193d1f93ef39dd",
+                "semantic_repairs": false
+              },
+              "attempt": 1,
+              "call_kind": "original",
+              "error_length": 0,
+              "error_type": null,
+              "invocation_id": "df-l2-ablation-20261221-C:l2-ablation:ablation:window_max:L2",
+              "layer_index": 2,
+              "message": {
+                "gap": {
+                  "category": "INFORMATION",
+                  "description_length": 80,
+                  "evidence_count": 3,
+                  "evidence_lengths": [
+                    129,
+                    60,
+                    56
+                  ],
+                  "missing_count": 4,
+                  "missing_lengths": [
+                    29,
+                    36,
+                    25,
+                    26
+                  ],
+                  "needed_from": "L1",
+                  "status": null
+                },
+                "kind": "l2_need_context",
+                "present": true,
+                "status": "NEED_CONTEXT",
+                "target": "ablation:window_max"
+              },
+              "projection": {
+                "bcs_function": "sliding_window_max",
+                "bcs_symbol_count": 15,
+                "bcs_symbols": [
+                  "fn:sliding_window_max/sym:data",
+                  "fn:sliding_window_max/sym:offset",
+                  "fn:sliding_window_max/sym:fields",
+                  "fn:sliding_window_max/sym:quote_all",
+                  "fn:sliding_window_max/sym:key",
+                  "fn:sliding_window_max/sym:shard_count",
+                  "fn:sliding_window_max/sym:principal",
+                  "fn:sliding_window_max/sym:action",
+                  "fn:sliding_window_max/sym:resource",
+                  "fn:sliding_window_max/sym:rules",
+                  "fn:sliding_window_max/sym:version",
+                  "fn:sliding_window_max/sym:part",
+                  "fn:sliding_window_max/sym:values",
+                  "fn:sliding_window_max/sym:window",
+                  "fn:sliding_window_max/sym:result"
+                ],
+                "constraints_count": 5,
+                "keys": [
+                  "bcs",
+                  "constraints",
+                  "node_id",
+                  "primitives",
+                  "task",
+                  "upstream"
+                ],
+                "legacy_result_only_hint": true,
+                "primitives": [],
+                "primitives_count": 0,
+                "projection_digest": "2c5bfd30fa3685e275a4a8290ff715a70d8ed09e0e9608a7c70fa91c89df84cf",
+                "schema_digest": "e24185964ab06b5c0a2f70aa468a8a603fab30ee69dcc0eb778a5da169073507",
+                "schema_summary": {
+                  "allows_bind": true,
+                  "allows_bir": true,
+                  "allows_gap": true,
+                  "allows_plan": true,
+                  "available": true,
+                  "bir_symbol_count": 15,
+                  "bir_symbols": [
+                    "fn:sliding_window_max/sym:data",
+                    "fn:sliding_window_max/sym:offset",
+                    "fn:sliding_window_max/sym:fields",
+                    "fn:sliding_window_max/sym:quote_all",
+                    "fn:sliding_window_max/sym:key",
+                    "fn:sliding_window_max/sym:shard_count",
+                    "fn:sliding_window_max/sym:principal",
+                    "fn:sliding_window_max/sym:action",
+                    "fn:sliding_window_max/sym:resource",
+                    "fn:sliding_window_max/sym:rules",
+                    "fn:sliding_window_max/sym:version",
+                    "fn:sliding_window_max/sym:part",
+                    "fn:sliding_window_max/sym:values",
+                    "fn:sliding_window_max/sym:window",
+                    "fn:sliding_window_max/sym:result"
+                  ],
+                  "branches": [
+                    "bir_body",
+                    "l2_primitive_bind",
+                    "l2_primitive_plan",
+                    "l2_need_context"
+                  ],
+                  "primitive_bind_enum": [],
+                  "primitive_plan_enum": []
+                },
+                "task_length": 409,
+                "upstream_from_role": "L1",
+                "upstream_holes_count": 0,
+                "upstream_message_kind": "l1_formal_goal_contract",
+                "upstream_present": true
+              },
+              "role": "L2",
+              "status": "ACCEPTED",
+              "training_eligible": false,
+              "transport": "http"
+            }
+          ]
+        }
+      ],
+      "records": 43
+    }
+  },
+  "attribution_digest": "bd0003ce455bd91517133e51480aadf6abb05c8576f86d4018a8877231edd216",
+  "b_unique_failure": [
+    {
+      "failed_count": 9,
+      "failure_category": "MODEL_ERROR",
+      "failure_error_type": "BusinessVerificationError",
+      "failure_stage": "l2_ablation.business_verification",
+      "passed_count": 3,
+      "repair_candidate": {
+        "failure_category": "PROTOCOL_ERROR",
+        "failure_error_type": "BusinessVerificationError",
+        "failure_reason_length": 41,
+        "status": "REJECTED",
+        "training_eligible": false,
+        "verified": false
+      },
+      "repair_item_category": "MODEL_ERROR",
+      "repair_item_initial_status": "READY",
+      "repair_item_mode": "real",
+      "repair_item_present": true,
+      "route": {
+        "category": "BUSINESS_SEMANTIC",
+        "layer": "L3",
+        "outcome_status": "REJECTED",
+        "repair_allowed": true,
+        "repair_attempted": true,
+        "repair_status": "REJECTED",
+        "revalidated": true,
+        "route": "REPAIR_BUSINESS",
+        "training_eligible": false
+      },
+      "task_id": "ablation:acl_decision",
+      "total_count": 12,
+      "verification_executed": true,
+      "verification_status": "FAIL"
+    }
+  ],
+  "c_transport_failures": [
+    {
+      "classification": {
+        "categories": [
+          "TRANSPORT_TIMEOUT"
+        ],
+        "category_labels": [
+          "传输超时/传输故障"
+        ],
+        "evidence_codes": [
+          "PROVIDER_CALL_ERROR",
+          "TRANSPORT_RETRIES_EXHAUSTED",
+          "ENVIRONMENT_REPORT_ONLY",
+          "STORE_CONFIRMS_TRANSPORT_ONLY"
+        ],
+        "primary_category": "TRANSPORT_TIMEOUT",
+        "primary_label": "传输超时/传输故障",
+        "signal_scores": {
+          "TRANSPORT_TIMEOUT": 10
+        },
+        "signals": {
+          "error_types": [
+            "ProviderCallError",
+            "ProviderCallError"
+          ],
+          "retry_count": 2,
+          "retry_reasons": [
+            "transport",
+            "transport"
+          ],
+          "timeout_literal_observed": false,
+          "transport_observed": true
+        }
+      },
+      "task_id": "ablation:acl_decision",
+      "transport_summary": {
+        "calls": [
+          {
+            "attempt": 1,
+            "call_kind": "original",
+            "completed": true,
+            "completion_tokens": 0,
+            "duration_ms": 1086608,
+            "error_keywords": {
+              "connection_observed": false,
+              "error_text_length": 43,
+              "rate_limit_observed": false,
+              "timeout_observed": false,
+              "transport_observed": true
+            },
+            "error_length": 25,
+            "error_type": "ProviderCallError",
+            "layer": "L2",
+            "outcome": "ENVIRONMENT_INFRASTRUCTURE",
+            "prompt_tokens": 5351,
+            "status": "INFRASTRUCTURE_ERROR",
+            "task_id": "ablation:acl_decision",
+            "total_tokens": 5351,
+            "training_eligible": false
+          }
+        ],
+        "l2_message_present": false,
+        "retries": [
+          {
+            "backoff_seconds": 2.0,
+            "error_keywords": {
+              "connection_observed": false,
+              "error_text_length": 25,
+              "rate_limit_observed": false,
+              "timeout_observed": false,
+              "transport_observed": true
+            },
+            "error_type": "ProviderCallError",
+            "layer": "L2",
+            "retry_index": 1,
+            "retry_reason": "transport"
+          },
+          {
+            "backoff_seconds": 4.0,
+            "error_keywords": {
+              "connection_observed": false,
+              "error_text_length": 25,
+              "rate_limit_observed": false,
+              "timeout_observed": false,
+              "transport_observed": true
+            },
+            "error_type": "ProviderCallError",
+            "layer": "L2",
+            "retry_index": 2,
+            "retry_reason": "transport"
+          }
+        ],
+        "route": {
+          "category": "ENVIRONMENT_INFRASTRUCTURE",
+          "layer": "L2",
+          "outcome_status": "INFRASTRUCTURE_ERROR",
+          "repair_allowed": false,
+          "repair_attempted": false,
+          "repair_status": null,
+          "revalidated": false,
+          "route": "ENVIRONMENT_REPORT_ONLY",
+          "training_eligible": false
+        }
+      }
+    }
+  ],
+  "classification_summary": {
+    "classification_basis": "persisted Store fields + structured keyword-presence signals; not an independent causal ablation",
+    "multi_label": [
+      {
+        "category": "TRANSPORT_TIMEOUT",
+        "count": 1,
+        "label": "传输超时/传输故障"
+      },
+      {
+        "category": "REAL_MISSING",
+        "count": 0,
+        "label": "真实缺失"
+      },
+      {
+        "category": "EXPRESSION_LIMITATION",
+        "count": 5,
+        "label": "表达限制"
+      },
+      {
+        "category": "SYMBOL_LIMITATION",
+        "count": 2,
+        "label": "符号限制"
+      },
+      {
+        "category": "CANDIDATE_INSUFFICIENCY",
+        "count": 5,
+        "label": "候选不足"
+      }
+    ],
+    "primary": [
+      {
+        "category": "TRANSPORT_TIMEOUT",
+        "count": 1,
+        "label": "传输超时/传输故障"
+      },
+      {
+        "category": "REAL_MISSING",
+        "count": 0,
+        "label": "真实缺失"
+      },
+      {
+        "category": "EXPRESSION_LIMITATION",
+        "count": 2,
+        "label": "表达限制"
+      },
+      {
+        "category": "SYMBOL_LIMITATION",
+        "count": 1,
+        "label": "符号限制"
+      },
+      {
+        "category": "CANDIDATE_INSUFFICIENCY",
+        "count": 2,
+        "label": "候选不足"
+      }
+    ]
+  },
+  "goal_constraints_untouched": true,
+  "status": "AVAILABLE",
+  "store_root": "/tmp/minari-df-l2-ablation-20261221",
+  "training_eligible": false,
+  "version": "l2-ablation-attribution-v1"
+}

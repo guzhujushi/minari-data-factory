@@ -500,6 +500,229 @@ def _feedback_schema(limits):
     }, []), limits['max_array_items'])
 
 
+def _nullable(schema):
+    value = copy.deepcopy(schema)
+    if isinstance(value.get('type'), str):
+        value['type'] = [value['type'], 'null']
+    elif isinstance(value.get('type'), list) and 'null' not in value['type']:
+        value['type'] = value['type'] + ['null']
+    return value
+
+
+def _primitive_compat_entry_schema(limits, *, sub_behavior=False):
+    text = _text(limits)
+    properties = {
+        'scope': {'enum': ['whole_task', 'sub_behavior']},
+        'status': {'enum': ['PASS', 'FAIL', 'UNKNOWN']},
+        'reason_code': _text(limits, max_chars=128),
+        'reason': _text(limits, min_length=0),
+        'contract_available': {'type': 'boolean'},
+        'authority': {'enum': ['executor_contract', 'executor_bind', 'declared_types', 'none']},
+        'binding_authorized': {'const': False},
+        'executable': {'const': False},
+    }
+    if sub_behavior:
+        properties.update({
+            'behavior_id': _text(limits, max_chars=256),
+            'matched_terms': _arr(text, limits['max_array_items']),
+            'lexical_overlap': {'type': 'boolean'},
+            'compatibility_basis': {'enum': ['executor_contract', 'declared_types', 'none']},
+        })
+    return _obj(properties)
+
+
+def _primitive_candidate_schema(limits):
+    text = _text(limits)
+    object_any = {'type': 'object', 'additionalProperties': True}
+    return _obj({
+        'id': text,
+        'rank': {'type': 'integer', 'minimum': 1},
+        'retriever': text,
+        'score': {'type': 'number'},
+        'matched_terms': _arr(text, limits['max_array_items']),
+        'revision': {'type': ['integer', 'string']},
+        'description': _text(limits, min_length=0),
+        'description_truncated': {'type': 'boolean'},
+        'inputs': _arr(object_any, limits['max_array_items']),
+        'output': copy.deepcopy(object_any),
+        'preconditions': _arr(text, limits['max_array_items']),
+        'postconditions': _arr(text, limits['max_array_items']),
+        'contracts': copy.deepcopy(object_any),
+        'effects': _arr(text, limits['max_array_items']),
+        'obligations': _arr(text, limits['max_array_items']),
+        'tags': _arr(text, limits['max_array_items']),
+        'environment': copy.deepcopy(object_any),
+        'state': copy.deepcopy(object_any),
+        'variant': copy.deepcopy(object_any),
+        'candidate_class': {'enum': ['formal_candidate', 'reference_candidate', 'suggestion']},
+        'binding_authorized': {'const': False},
+        'executable': {'const': False},
+        'runtime_revalidation_required': {'const': True},
+        'compatibility': _obj({
+            'status': {'enum': ['PASS', 'FAIL', 'UNKNOWN']},
+            'scope': {'enum': ['whole_task', 'sub_behavior', 'execution_gate']},
+            'whole_task': _primitive_compat_entry_schema(limits),
+            'sub_behaviors': _arr(_primitive_compat_entry_schema(limits, sub_behavior=True),
+                                  limits['max_array_items']),
+            'hard_blockers': _arr(_obj({'code': _text(limits, max_chars=128), 'detail': text}), limits['max_array_items']),
+        }),
+    })
+
+
+def _retrieval_snapshot_schema(limits):
+    hash_text = {'type': 'string', 'pattern': '^[a-f0-9]{64}$'}
+    return _obj({
+        'digest': hash_text,
+        'count': {'type': 'integer', 'minimum': 0},
+        'expected_digest': _nullable(copy.deepcopy(hash_text)),
+        'snapshot_matches_expected': {'type': ['boolean', 'null']},
+    }, ['digest', 'count'])
+
+
+def _primitive_retrieval_evidence_schema(limits):
+    text = _text(limits)
+    hash_text = {'type': 'string', 'pattern': '^[a-f0-9]{64}$'}
+    string_list = _arr(text, limits['max_array_items'])
+    query = _obj({
+        'text': _text(limits, min_length=0),
+        'digest': hash_text,
+        'length': {'type': 'integer', 'minimum': 0},
+        'truncated': {'type': 'boolean'},
+        'expanded_digest': hash_text,
+        'expansions': _arr(_obj({'phrase': text, 'terms': _arr(text, limits['max_array_items'])}),
+                           limits['max_array_items']),
+        'sources': _arr(_obj({
+            'kind': text,
+            'length': {'type': 'integer', 'minimum': 0},
+            'original_length': {'type': 'integer', 'minimum': 0},
+            'truncated': {'type': 'boolean'},
+        }), limits['max_array_items']),
+    })
+    ranking = _obj({
+        'lexical_matches': {'type': 'integer', 'minimum': 0},
+        'ranked_ids': string_list,
+        'filtered': _arr(_obj({
+            'id': text,
+            'rank': {'type': 'integer', 'minimum': 1},
+            'revision': _nullable({'type': ['integer', 'string']}),
+            'reasons': _arr(_text(limits, max_chars=128), limits['max_array_items']),
+        }), limits['max_array_items']),
+        'kept_count': {'type': 'integer', 'minimum': 0},
+    })
+    injection = _obj({
+        'requested_top_n': {'type': 'integer', 'minimum': 1, 'maximum': 64},
+        'injected_ids': string_list,
+        'formal_ids': string_list,
+        'reference_ids': string_list,
+        'suggestions': {'type': 'integer', 'minimum': 0},
+        'returned_count': {'type': 'integer', 'minimum': 0},
+        'truncated': {'type': 'boolean'},
+        'truncation_reason': _nullable({'type': 'string'}),
+        'top_n_omitted_count': {'type': 'integer', 'minimum': 0},
+        'context_omitted_count': {'type': 'integer', 'minimum': 0},
+        'omitted_count': {'type': 'integer', 'minimum': 0},
+        'omitted_ids': string_list,
+        'abstained': {'type': 'boolean'},
+        'abstain_reason_code': _nullable({'type': 'string'}),
+        'abstain_reason': _nullable({'type': 'string'}),
+    })
+    return _obj({
+        'schema': text,
+        'retriever': text,
+        'top_n': {'type': 'integer', 'minimum': 1, 'maximum': 64},
+        'max_chars': {'type': 'integer', 'minimum': 1024},
+        'min_score': {'type': 'number', 'minimum': 0},
+        'query': query,
+        'catalog': _retrieval_snapshot_schema(limits),
+        'providers': _retrieval_snapshot_schema(limits),
+        'executor': _obj({'snapshot_digest': _nullable(copy.deepcopy(hash_text))}),
+        'ranking': ranking,
+        'injection': injection,
+        'binding_authorized': {'const': False},
+        'execution_eligible': {'const': False},
+        'training_eligible': {'const': False},
+        'score_is_evidence': {'const': False},
+    })
+
+
+def _primitive_projection_schema(limits):
+    return _obj({
+        'schema': {'const': 'primitive_projection_v1'},
+        'formal_candidates': _arr(_primitive_candidate_schema(limits), limits['max_array_items']),
+        'reference_candidates': _arr(_primitive_candidate_schema(limits), limits['max_array_items']),
+        'suggestions': _arr({'type': 'object', 'additionalProperties': True}, limits['max_array_items']),
+        'evidence': _primitive_retrieval_evidence_schema(limits),
+    })
+
+
+def _symbol_scope_schema(limits):
+    text = _text(limits)
+    return _obj({
+        'external': _arr(_obj({
+            'id': text,
+            'name': text,
+            'evidence': text,
+        }), limits['max_array_items']),
+        'local_policy': _obj({
+            'behavior_output_ids': {'const': 'l2_may_introduce'},
+            'strict_bir': {'const': 'bcs_external_only'},
+            'l3_implementation_locals': {'const': 'l3_owned'},
+        }),
+    })
+
+
+def external_symbol_scope(symbols, *, evidence='bcs'):
+    """Describe external symbols separately from L2/L3 internal local IDs."""
+    if not isinstance(symbols, (list, tuple)):
+        raise TypeError('external symbols must be a list or tuple')
+    external = []
+    seen = set()
+    for symbol in symbols:
+        if not isinstance(symbol, str) or not symbol.strip():
+            raise ValueError('external symbol IDs must be non-empty strings')
+        symbol = symbol.strip()
+        if symbol in seen:
+            continue
+        seen.add(symbol)
+        name = symbol.rsplit('/sym:', 1)[-1] if '/sym:' in symbol else symbol.rsplit(':', 1)[-1]
+        external.append(dict(id=symbol, name=name or symbol, evidence=evidence))
+    return dict(
+        external=external,
+        local_policy=dict(
+            behavior_output_ids='l2_may_introduce',
+            strict_bir='bcs_external_only',
+            l3_implementation_locals='l3_owned',
+        ),
+    )
+
+
+def signature_parameters(signature):
+    """Extract external parameter names from a Python-style signature.
+
+    Task fixtures use Python-compatible annotations; parsing with ``ast``
+    avoids mistaking commas inside ``dict[str, int]`` for parameter boundaries.
+    """
+    if not isinstance(signature, str) or not signature.strip():
+        return []
+    try:
+        tree = ast.parse('def _signature_probe(' + signature + '):\n    pass\n')
+    except SyntaxError:
+        names, depth, start = [], 0, 0
+        for index, char in enumerate(signature + ','):
+            if char in '[({':
+                depth += 1
+            elif char in '])}':
+                depth = max(0, depth - 1)
+            elif char == ',' and depth == 0:
+                name = signature[start:index].split(':', 1)[0].strip()
+                if name:
+                    names.append(name)
+                start = index + 1
+        return names
+    function = tree.body[0]
+    return [argument.arg for argument in function.args.args]
+
+
 def _projection_schema(role_id, limits):
     limits = resolve_limits(limits)
     text = _text(limits)
@@ -535,6 +758,8 @@ def _projection_schema(role_id, limits):
                 'node_id': _target(), 'task': text, 'constraints': constraints,
                 'upstream': _upstream_schema(('L1', 'L3'), limits), 'bcs': bcs,
                 'primitives': _arr({'type': 'string', 'minLength': 1, 'maxLength': 256}, limits['max_array_items']),
+                'primitive_projection': _primitive_projection_schema(limits),
+                'symbol_scope': _symbol_scope_schema(limits),
                 'feedback': _feedback_schema(limits),
             },
         })

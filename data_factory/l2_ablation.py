@@ -31,10 +31,16 @@ import httpx
 from . import layered_contrast as base
 from . import layered_contrast_expand as expand
 from . import layered_harness as layered
+from .adapters.execution_v012 import PureExecution
 from .common.feedback import failure
 from .common.schema import ROOT, SchemaError, canonical, digest
 from .common.storage import Store
 from .repair_wiring import RepairBridge
+from .retrieval_v012 import (
+    DEFAULT_PROJECTION_MAX_CHARS,
+    DEFAULT_PROJECTION_TOP_K,
+    PrimitiveCandidateProjector,
+)
 from .teacher_tools import public
 from .trace_ledger import (
     FAILURE_BUSINESS_SEMANTIC,
@@ -77,6 +83,22 @@ DEFAULT_TRANSPORT_BACKOFF_SECONDS = 2.0
 DEFAULT_RATE_LIMIT_BACKOFF_SECONDS = 15.0
 DEFAULT_RETRY_BACKOFF_CAP_SECONDS = 60.0
 RETRY_RECORD_KIND = 'l2-ablation-retry-attempt'
+DEFAULT_RETRIEVAL_TOP_N = DEFAULT_PROJECTION_TOP_K
+DEFAULT_RETRIEVAL_MAX_CHARS = DEFAULT_PROJECTION_MAX_CHARS
+
+
+_RETRIEVAL_EXECUTOR = None
+
+
+def _retrieval_executor():
+    """Read-only catalog/provider snapshot used for L2 retrieval projection."""
+    global _RETRIEVAL_EXECUTOR
+    if _RETRIEVAL_EXECUTOR is None:
+        # No operator contract is granted here: every bind check is UNKNOWN,
+        # so retrieval can only produce formal/reference observations, never
+        # executable bindings.
+        _RETRIEVAL_EXECUTOR = PureExecution(None, {}, {})
+    return _RETRIEVAL_EXECUTOR
 
 
 class AblationBlocked(RuntimeError):
@@ -124,6 +146,7 @@ def _task_record(*, task_id, function, path, signature, return_type, description
                  constraints, hidden_cases):
     source = _task_source(function, signature, return_type)
     snapshot = layered.L3PatchSnapshot({path: source})
+    parameters = layered.signature_parameters(signature)
     return dict(
         id=task_id,
         function=function,
@@ -132,10 +155,7 @@ def _task_record(*, task_id, function, path, signature, return_type, description
         task=description,
         constraints=list(constraints),
         primitives=[],
-        symbols=_symbols(function, 'data', 'offset', 'fields', 'quote_all', 'key',
-                         'shard_count', 'principal', 'action', 'resource', 'rules',
-                         'version', 'part', 'values', 'window', 'result'),
-        local_symbol=_symbols(function, 'result')[0],
+        symbols=_symbols(function, *parameters),
         output_type={'builtin': return_type} if return_type != 'list' else {'list': {'builtin': 'int'}},
         region=dict(start_line=1, end_line=len(source.splitlines())),
         base_hash=snapshot.base_hash,
@@ -793,17 +813,34 @@ def _l1_projection(task):
                 context=task['source'])
 
 
-def _l2_projection(task):
+def _l2_projection(task, *, l1_content=None, executor=None, top_n=DEFAULT_RETRIEVAL_TOP_N,
+                   max_chars=DEFAULT_RETRIEVAL_MAX_CHARS):
     local_hint = (
-        f'仅处理当前节点；可以使用已声明的 BCS 符号。若需要局部变量，只使用 {task["local_symbol"]}。'
+        '仅处理当前节点；外部符号必须来自已声明的 BCS 或任务签名证据。'
+        ' L2 可在行为计划内部为中间结果创建局部逻辑 ID，不要求 L1 预猜每个临时变量；'
+        '严格 BIR 分支仍只引用 BCS 外部符号；L3 按契约决定代码内部局部变量。'
         ' 优先选择合法且最简单的 BIR 方案；信息不足时返回 l2_need_context。'
     )
-    return dict(
+    symbols = list(task['symbols'])
+    projection = dict(
         node_id=task['id'], task=task['task'] + ' ' + local_hint,
         constraints=task['constraints'],
-        bcs=dict(function=task['function'], symbols=task['symbols']),
+        bcs=dict(function=task['function'], symbols=symbols),
         primitives=list(task['primitives']),
+        symbol_scope=layered.external_symbol_scope(symbols, evidence='task_signature'),
     )
+    projector = PrimitiveCandidateProjector(
+        executor if executor is not None else _retrieval_executor(),
+        top_k=top_n, max_chars=max_chars,
+    )
+    projection['primitive_projection'] = projector.project(
+        task_node=task['id'],
+        task=dict(description=task['task'], constraints=task['constraints'],
+                  function=task['function'], symbols=symbols),
+        l1=l1_content,
+        symbols=symbols,
+    )
+    return projection
 
 
 def _l3_source_instruction(task):
@@ -1318,8 +1355,14 @@ def _run_task(ctx, task, *, limits):
         return evaluate_l3(l3['message'], projection)
 
     # Arm C: full L1 -> L2 -> L3.
+    l2_local_projection = _l2_projection(
+        task, l1_content=l1_content,
+        executor=ctx.get('retrieval_executor'),
+        top_n=ctx.get('retrieval_top_n', DEFAULT_RETRIEVAL_TOP_N),
+        max_chars=ctx.get('retrieval_max_chars', DEFAULT_RETRIEVAL_MAX_CHARS),
+    )
     l2_projection = runtime.handoff(
-        l1['message'], 'L2', local_projection=_l2_projection(task),
+        l1['message'], 'L2', local_projection=l2_local_projection,
         trajectory_id=trajectory_id,
     )
     l2 = invoke('L2', l2_projection, 'L2')
@@ -1481,7 +1524,9 @@ def run_ablation(*, environ=None, transport=None, store_root=None, config_path=N
                  retry_backoff_cap_seconds=DEFAULT_RETRY_BACKOFF_CAP_SECONDS,
                  allow_synthetic_repair=False, preflight_only=False,
                  clock=time.monotonic, sleep=time.sleep,
-                 arm_run_ids=None, tasks_override=None):
+                 arm_run_ids=None, tasks_override=None,
+                 retrieval_top_n=DEFAULT_RETRIEVAL_TOP_N,
+                 retrieval_max_chars=DEFAULT_RETRIEVAL_MAX_CHARS):
     """Run or preflight the three-arm L2 ablation.
 
     The arm order is rotated per task (A/B/C, B/C/A, C/A/B, ...) to spread
@@ -1498,6 +1543,10 @@ def run_ablation(*, environ=None, transport=None, store_root=None, config_path=N
         raise ValueError('retry_reserve_per_arm must be nonnegative')
     if type(max_transport_retries) is not int or max_transport_retries < 0:
         raise ValueError('max_transport_retries must be nonnegative')
+    if type(retrieval_top_n) is not int or not 1 <= retrieval_top_n <= 64:
+        raise ValueError('retrieval_top_n must be an integer between 1 and 64')
+    if type(retrieval_max_chars) is not int or retrieval_max_chars < 1024:
+        raise ValueError('retrieval_max_chars must be an integer >= 1024')
 
     env = os.environ if environ is None else environ
     defaults = base.load_trace_defaults(config_path)
@@ -1555,6 +1604,9 @@ def run_ablation(*, environ=None, transport=None, store_root=None, config_path=N
             transport_backoff_seconds=transport_backoff_seconds,
             rate_limit_backoff_seconds=rate_limit_backoff_seconds,
         ),
+        retrieval=dict(top_n=retrieval_top_n, max_chars=retrieval_max_chars,
+                       projection_only=True, binding_authorized=False,
+                       training_eligible=False),
         precomputed_budget=precomputed,
         task_ids=[task['id'] for task in task_list],
         rotation_order=[
@@ -1597,6 +1649,7 @@ def run_ablation(*, environ=None, transport=None, store_root=None, config_path=N
         return base_summary
 
     school_limiter = RateLimiter(min_interval_seconds, clock=clock, sleep=sleep)
+    retrieval_executor = _retrieval_executor()
     contexts = {}
     for arm in ARMS:
         store = stores[arm]
@@ -1645,6 +1698,8 @@ def run_ablation(*, environ=None, transport=None, store_root=None, config_path=N
             retry_tracker=retry_tracker, budget=budget, producer=producer,
             repair_producer=repair_producer, adapter=adapter,
             runtime=runtime, bridge=bridge, limits=runtime.limits,
+            retrieval_executor=retrieval_executor, retrieval_top_n=retrieval_top_n,
+            retrieval_max_chars=retrieval_max_chars,
         )
 
     results_by_arm = {arm: [] for arm in ARMS}

@@ -97,12 +97,21 @@ def _task_source(function, signature):
     return f'def {function}({signature}) -> int:\n    raise NotImplementedError\n'
 
 
+def _symbols(function, *names):
+    return [f'fn:{function}/sym:{name}' for name in names]
+
+
 def _source_context(source):
     return '\n'.join(f'{number}: {line}' for number, line in enumerate(source.splitlines(), 1))
 
 
+def _source_signature(source):
+    first_line = source.splitlines()[0]
+    return first_line[first_line.index('(') + 1:first_line.rindex(')')]
+
+
 def _task_record(*, task_id, function, path, source, description, constraints,
-                 primitives, symbols, local_symbol, output_type):
+                 primitives, output_type):
     snapshot = layered.L3PatchSnapshot({path: source})
     line_count = len(source.splitlines())
     return dict(
@@ -113,8 +122,7 @@ def _task_record(*, task_id, function, path, source, description, constraints,
         task=description,
         constraints=list(constraints),
         primitives=list(primitives),
-        symbols=list(symbols),
-        local_symbol=local_symbol,
+        symbols=_symbols(function, *layered.signature_parameters(_source_signature(source))),
         output_type=output_type,
         region=dict(start_line=1, end_line=line_count),
         base_hash=snapshot.base_hash,
@@ -139,12 +147,6 @@ def contrast_tasks():
                 '不使用第三方依赖或 I/O', '保持现有函数名、参数名与返回类型',
             ],
             primitives=['int.clamp_nonnegative'],
-            symbols=[
-                'fn:rate_limit_remaining/sym:used',
-                'fn:rate_limit_remaining/sym:limit',
-                'fn:rate_limit_remaining/sym:result',
-            ],
-            local_symbol='fn:rate_limit_remaining/sym:result',
             output_type={'builtin': 'int'},
         ),
         _task_record(
@@ -162,12 +164,6 @@ def contrast_tasks():
                 '不使用第三方依赖或 I/O', '保持现有函数名、参数名与返回类型',
             ],
             primitives=[],
-            symbols=[
-                'fn:linear_backoff_seconds/sym:attempt',
-                'fn:linear_backoff_seconds/sym:base',
-                'fn:linear_backoff_seconds/sym:result',
-            ],
-            local_symbol='fn:linear_backoff_seconds/sym:result',
             output_type={'builtin': 'int'},
         ),
         _task_record(
@@ -185,11 +181,6 @@ def contrast_tasks():
                 '只进行首尾默认空白裁剪与空值判断', '不记录或输出字符串内容',
             ],
             primitives=['str.strip', 'str.length'],
-            symbols=[
-                'fn:nonempty_header_present/sym:header_value',
-                'fn:nonempty_header_present/sym:result',
-            ],
-            local_symbol='fn:nonempty_header_present/sym:result',
             output_type={'builtin': 'int'},
         ),
         _task_record(
@@ -207,11 +198,6 @@ def contrast_tasks():
                 '空列表返回 0', '不使用第三方依赖或 I/O',
             ],
             primitives=['list.int_count', 'list.int_sum'],
-            symbols=[
-                'fn:batch_failure_count/sym:checks',
-                'fn:batch_failure_count/sym:result',
-            ],
-            local_symbol='fn:batch_failure_count/sym:result',
             output_type={'builtin': 'int'},
         ),
         _task_record(
@@ -229,13 +215,6 @@ def contrast_tasks():
                 '不改变工作池状态', '不使用第三方依赖或 I/O',
             ],
             primitives=['int.clamp_nonnegative'],
-            symbols=[
-                'fn:worker_capacity_excess/sym:pending',
-                'fn:worker_capacity_excess/sym:workers',
-                'fn:worker_capacity_excess/sym:per_worker',
-                'fn:worker_capacity_excess/sym:result',
-            ],
-            local_symbol='fn:worker_capacity_excess/sym:result',
             output_type={'builtin': 'int'},
         ),
     )
@@ -877,7 +856,9 @@ class RoleRepairAdapter:
 
 def _l2_projection(task):
     local_hint = (
-        f'仅处理当前节点；可以使用已声明的 BCS 符号。若需要局部变量，只使用 {task["local_symbol"]}。'
+        '仅处理当前节点；外部符号必须来自已声明的 BCS 或任务签名证据。'
+        ' L2 可在行为计划内部为中间结果创建局部逻辑 ID，不要求 L1 预猜每个临时变量；'
+        '严格 BIR 分支仍只引用 BCS 外部符号；L3 按契约决定代码内部局部变量。'
         ' 优先选择合法且最简单的 BIR 或已列 Primitive 方案；信息不足时返回 l2_need_context。'
     )
     return dict(
@@ -886,6 +867,7 @@ def _l2_projection(task):
         constraints=task['constraints'],
         bcs=dict(function=task['function'], symbols=task['symbols']),
         primitives=task['primitives'],
+        symbol_scope=layered.external_symbol_scope(task['symbols'], evidence='task_signature'),
     )
 
 
