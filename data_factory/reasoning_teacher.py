@@ -2,6 +2,7 @@
 import sys
 
 from .adapters.workspace import MockRunner, visible_slice
+from .common.client import provider_model
 from .common.schema import digest, validate
 from .scorer import rank
 
@@ -16,7 +17,7 @@ class Policy:
         provider_id = self.client.config['routing']['high_level_decomposition']
         provider = self.client.config['providers'][provider_id]
         return digest(dict(provider=provider_id,
-            model=provider.get('model') or os.environ.get(provider.get('model_env', ''), ''),
+            model=provider_model(provider),
             endpoint=provider.get('base_url') or os.environ.get(provider.get('base_url_env', ''), ''),
             temperature=provider.get('temperature', 0), response_mode=provider.get('response_mode', 'auto')))
 

@@ -11,6 +11,7 @@ import time
 from collections import Counter
 from pathlib import Path
 
+from .common.client import provider_model
 from .common.schema import canonical, digest, prompt, schema, validate
 from .runner import normalize_slice_context, build_primitive_catalog, _usage, _contains_evaluator_fields
 from .scorer import progress_features, rank_progress
@@ -60,7 +61,7 @@ class WorkspacePolicy:
         config['providers'][provider_id]['response_mode'] = 'json'
         self.client = Client(config, client.store, transport=client.transport)
         self.fingerprint = digest(dict(provider=provider_id,
-            model=provider.get('model') or os.environ.get(provider.get('model_env', ''), ''),
+            model=provider_model(provider),
             endpoint=provider.get('base_url') or os.environ.get(provider.get('base_url_env', ''), ''),
             generation=provider.get('temperature', 0)))
 

@@ -1,7 +1,7 @@
 """Optional authorized Client adapter; CLI never constructs it or calls an API."""
 import copy
 import os
-from .common.client import Client
+from .common.client import Client, provider_model
 from .common.schema import digest, schema
 from .common.storage import safe
 
@@ -24,7 +24,7 @@ class ProtocolTeacher:
         self.mode = 'real' if client.transport is None else 'http-fixture'
         self.requests = {}
         self.fingerprint = digest(dict(provider=provider_id,
-            model=provider.get('model') or os.environ.get(provider.get('model_env', ''), ''),
+            model=provider_model(provider),
             endpoint=provider.get('base_url') or os.environ.get(provider.get('base_url_env', ''), ''),
             temperature=provider.get('temperature', 0), schema=schema('protocol_action_v012')))
 

@@ -23,6 +23,24 @@ MODES = ("json_schema", "function", "json")
 ACTION_TASKS = {"reasoning_action", "workspace_action_v012", "protocol_action_v012", "teacher_exploration_v012", "repair_candidate_v013"}
 
 
+def provider_model(provider):
+    """Resolve model precedence: literal > model env > configured default."""
+    if not isinstance(provider, dict):
+        return "UNKNOWN"
+    model = provider.get("model")
+    if isinstance(model, str) and model.strip():
+        return model.strip()
+    env_name = provider.get("model_env", "")
+    if isinstance(env_name, str) and env_name:
+        configured = os.environ.get(env_name, "")
+        if configured.strip():
+            return configured.strip()
+    default = provider.get("default_model")
+    if isinstance(default, str) and default.strip():
+        return default.strip()
+    return "UNKNOWN"
+
+
 class ClientError(RuntimeError):
     def __init__(self, reason):
         super().__init__(reason)
@@ -107,7 +125,7 @@ class Client:
             system += '\n' + CANDIDATE_REFERENCE_GUIDANCE
         transport_kind = "http" if self.transport is None else "http_fixture"
         endpoint = provider.get("base_url") or os.environ.get(provider.get("base_url_env", ""), "")
-        model = provider.get("model") or os.environ.get(provider.get("model_env", ""), "UNKNOWN")
+        model = provider_model(provider)
         signature = {"response_contract_version": 2, "task": task, "visible": visible, "prompt": system, "schema": spec,
                      "transport": transport_kind,
                      "endpoint": endpoint, "model": model, "sample_id": sample_id,

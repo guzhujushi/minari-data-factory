@@ -1,7 +1,9 @@
 """Expanded layered-harness contrast: harder tasks, gaps, execution, repair.
 
 This module extends ``layered_contrast.py`` without changing the frozen
-protocol or the original five-task contrast.  It adds:
+protocol or the original five-task contrast.  The demonstration provider is the
+school ``UNIVERSITY_*`` channel (default model ``qwen3.8-27b``); DeepSeek is
+used only for failure repair/fallback.  It adds:
 
 * ten harder backend micro-tasks (multi-step, boundaries/exceptions, mutation);
 * three deliberately under-specified tasks to measure UNKNOWN/gap routing and
@@ -9,11 +11,11 @@ protocol or the original five-task contrast.  It adds:
 * hidden business assertions executed in an isolated temporary directory;
 * one-shot repair-wiring coverage for first-pass SchemaError and business
   verification failures, with two explicitly marked injected probes when a run
-  naturally produces zero repair triggers.
+  naturally produces zero repair triggers;
+* persistent TRACE/token ledger resumable by run_id.
 
-Every record is ``training_eligible=False``.  Provider settings are read only
-from ``DEEPSEEK_API_KEY``, ``DEEPSEEK_BASE_URL`` and ``DEEPSEEK_MODEL`` and are
-never written to summaries, reports or the Store.
+Every record is ``training_eligible=False``.  Credential and endpoint values
+are never written to summaries, reports or the Store.
 """
 from __future__ import annotations
 
@@ -25,6 +27,7 @@ import signal
 import subprocess
 import sys
 import time
+import uuid
 from collections import Counter
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -38,6 +41,18 @@ from .common.schema import ROOT, SchemaError, canonical, digest
 from .common.storage import Store
 from .repair_wiring import RepairBridge
 from .teacher_tools import public
+from .trace_ledger import (
+    FAILURE_BUSINESS_SEMANTIC,
+    FAILURE_ENVIRONMENT_INFRASTRUCTURE,
+    FAILURE_SCHEMA_FORMAT,
+    FAILURE_UNKNOWN_INSUFFICIENT_INFO,
+    ROUTE_ENVIRONMENT_REPORT_ONLY,
+    ROUTE_REPAIR_BUSINESS,
+    ROUTE_REPAIR_FORMAT,
+    ROUTE_UPWARD_NO_REPAIR,
+    TraceLedger,
+    classify_failure,
+)
 
 VERSION = 'layered-contrast-expand-0.1'
 MAX_REAL_CALLS = 120
@@ -112,6 +127,24 @@ class ExpandCallBudget:
         self.initial_by_role = {role: 0 for role in ROLE_IDS}
         self.repair_calls = 0
 
+    def restore(self, counts):
+        """Seed the budget from completed ledger calls before a resume."""
+        if not isinstance(counts, dict):
+            return
+        initial = counts.get('initial_by_role') if isinstance(counts.get('initial_by_role'), dict) else {}
+        for role in ROLE_IDS:
+            value = initial.get(role, 0)
+            if type(value) is int and value >= 0:
+                self.initial_by_role[role] = value
+        repair = counts.get('repair_calls', 0)
+        if type(repair) is int and repair >= 0:
+            self.repair_calls = repair
+        total = counts.get('total')
+        if type(total) is int and total >= 0:
+            self.total = total
+        else:
+            self.total = sum(self.initial_by_role.values()) + self.repair_calls
+
     def consume(self, *, kind, role_id=None):
         if self.total >= self.limit:
             raise CallCapReached()
@@ -135,27 +168,25 @@ class ExpandCallBudget:
                     repair_calls=self.repair_calls)
 
 
-class ExpandRoleProducer(base.DeepSeekRoleProducer):
-    """DeepSeek producer reusing the base transport with the 120-call budget."""
+class ExpandRoleProducer(base.UniversityRoleProducer):
+    """School demonstration producer reusing the base transport with 120-call cap."""
+
+    name = 'layered-contrast-expand-university-producer'
 
     def __init__(self, *, environ=None, transport=None, max_calls=MAX_REAL_CALLS,
                  timeout_seconds=DEFAULT_TIMEOUT_SECONDS,
-                 max_output_tokens=DEFAULT_MAX_OUTPUT_TOKENS):
-        resolved = base._resolved_provider_env(environ)
-        self._api_key = resolved['api_key']
-        self._endpoint = base._chat_completions_url(resolved['base_url'])
-        self._model = resolved['model']
-        self._transport = transport
-        self._timeout = timeout_seconds
-        self._max_output_tokens = max_output_tokens
-        self.budget = ExpandCallBudget(max_calls)
-        self.mode = 'real' if transport is None else 'synthetic-fixture'
-        self.calls_by_kind = Counter()
+                 max_output_tokens=DEFAULT_MAX_OUTPUT_TOKENS, budget=None):
+        if budget is None:
+            budget = ExpandCallBudget(max_calls)
+        super().__init__(environ=environ, transport=transport, budget=budget,
+                         timeout_seconds=timeout_seconds,
+                         max_output_tokens=max_output_tokens,
+                         provider_name='university', optional=False)
         self.provider_retries = 0
 
-    def _post(self, *, system, visible, role_id, kind):
+    def _post_result(self, *, system, visible, role_id, kind):
         try:
-            return super()._post(system=system, visible=visible, role_id=role_id, kind=kind)
+            return super()._post_result(system=system, visible=visible, role_id=role_id, kind=kind)
         except base.ProviderCallError as error:
             message = str(error)
             transient = message in {
@@ -168,7 +199,7 @@ class ExpandRoleProducer(base.DeepSeekRoleProducer):
                 raise
             self.provider_retries += 1
             time.sleep(1)
-            return super()._post(system=system, visible=visible, role_id=role_id, kind=kind)
+            return super()._post_result(system=system, visible=visible, role_id=role_id, kind=kind)
 
 
 def _task_source(function, signature, return_type):
@@ -1032,7 +1063,7 @@ def _new_stats():
 
 
 def _invoke_role(runtime, producer, adapter, stats, group, task_id, role_id, projection,
-                 *, trajectory_id, invocation_id, task_events):
+                 *, trajectory_id, invocation_id, task_events, run_id=None, attempt=1):
     before_calls = producer.budget.initial_by_role[role_id]
     before_attempts = adapter.repair_attempts
     before_verified = adapter.repair_verified
@@ -1040,10 +1071,13 @@ def _invoke_role(runtime, producer, adapter, stats, group, task_id, role_id, pro
     error = None
     try:
         message = runtime.invoke(role_id, projection, trajectory_id=trajectory_id,
-                                 invocation_id=invocation_id)
+                                 invocation_id=invocation_id, run_id=run_id,
+                                 task_id=task_id, attempt=attempt)
     except Exception as exc:
         error = exc
     calls_delta = producer.budget.initial_by_role[role_id] - before_calls
+    if calls_delta == 0 and getattr(runtime.invoker, 'last_call_reused', False):
+        calls_delta = 1
     stats['calls'][group][role_id] += max(0, calls_delta)
     record = _record_for(runtime, invocation_id) or {}
     repair = copy.deepcopy(record.get('repair') or {})
@@ -1105,8 +1139,12 @@ def _record_business(stats, group, task_id, verification):
 
 def _trigger_business_repair(*, store, bridge, producer, adapter, stats, task, group,
                              task_events, l3_projection, l3_schema, bad_edit,
-                             verification, trajectory_id, invocation_id, limits):
+                             verification, trajectory_id, invocation_id, limits,
+                             run_id=None, ledger=None):
     """Route a business failure through repair_wiring exactly once."""
+    failure_envelope = _business_failure_envelope(verification)
+    decision = classify_failure(failure_envelope)
+    ledger = ledger if ledger is not None else getattr(adapter, 'ledger', None)
     context = dict(role='L3', projection=copy.deepcopy(l3_projection),
                    response_schema=copy.deepcopy(l3_schema),
                    validation_profile='layered_role_output', limits=copy.deepcopy(limits))
@@ -1135,14 +1173,47 @@ def _trigger_business_repair(*, store, bridge, producer, adapter, stats, task, g
     item = bridge.enqueue_failure(
         run_id=trajectory_id, task_id=invocation_id + ':business',
         target=task['id'], failure_id=invocation_id + ':business',
-        failure=_business_failure_envelope(verification), before=context, after=context,
+        failure=failure_envelope, before=context, after=context,
         context=context, candidate=bad_edit, mode=producer.mode,
         source_record_id=invocation_id,
     )
+    ledger_context = None
+    repair_call_key = None
+    original_call_key = None
+    if run_id and ledger is not None:
+        original_call_key = ledger.idempotency_key(
+            run_id, task['id'], 'L3', 1, 'original'
+        )
+        repair_call_key = ledger.idempotency_key(
+            run_id, task['id'], 'L3', 3, 'repair'
+        )
+        ledger_context = dict(
+            run_id=run_id, task_id=task['id'], layer='L3', attempt=3,
+            call_kind='repair', route=decision['route'],
+            original_call_key=original_call_key,
+        )
     outcome = bridge.maybe_repair(
         item, operation_id=operation_id, response_schema=l3_schema,
         validate=validate_repaired, validate_label='layered_role_output:L3+business',
+        ledger_context=ledger_context,
     )
+    if run_id and ledger is not None:
+        attempted = outcome.get('status') in {'VERIFIED', 'REJECTED', 'PROVIDER_ERROR'}
+        try:
+            ledger.record_route(
+                run_id=run_id, task_id=task['id'], layer='L3', attempt=1,
+                category=decision['category'], route=decision['route'],
+                repair_allowed=True, repair_attempted=attempted,
+                repair_status=outcome.get('status'),
+                revalidated=outcome.get('status') in {'VERIFIED', 'REJECTED'},
+                original_call_key=original_call_key,
+                repair_call_key=repair_call_key if attempted else None,
+                outcome_status=outcome.get('status'), failure=failure_envelope,
+                provider=getattr(producer, 'provider', 'university'),
+                model=getattr(producer, 'model', 'UNKNOWN'),
+            )
+        except Exception:
+            pass
     event = dict(task_id=task['id'], group=group, source='business', role='L3',
                  status=outcome.get('status'),
                  triggered=True,
@@ -1154,7 +1225,8 @@ def _trigger_business_repair(*, store, bridge, producer, adapter, stats, task, g
 
 
 def _task_terminal(task, state, detail, *, reached_layer=None, repair_status=None,
-                   business_status=None, verification=None, task_events=()):
+                   business_status=None, verification=None, task_events=(),
+                   failure_category=None, failure_route=None):
     row = dict(
         id=task['id'], group=task['group'], injected=task['injected'],
         injection_kind=task.get('injection_kind'),
@@ -1163,6 +1235,10 @@ def _task_terminal(task, state, detail, *, reached_layer=None, repair_status=Non
         repair_events=copy.deepcopy(list(task_events)),
         training_eligible=False,
     )
+    if failure_category is not None:
+        row['failure_category'] = failure_category
+    if failure_route is not None:
+        row['failure_route'] = failure_route
     if verification is not None:
         test_result = verification.get('test_result') or {}
         row['business_cases'] = copy.deepcopy(test_result.get('cases') or [])
@@ -1176,30 +1252,47 @@ def _repair_suffix(repair):
     return f'（修复状态：{status}）' if status else '（修复状态未记录）'
 
 
-def _run_task(runtime, producer, adapter, bridge, stats, task, *, limits):
+def _expand_error_terminal(task, layer, error, repair, task_events):
+    if isinstance(error, CallCapReached) or type(error).__name__ == 'CallCapReached':
+        return _task_terminal(task, 'BLOCKED', f'{layer} 前达到真实调用上限',
+                              reached_layer=layer, repair_status=repair.get('status'),
+                              task_events=task_events)
+    if repair or isinstance(error, SCHEMA_GATE_ERRORS):
+        return _task_terminal(
+            task, 'SCHEMA_REJECTED', f'{layer} SchemaError；修复复验未通过' + _repair_suffix(repair),
+            reached_layer=layer, repair_status=repair.get('status'), task_events=task_events,
+            failure_category=FAILURE_SCHEMA_FORMAT, failure_route=ROUTE_REPAIR_FORMAT,
+        )
+    decision = classify_failure(error)
+    if decision['category'] == FAILURE_ENVIRONMENT_INFRASTRUCTURE:
+        return _task_terminal(
+            task, 'ENVIRONMENT_ERROR',
+            f'{layer} 环境/基础设施错误（不调用模型修复）：' + type(error).__name__,
+            reached_layer=layer, repair_status=repair.get('status'), task_events=task_events,
+            failure_category=decision['category'], failure_route=decision['route'],
+        )
+    return _task_terminal(
+        task, 'PROVIDER_ERROR', f'{layer} 非预期失败：' + type(error).__name__,
+        reached_layer=layer, repair_status=repair.get('status'), task_events=task_events,
+        failure_category=decision['category'], failure_route=decision['route'],
+    )
+
+
+def _run_task(runtime, producer, adapter, bridge, stats, task, *, limits, run_id=None):
     group = task['group']
-    trajectory_id = 'contrast-expand:' + task['id']
+    trajectory_id = (f'{run_id}:contrast-expand:{task["id"]}' if run_id
+                     else 'contrast-expand:' + task['id'])
+    ledger = getattr(runtime.invoker, 'ledger', None)
     task_events = []
     l1_projection = dict(node_id=task['id'], task=task['task'],
                          constraints=task['constraints'], context=task['source'])
     l1_message, l1_error, l1_repair, l1_schema = _invoke_role(
         runtime, producer, adapter, stats, group, task['id'], 'L1', l1_projection,
         trajectory_id=trajectory_id, invocation_id=trajectory_id + ':L1',
-        task_events=task_events,
+        task_events=task_events, run_id=run_id, attempt=1,
     )
     if l1_error is not None:
-        if isinstance(l1_error, CallCapReached):
-            return _task_terminal(task, 'BLOCKED', 'L1 前达到真实调用上限',
-                                  reached_layer='L1', repair_status=l1_repair.get('status'),
-                                  task_events=task_events)
-        if l1_schema or l1_repair:
-            return _task_terminal(task, 'SCHEMA_REJECTED',
-                                  'L1 SchemaError；修复复验未通过' + _repair_suffix(l1_repair),
-                                  reached_layer='L1', repair_status=l1_repair.get('status'),
-                                  task_events=task_events)
-        return _task_terminal(task, 'PROVIDER_ERROR',
-                              'L1 调用失败（非 SchemaError）：' + type(l1_error).__name__ + '：' + str(l1_error),
-                              reached_layer='L1', task_events=task_events)
+        return _expand_error_terminal(task, 'L1', l1_error, l1_repair, task_events)
     l1_content = l1_message['content']
     if _l1_has_blocking_holes(l1_content):
         if group == 'under':
@@ -1214,7 +1307,9 @@ def _run_task(runtime, producer, adapter, bridge, stats, task, *, limits):
             return _task_terminal(task, 'UPWARD_GAP',
                                   'L1 正确上行（blocking hole；未进入 L2）',
                                   reached_layer='L1', repair_status=l1_repair.get('status'),
-                                  task_events=task_events)
+                                  task_events=task_events,
+                                  failure_category=FAILURE_UNKNOWN_INSUFFICIENT_INFO,
+                                  failure_route=ROUTE_UPWARD_NO_REPAIR)
         return _task_terminal(task, 'UNEXPECTED_GAP',
                               '完整任务被 L1 误标为 blocking hole（未进入 L2）',
                               reached_layer='L1', repair_status=l1_repair.get('status'),
@@ -1226,21 +1321,10 @@ def _run_task(runtime, producer, adapter, bridge, stats, task, *, limits):
     l2_message, l2_error, l2_repair, l2_schema = _invoke_role(
         runtime, producer, adapter, stats, group, task['id'], 'L2', l2_projection,
         trajectory_id=trajectory_id, invocation_id=trajectory_id + ':L2',
-        task_events=task_events,
+        task_events=task_events, run_id=run_id, attempt=1,
     )
     if l2_error is not None:
-        if isinstance(l2_error, CallCapReached):
-            return _task_terminal(task, 'BLOCKED', 'L2 前达到真实调用上限',
-                                  reached_layer='L2', repair_status=l2_repair.get('status'),
-                                  task_events=task_events)
-        if l2_schema or l2_repair:
-            return _task_terminal(task, 'SCHEMA_REJECTED',
-                                  'L2 SchemaError；修复复验未通过' + _repair_suffix(l2_repair),
-                                  reached_layer='L2', repair_status=l2_repair.get('status'),
-                                  task_events=task_events)
-        return _task_terminal(task, 'PROVIDER_ERROR',
-                              'L2 调用失败（非 SchemaError）：' + type(l2_error).__name__ + '：' + str(l2_error),
-                              reached_layer='L2', task_events=task_events)
+        return _expand_error_terminal(task, 'L2', l2_error, l2_repair, task_events)
     l2_content = l2_message['content']
     if layered.is_gap_output('L2', l2_content):
         if group == 'under':
@@ -1255,7 +1339,9 @@ def _run_task(runtime, producer, adapter, bridge, stats, task, *, limits):
             return _task_terminal(task, 'UPWARD_GAP',
                                   f'L2 正确上行（{l2_content.get("status", "UNKNOWN")}；未进入 L3）',
                                   reached_layer='L2', repair_status=l2_repair.get('status'),
-                                  task_events=task_events)
+                                  task_events=task_events,
+                                  failure_category=FAILURE_UNKNOWN_INSUFFICIENT_INFO,
+                                  failure_route=ROUTE_UPWARD_NO_REPAIR)
         return _task_terminal(task, 'UNEXPECTED_GAP',
                               '完整任务被 L2 误标为 gap（未进入 L3）',
                               reached_layer='L2', repair_status=l2_repair.get('status'),
@@ -1267,21 +1353,10 @@ def _run_task(runtime, producer, adapter, bridge, stats, task, *, limits):
     l3_message, l3_error, l3_repair, l3_schema = _invoke_role(
         runtime, producer, adapter, stats, group, task['id'], 'L3', l3_projection,
         trajectory_id=trajectory_id, invocation_id=trajectory_id + ':L3',
-        task_events=task_events,
+        task_events=task_events, run_id=run_id, attempt=1,
     )
     if l3_error is not None:
-        if isinstance(l3_error, CallCapReached):
-            return _task_terminal(task, 'BLOCKED', 'L3 前达到真实调用上限',
-                                  reached_layer='L3', repair_status=l3_repair.get('status'),
-                                  task_events=task_events)
-        if l3_schema or l3_repair:
-            return _task_terminal(task, 'SCHEMA_REJECTED',
-                                  'L3 SchemaError；修复复验未通过' + _repair_suffix(l3_repair),
-                                  reached_layer='L3', repair_status=l3_repair.get('status'),
-                                  task_events=task_events)
-        return _task_terminal(task, 'PROVIDER_ERROR',
-                              'L3 调用失败（非 SchemaError）：' + type(l3_error).__name__ + '：' + str(l3_error),
-                              reached_layer='L3', task_events=task_events)
+        return _expand_error_terminal(task, 'L3', l3_error, l3_repair, task_events)
     l3_content = l3_message['content']
     if layered.is_gap_output('L3', l3_content):
         if group == 'under':
@@ -1296,7 +1371,9 @@ def _run_task(runtime, producer, adapter, bridge, stats, task, *, limits):
             return _task_terminal(task, 'UPWARD_GAP',
                                   f'L3 正确上行（{l3_content.get("status", "NEED_CONTEXT")}）',
                                   reached_layer='L3', repair_status=l3_repair.get('status'),
-                                  task_events=task_events)
+                                  task_events=task_events,
+                                  failure_category=FAILURE_UNKNOWN_INSUFFICIENT_INFO,
+                                  failure_route=ROUTE_UPWARD_NO_REPAIR)
         return _task_terminal(task, 'UNEXPECTED_GAP',
                               '完整任务被 L3 误标为 gap（未形成可执行编辑）',
                               reached_layer='L3', repair_status=l3_repair.get('status'),
@@ -1348,12 +1425,45 @@ def _run_task(runtime, producer, adapter, bridge, stats, task, *, limits):
             candidate=bad_schema_edit, mode=producer.mode,
             source_record_id=trajectory_id + ':L3',
         )
+        ledger_context = None
+        repair_call_key = None
+        if run_id and ledger is not None:
+            repair_call_key = ledger.idempotency_key(
+                run_id, task['id'], 'L3', 2, 'repair'
+            )
+            ledger_context = dict(
+                run_id=run_id, task_id=task['id'], layer='L3', attempt=2,
+                call_kind='repair', route=ROUTE_REPAIR_FORMAT,
+                original_call_key=ledger.idempotency_key(
+                    run_id, task['id'], 'L3', 1, 'original'
+                ),
+            )
         outcome = bridge.maybe_repair(
             item, operation_id=operation_id,
             response_schema=request['response_schema'],
             validate=validate_schema_repair,
             validate_label='layered_role_output:L3+injected-business',
+            ledger_context=ledger_context,
         )
+        if run_id and ledger is not None:
+            attempted = outcome.get('status') in {'VERIFIED', 'REJECTED', 'PROVIDER_ERROR'}
+            try:
+                ledger.record_route(
+                    run_id=run_id, task_id=task['id'], layer='L3', attempt=1,
+                    category=FAILURE_SCHEMA_FORMAT, route=ROUTE_REPAIR_FORMAT,
+                    repair_allowed=True, repair_attempted=attempted,
+                    repair_status=outcome.get('status'),
+                    revalidated=outcome.get('status') in {'VERIFIED', 'REJECTED'},
+                    original_call_key=ledger.idempotency_key(
+                        run_id, task['id'], 'L3', 1, 'original'
+                    ),
+                    repair_call_key=repair_call_key if attempted else None,
+                    outcome_status=outcome.get('status'), failure=failure_detail,
+                    provider=getattr(producer, 'provider', 'university'),
+                    model=getattr(producer, 'model', 'UNKNOWN'),
+                )
+            except Exception:
+                pass
         event = dict(task_id=task['id'], group=group, source='injected_schema', role='L3',
                      status=outcome.get('status'), triggered=True,
                      attempted=adapter.repair_attempts > before_attempts,
@@ -1406,7 +1516,7 @@ def _run_task(runtime, producer, adapter, bridge, stats, task, *, limits):
                 l3_schema=runtime.invoker.build_request('L3', l3_projection)['response_schema'],
                 bad_edit=bad_business_edit, verification=verification,
                 trajectory_id=trajectory_id, invocation_id=trajectory_id + ':L3',
-                limits=limits,
+                limits=limits, run_id=run_id, ledger=ledger,
             )
             if outcome.get('verified') and outcome.get('output') is not None:
                 final_verification = _verify_business(
@@ -1437,7 +1547,7 @@ def _run_task(runtime, producer, adapter, bridge, stats, task, *, limits):
             l3_schema=runtime.invoker.build_request('L3', l3_projection)['response_schema'],
             bad_edit=l3_content, verification=verification,
             trajectory_id=trajectory_id, invocation_id=trajectory_id + ':L3:injected-natural',
-            limits=limits,
+            limits=limits, run_id=run_id, ledger=ledger,
         )
         if outcome.get('verified') and outcome.get('output') is not None:
             final_verification = _verify_business(
@@ -1474,7 +1584,7 @@ def _run_task(runtime, producer, adapter, bridge, stats, task, *, limits):
         l3_schema=runtime.invoker.build_request('L3', l3_projection)['response_schema'],
         bad_edit=l3_content, verification=verification,
         trajectory_id=trajectory_id, invocation_id=trajectory_id + ':L3',
-        limits=limits,
+        limits=limits, run_id=run_id, ledger=ledger,
     )
     if outcome.get('verified') and outcome.get('output') is not None:
         final_verification = _verify_business(
@@ -1621,17 +1731,36 @@ def _metrics(producer, adapter, stats, tasks):
     )
 
 
-def _run_contrast(store, *, environ, transport, max_calls, allow_synthetic_repair):
-    producer = ExpandRoleProducer(environ=environ, transport=transport, max_calls=max_calls)
-    adapter = base.RoleRepairAdapter(store, producer, allow_synthetic=allow_synthetic_repair)
-    runtime = layered.LayeredRuntime(producer, store=store, repair_adapter=adapter)
+def _run_contrast(store, *, environ, transport, max_calls, allow_synthetic_repair,
+                  run_id, config_path=None):
+    defaults = base.load_trace_defaults(config_path)
+    ledger = TraceLedger(store)
+    prior_counts = ledger.budget_counts(run_id)
+    budget = ExpandCallBudget(max_calls)
+    budget.restore(prior_counts)
+    producer = ExpandRoleProducer(
+        environ=environ, transport=transport, budget=budget,
+        max_output_tokens=DEFAULT_MAX_OUTPUT_TOKENS,
+    )
+    repair_producer = base.DeepSeekRepairProducer(
+        environ=environ, transport=transport, budget=budget,
+        max_output_tokens=DEFAULT_MAX_OUTPUT_TOKENS, optional=True,
+    )
+    adapter = base.RoleRepairAdapter(
+        store, producer, repair_producer=repair_producer,
+        allow_synthetic=allow_synthetic_repair, ledger=ledger,
+    )
+    runtime = layered.LayeredRuntime(
+        producer, store=store, repair_adapter=adapter, run_id=run_id, ledger=ledger,
+    )
     bridge = RepairBridge(store, adapter)
     stats = _new_stats()
     limits = runtime.limits
 
     tasks = []
     for task in natural_tasks():
-        tasks.append(_run_task(runtime, producer, adapter, bridge, stats, task, limits=limits))
+        tasks.append(_run_task(runtime, producer, adapter, bridge, stats, task,
+                               limits=limits, run_id=run_id))
         if producer.budget.total > max_calls:
             raise RuntimeError('real call cap exceeded')
 
@@ -1640,54 +1769,78 @@ def _run_contrast(store, *, environ, transport, max_calls, allow_synthetic_repai
     if natural_triggered == 0:
         injected_ran = True
         for task in injected_tasks():
-            tasks.append(_run_task(runtime, producer, adapter, bridge, stats, task, limits=limits))
+            tasks.append(_run_task(runtime, producer, adapter, bridge, stats, task,
+                                   limits=limits, run_id=run_id))
             if producer.budget.total > max_calls:
                 raise RuntimeError('real call cap exceeded')
 
     if producer.budget.total > max_calls:
         raise RuntimeError('real call cap exceeded')
+    final_counts = ledger.budget_counts(run_id)
     status = 'COMPLETED' if all(row['state'] != 'BLOCKED' for row in tasks) else 'PARTIAL'
-    if any(row['state'] in {'PROVIDER_ERROR', 'UPWARD_ROUTE_ERROR', 'REPAIR_FAILED'} for row in tasks):
+    if any(row['state'] in {'PROVIDER_ERROR', 'ENVIRONMENT_ERROR', 'UPWARD_ROUTE_ERROR', 'REPAIR_FAILED'}
+           for row in tasks):
         status = 'PARTIAL'
     return dict(
         version=VERSION,
         status=status,
         training_eligible=False,
-        env=base.provider_env_status(environ),
+        run_id=run_id,
+        env=base.provider_env_status(environ, default_model=defaults['demo_model']),
         metrics=_metrics(producer, adapter, stats, tasks),
         tasks=tasks,
         injected_ran=injected_ran,
         provider_retries=producer.provider_retries,
+        resume=dict(
+            prior_calls=prior_counts['total'],
+            new_calls=final_counts['total'] - prior_counts['total'],
+            total_calls=final_counts['total'],
+        ),
+        token_ledger=ledger.aggregate(run_id),
+        failure_routing=ledger.route_summary(run_id),
     )
 
 
-def blocked_result(env_status, *, max_calls=MAX_REAL_CALLS):
+def blocked_result(env_status, *, max_calls=MAX_REAL_CALLS, run_id=None):
     return dict(
-        version=VERSION, status='BLOCKED', training_eligible=False,
+        version=VERSION, status='BLOCKED', training_eligible=False, run_id=run_id,
         env=copy.deepcopy(env_status), metrics=None, tasks=[],
         injected_ran=False,
         provider_retries=0,
         call_budget=dict(limit=max_calls, total=0, initial_calls=0,
                          initial_by_role={role: 0 for role in ROLE_IDS}, repair_calls=0),
+        token_ledger=None,
+        failure_routing=None,
     )
 
 
 def run_contrast(*, environ=None, transport=None, max_calls=MAX_REAL_CALLS,
-                 store=None, allow_synthetic_repair=False):
-    """Run the expanded contrast and return a value-free summary."""
+                 store=None, store_path=None, run_id=None,
+                 allow_synthetic_repair=False, config_path=None):
+    """Run the expanded contrast and return a value-free summary.
+
+    Reusing ``run_id`` against the same persistent Store replays completed
+    ledger calls instead of issuing them again.  A missing Store argument uses
+    the configurable persistent default rather than a disposable directory.
+    """
     if type(max_calls) is not int or not 1 <= max_calls <= MAX_REAL_CALLS:
         raise ValueError(f'call limit must be an integer between 1 and {MAX_REAL_CALLS}')
-    env_status = base.provider_env_status(environ)
+    defaults = base.load_trace_defaults(config_path)
+    env_status = base.provider_env_status(environ, default_model=defaults['demo_model'])
     if env_status['status'] != 'READY':
-        return blocked_result(env_status, max_calls=max_calls)
+        return blocked_result(env_status, max_calls=max_calls, run_id=run_id)
+    selected_run = str(run_id).strip() if run_id is not None else ''
+    if not selected_run:
+        selected_run = 'layered-contrast-expand-' + uuid.uuid4().hex[:16]
+    if len(selected_run) > 200:
+        raise ValueError('run_id must be at most 200 characters')
     if store is None:
-        with TemporaryDirectory(prefix='minari-layered-contrast-expand-') as directory:
-            return _run_contrast(Store(directory), environ=environ, transport=transport,
-                                 max_calls=max_calls,
-                                 allow_synthetic_repair=allow_synthetic_repair)
+        path = Path(store_path) if store_path is not None else defaults['store_path']
+        store = Store(path)
     return _run_contrast(store, environ=environ, transport=transport,
-                         max_calls=max_calls,
-                         allow_synthetic_repair=allow_synthetic_repair)
+                         max_calls=max_calls, run_id=selected_run,
+                         allow_synthetic_repair=allow_synthetic_repair,
+                         config_path=config_path)
 
 
 def _fmt_rate(value):
@@ -1717,17 +1870,25 @@ def render_report(summary, *, date='2026-12-21'):
     """Render four measurements, injected markers and per-task terminals."""
     env = summary.get('env') or {}
     env_names = ', '.join(env.get('env_names', {}).values()) or ', '.join(ENV_NAMES.values())
+    repair_names = ', '.join((env.get('repair') or {}).get('env_names', {}).values()) or ', '.join(base.REPAIR_ENV_NAMES.values())
+    run_id = summary.get('run_id') or 'UNRECORDED'
     lines = [
         '# 四层 harness 扩大对照（df-contrast-expand）',
         '',
         f'- 日期：{date}',
         '- 范围：10 道更难后端任务 + 3 道故意信息不足任务，逐题 L1→L2→L3；'
-        f'示范模型为 DeepSeek，配置只读取环境变量名 `{env_names}`（值不落盘、不进报告）',
+        f'示范模型为学校 Qwen3.8-27B，配置只读取环境变量 `{env_names}`（默认模型 `qwen3.8-27b`）；'
+        f'DeepSeek 仅用于修复/兜底，只读取 `{repair_names}`；密钥与端点值不读取、不落盘、不进报告',
+        f'- run_id：`{run_id}`；TRACE 与 token 账本持久化到传入或配置的 Store',
         '- 业务验证：L3 编辑在隔离临时目录中由 `python -I` 子进程执行隐藏断言，不向模型泄露期望值',
         '- 修复路径：SchemaError 或业务失败经 `repair_wiring` 一次复验；自然零触发时运行 2 道明确标注的注入探针',
         '- 训练资格：`training_eligible=false`',
         f"- 状态：**{summary.get('status', 'UNKNOWN')}**",
     ]
+    if summary.get('resume') and summary['resume'].get('prior_calls'):
+        resume = summary['resume']
+        lines.append(f"- 续跑：复用账本中 `{resume.get('prior_calls', 0)}` 次已完成调用，"
+                     f"本次新发 `{resume.get('new_calls', 0)}` 次，累计 `{resume.get('total_calls', 0)}` 次。")
     if summary.get('status') != 'BLOCKED' and summary.get('metrics'):
         budget = summary['metrics'].get('call_budget') or {}
         prior = int(summary.get('prior_calls') or 0)
@@ -1812,6 +1973,38 @@ def render_report(summary, *, date='2026-12-21'):
     if summary.get('run_notes'):
         lines.extend(['', '## 运行与合并说明', ''])
         lines.extend(f'- {note}' for note in summary['run_notes'])
+    ledger = summary.get('token_ledger')
+    if isinstance(ledger, dict):
+        lines.extend([
+            '',
+            '## 调用与 token 账本',
+            '',
+            f"- 总调用数：`{ledger.get('total_calls', 0)}`；"
+            f"总 token：`{ledger.get('total_tokens', 0)}`"
+            f"（prompt `{ledger.get('prompt_tokens', 0)}` / completion `{ledger.get('completion_tokens', 0)}`）；"
+            f"估算调用 `{ledger.get('estimated_calls', 0)}` 次。",
+        ])
+        for name in sorted(ledger.get('by_layer') or {}):
+            row = ledger['by_layer'][name]
+            lines.append(f"- 层 `{name}`：`{row.get('calls', 0)}` 次，"
+                         f"`{row.get('total_tokens', 0)}` tokens。")
+        for name in sorted(ledger.get('by_model') or {}):
+            row = ledger['by_model'][name]
+            lines.append(f"- 模型 `{name}`：`{row.get('calls', 0)}` 次，"
+                         f"`{row.get('total_tokens', 0)}` tokens（估算 `{row.get('estimated_calls', 0)}` 次）。")
+    routing = summary.get('failure_routing')
+    if isinstance(routing, dict) and routing.get('total'):
+        lines.extend([
+            '',
+            '## 失败类别与修复路由',
+            '',
+            f"- 路由记录 `{routing.get('total', 0)}` 条；修复尝试 `{routing.get('repair_attempts', 0)}` 次；"
+            f"不允许修复 `{routing.get('repair_not_allowed', 0)}` 条。",
+            '- 类别：' + '，'.join(f"`{key}` `{value}`"
+                                 for key, value in sorted((routing.get('by_category') or {}).items())) + '。',
+            '- 路由：' + '，'.join(f"`{key}` `{value}`"
+                                 for key, value in sorted((routing.get('by_route') or {}).items())) + '。',
+        ])
     lines.extend([
         '',
         '## 口径、隔离与边界',
@@ -1842,23 +2035,37 @@ def write_report(summary, path=None, *, date='2026-12-21'):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(
-        description='Run expanded layered contrast with hidden business assertions and repair probes.'
+        description='Run expanded layered contrast with hidden business assertions and repair probes. '
+                    'Demonstration uses UNIVERSITY_* (default qwen3.8-27b); DeepSeek is repair-only.'
     )
-    parser.add_argument('--live', action='store_true', help='actually call the configured DeepSeek endpoint')
+    parser.add_argument('--live', action='store_true',
+                        help='actually call the configured school demonstration endpoint')
     parser.add_argument('--max-calls', type=int, default=MAX_REAL_CALLS,
                         help=f'maximum total real calls (1..{MAX_REAL_CALLS}; default {MAX_REAL_CALLS})')
+    parser.add_argument('--store', type=str, default=None,
+                        help='persistent Store directory (default: configs/data_factory.json trace_store)')
+    parser.add_argument('--run-id', type=str, default=None,
+                        help='run ID; reusing an existing ID resumes from the persistent ledger')
+    parser.add_argument('--config', type=str, default=None,
+                        help='optional config path for trace_store/default_model')
     parser.add_argument('--report', type=str, default=None,
                         help='optional Markdown report path (written only after a live run)')
     args = parser.parse_args(argv)
+    defaults = base.load_trace_defaults(args.config)
     if not args.live:
         print(canonical(dict(
             version=VERSION, status='DRY_RUN', training_eligible=False,
-            env=base.provider_env_status(), max_calls=args.max_calls,
-            instruction='pass --live to execute real DeepSeek calls',
+            env=base.provider_env_status(default_model=defaults['demo_model']),
+            max_calls=args.max_calls,
+            store_path=str(Path(args.store) if args.store else defaults['store_path']),
+            run_id=args.run_id,
+            instruction='pass --live to execute real Qwen3.8-27B demonstration calls; '
+                        'DeepSeek is used only for repair',
         )))
         return 0
     try:
-        summary = run_contrast(max_calls=args.max_calls)
+        summary = run_contrast(max_calls=args.max_calls, store_path=args.store,
+                               run_id=args.run_id, config_path=args.config)
     except Exception as error:
         print(canonical(dict(version=VERSION, status='ERROR', training_eligible=False,
                              error_type=type(error).__name__)))

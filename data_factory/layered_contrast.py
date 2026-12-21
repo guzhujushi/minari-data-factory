@@ -1,12 +1,15 @@
 """Layered-harness contrast on five fresh backend micro-tasks.
 
-Each task uses independent, stateless L1 -> L2 -> L3 calls.  The demonstration
-model is DeepSeek; provider settings are read only from ``DEEPSEEK_API_KEY``,
-``DEEPSEEK_BASE_URL`` and ``DEEPSEEK_MODEL``.  Missing configuration is an
-explicit BLOCKED result, never guessed.  Values are never written to the report
-or emitted in summaries.
+Each task uses independent, stateless L1 -> L2 -> L3 calls.  The default
+demonstration model is the school Qwen3.8-27B provider configured through
+``UNIVERSITY_API_KEY``, ``UNIVERSITY_BASE_URL`` and ``UNIVERSITY_MODEL``
+(default model ``qwen3.8-27b``).  DeepSeek (``DEEPSEEK_*``) is used only for
+failure repair/fallback.  Missing required configuration is an explicit BLOCKED
+result, never guessed; provider credential and endpoint values are never
+written to the report or emitted in summaries.
 
-The contrast reports three measurements only:
+The contrast reports three measurements plus a persistent per-run token/cost
+ledger and four-way failure-routing trace:
   * first-pass role-output SchemaError rate, overall and by layer;
   * valid UNKNOWN/gap upward triggers;
   * repair-wiring revalidation pass rate.
@@ -18,32 +21,54 @@ import argparse
 import copy
 import os
 import sys
+import uuid
 from collections import Counter
-from tempfile import TemporaryDirectory
+from pathlib import Path
 from urllib.parse import urlsplit
 
 import httpx
 
 from . import layered_harness as layered
 from .common.feedback import failure
-from .common.schema import ROOT, SchemaError, canonical, digest
+from .common.schema import ROOT, SchemaError, canonical, digest, parse
 from .common.storage import Store
 from .repair_queue import RepairQueue
 from .teacher_tools import public
+from .trace_ledger import (
+    FAILURE_BUSINESS_SEMANTIC,
+    FAILURE_ENVIRONMENT_INFRASTRUCTURE,
+    FAILURE_SCHEMA_FORMAT,
+    FAILURE_UNKNOWN_INSUFFICIENT_INFO,
+    ROUTE_ENVIRONMENT_REPORT_ONLY,
+    ROUTE_REPAIR_BUSINESS,
+    ROUTE_REPAIR_FORMAT,
+    ROUTE_UPWARD_NO_REPAIR,
+    TraceLedger,
+    classify_failure,
+)
 
-VERSION = 'layered-contrast-0.1'
+VERSION = 'layered-contrast-0.2'
 MAX_REAL_CALLS = 60
 DEFAULT_TIMEOUT_SECONDS = 360
 DEFAULT_MAX_OUTPUT_TOKENS = 4096
+DEFAULT_DEMO_MODEL = 'qwen3.8-27b'
 BASELINE_SCHEMA_ERRORS = 30
 BASELINE_CALLS = 86
 DEFAULT_REPORT_PATH = ROOT / 'reports' / 'data_factory' / 'LAYERED_CONTRAST_20261221.md'
+DEFAULT_TRACE_CONFIG_PATH = ROOT / 'configs' / 'data_factory.json'
+DEFAULT_TRACE_STORE = ROOT / 'reports' / 'data_factory' / 'runs' / 'layered-contrast-trace'
 
-ENV_NAMES = {
+DEMO_ENV_NAMES = {
+    'api_key': 'UNIVERSITY_API_KEY',
+    'base_url': 'UNIVERSITY_BASE_URL',
+    'model': 'UNIVERSITY_MODEL',
+}
+REPAIR_ENV_NAMES = {
     'api_key': 'DEEPSEEK_API_KEY',
     'base_url': 'DEEPSEEK_BASE_URL',
     'model': 'DEEPSEEK_MODEL',
 }
+ENV_NAMES = DEMO_ENV_NAMES
 ROLE_IDS = ('L1', 'L2', 'L3')
 SCHEMA_GATE_ERRORS = (SchemaError, layered.LayeredSchemaError, layered.LayeredAdaptationError)
 
@@ -216,31 +241,106 @@ def contrast_tasks():
     )
 
 
-def provider_env_status(environ=None):
-    """Return status and variable names only; never provider values."""
-    env = os.environ if environ is None else environ
-    missing = [name for name in ENV_NAMES.values() if not str(env.get(name, '')).strip()]
+def load_trace_defaults(config_path=None):
+    """Load optional experiment defaults without failing on missing config.
+
+    ``configs/data_factory.json`` supplies the default persistent trace Store
+    path and the production demonstration model default.  An optional missing
+    or malformed config silently falls back to the code defaults.
+    """
+    path = Path(config_path) if config_path is not None else DEFAULT_TRACE_CONFIG_PATH
+    if not path.is_absolute():
+        path = ROOT / path
+    config = {}
+    try:
+        if path.is_file():
+            parsed = parse(path.read_text(encoding='utf-8'))
+            if isinstance(parsed, dict):
+                config = parsed
+    except (OSError, ValueError):
+        config = {}
+    store_value = config.get('trace_store')
+    store_path = (Path(store_value) if isinstance(store_value, str) and store_value.strip()
+                  else DEFAULT_TRACE_STORE)
+    if not store_path.is_absolute():
+        store_path = ROOT / store_path
+    providers = config.get('providers') if isinstance(config.get('providers'), dict) else {}
+    reasoning = providers.get('reasoning') if isinstance(providers.get('reasoning'), dict) else {}
+    default_model = reasoning.get('default_model')
+    if not isinstance(default_model, str) or not default_model.strip():
+        default_model = DEFAULT_DEMO_MODEL
+    return {'store_path': store_path, 'demo_model': default_model.strip()}
+
+
+def _provider_env_status(env, env_names, *, require_model, default_model=None, label='demonstration'):
+    missing = [name for key, name in (('api_key', env_names['api_key']),
+                                      ('base_url', env_names['base_url']))
+               if not str(env.get(name, '')).strip()]
+    model_value = str(env.get(env_names['model'], '')).strip()
+    if require_model and not model_value:
+        missing.append(env_names['model'])
     if missing:
-        return dict(status='BLOCKED', missing=missing, env_names=dict(ENV_NAMES),
-                    reason='missing required DEEPSEEK_* environment variables')
-    base_url = str(env[ENV_NAMES['base_url']]).strip()
+        return dict(
+            status='BLOCKED', missing=missing, env_names=dict(env_names),
+            reason='missing required ' + label + ' environment variables: ' + ', '.join(missing),
+            model_source=None, default_model=default_model,
+        )
+    base_url = str(env[env_names['base_url']]).strip()
     parsed = urlsplit(base_url)
     if (parsed.scheme != 'https' or not parsed.netloc or parsed.username or parsed.password
             or parsed.query or parsed.fragment):
-        return dict(status='BLOCKED', missing=[], env_names=dict(ENV_NAMES),
-                    reason='DEEPSEEK_BASE_URL must be an HTTPS base URL without credentials, query or fragment')
-    return dict(status='READY', missing=[], env_names=dict(ENV_NAMES), reason=None)
+        return dict(
+            status='BLOCKED', missing=[], env_names=dict(env_names),
+            reason=env_names['base_url'] + ' must be an HTTPS base URL without credentials, query or fragment',
+            model_source=None, default_model=default_model,
+        )
+    return dict(
+        status='READY', missing=[], env_names=dict(env_names), reason=None,
+        model_source=('env' if model_value else 'default'), default_model=default_model,
+    )
 
 
-def _resolved_provider_env(environ=None):
+def provider_env_status(environ=None, *, default_model=None):
+    """Return demo + repair status using environment names only; never values."""
     env = os.environ if environ is None else environ
-    status = provider_env_status(env)
+    demo_default = default_model or DEFAULT_DEMO_MODEL
+    demo = _provider_env_status(env, DEMO_ENV_NAMES, require_model=False,
+                                default_model=demo_default, label='demonstration')
+    repair = _provider_env_status(env, REPAIR_ENV_NAMES, require_model=True,
+                                  default_model=None, label='repair')
+    return dict(
+        status=demo['status'], missing=list(demo['missing']),
+        env_names=dict(DEMO_ENV_NAMES), default_model=demo['default_model'],
+        model_source=demo['model_source'], reason=demo['reason'],
+        demonstration=demo, repair=repair,
+        all_env_names=dict(demonstration=dict(DEMO_ENV_NAMES), repair=dict(REPAIR_ENV_NAMES)),
+    )
+
+
+def _resolved_provider_env(environ=None, *, kind='demonstration', default_model=None):
+    env = os.environ if environ is None else environ
+    if kind == 'repair':
+        status = _provider_env_status(env, REPAIR_ENV_NAMES, require_model=True,
+                                      default_model=None, label='repair')
+        if status['status'] != 'READY':
+            raise ContrastBlocked([status['reason']], stage='configuration')
+        return {
+            'provider': 'deepseek',
+            'api_key': str(env[REPAIR_ENV_NAMES['api_key']]).strip(),
+            'base_url': str(env[REPAIR_ENV_NAMES['base_url']]).strip().rstrip('/'),
+            'model': str(env[REPAIR_ENV_NAMES['model']]).strip(),
+        }
+    demo_default = default_model or DEFAULT_DEMO_MODEL
+    status = _provider_env_status(env, DEMO_ENV_NAMES, require_model=False,
+                                  default_model=demo_default, label='demonstration')
     if status['status'] != 'READY':
         raise ContrastBlocked([status['reason']], stage='configuration')
+    model = str(env.get(DEMO_ENV_NAMES['model'], '')).strip() or demo_default
     return {
-        'api_key': str(env[ENV_NAMES['api_key']]).strip(),
-        'base_url': str(env[ENV_NAMES['base_url']]).strip().rstrip('/'),
-        'model': str(env[ENV_NAMES['model']]).strip(),
+        'provider': 'university',
+        'api_key': str(env[DEMO_ENV_NAMES['api_key']]).strip(),
+        'base_url': str(env[DEMO_ENV_NAMES['base_url']]).strip().rstrip('/'),
+        'model': model,
     }
 
 
@@ -259,6 +359,24 @@ class CallBudget:
         self.total = 0
         self.initial_by_role = {role: 0 for role in ROLE_IDS}
         self.repair_calls = 0
+
+    def restore(self, counts):
+        """Seed the budget from completed ledger calls before a resume."""
+        if not isinstance(counts, dict):
+            return
+        initial = counts.get('initial_by_role') if isinstance(counts.get('initial_by_role'), dict) else {}
+        for role in ROLE_IDS:
+            value = initial.get(role, 0)
+            if type(value) is int and value >= 0:
+                self.initial_by_role[role] = value
+        repair = counts.get('repair_calls', 0)
+        if type(repair) is int and repair >= 0:
+            self.repair_calls = repair
+        total = counts.get('total')
+        if type(total) is int and total >= 0:
+            self.total = total
+        else:
+            self.total = sum(self.initial_by_role.values()) + self.repair_calls
 
     def consume(self, *, kind, role_id=None):
         if self.total >= self.limit:
@@ -281,30 +399,68 @@ class CallBudget:
                     initial_by_role=dict(self.initial_by_role), repair_calls=self.repair_calls)
 
 
-class DeepSeekRoleProducer:
+class UniversityRoleProducer:
     """Stateless OpenAI-compatible producer for one layered role request.
 
-    ``propose`` sends the role template plus the exact role output schema.  Raw
-    message content is returned as text so ``adapt_role_output`` and
-    ``validate_role_output`` in ``StatelessRoleInvoker`` remain the judges.
+    The demonstration provider defaults to the school ``UNIVERSITY_*``
+    channel (default model ``qwen3.8-27b``).  A repair producer can be
+    instantiated with ``provider_name='deepseek'`` and uses ``DEEPSEEK_*`` only
+    for failure repair/fallback.  Credentials and endpoint values stay in
+    memory and never appear in responses, summaries, reports or Store payloads.
     """
 
-    name = 'layered-contrast-deepseek-producer'
+    name = 'layered-contrast-university-producer'
+
     def __init__(self, *, environ=None, transport=None, max_calls=MAX_REAL_CALLS,
-                 timeout_seconds=DEFAULT_TIMEOUT_SECONDS,
-                 max_output_tokens=DEFAULT_MAX_OUTPUT_TOKENS):
-        resolved = _resolved_provider_env(environ)
-        self._api_key = resolved['api_key']
-        self._endpoint = _chat_completions_url(resolved['base_url'])
-        self._model = resolved['model']
+                 budget=None, timeout_seconds=DEFAULT_TIMEOUT_SECONDS,
+                 max_output_tokens=DEFAULT_MAX_OUTPUT_TOKENS,
+                 provider_name='university', default_model=None, optional=False):
+        self.provider = provider_name
+        env = os.environ if environ is None else environ
+        if provider_name == 'deepseek':
+            status = _provider_env_status(env, REPAIR_ENV_NAMES, require_model=True,
+                                          default_model=None, label='repair')
+            resolved = None
+            if status['status'] == 'READY':
+                try:
+                    resolved = _resolved_provider_env(env, kind='repair')
+                except ContrastBlocked:
+                    resolved = None
+        else:
+            demo_default = default_model or DEFAULT_DEMO_MODEL
+            status = _provider_env_status(env, DEMO_ENV_NAMES, require_model=False,
+                                          default_model=demo_default, label='demonstration')
+            resolved = None
+            if status['status'] == 'READY':
+                try:
+                    resolved = _resolved_provider_env(env, kind='demonstration',
+                                                       default_model=demo_default)
+                except ContrastBlocked:
+                    resolved = None
+        self.env_status = status
+        self.configured = resolved is not None
+        if not self.configured and not optional:
+            raise ContrastBlocked([status['reason']], stage='configuration')
+        if resolved is None:
+            self._api_key = None
+            self._endpoint = None
+            self._model = None
+            self.model = 'UNKNOWN'
+        else:
+            self._api_key = resolved['api_key']
+            self._endpoint = _chat_completions_url(resolved['base_url'])
+            self._model = resolved['model']
+            self.model = resolved['model']
         self._transport = transport
         self._timeout = timeout_seconds
         self._max_output_tokens = max_output_tokens
-        self.budget = CallBudget(max_calls)
+        self.budget = budget if budget is not None else CallBudget(max_calls)
         self.mode = 'real' if transport is None else 'synthetic-fixture'
         self.calls_by_kind = Counter()
 
-    def _post(self, *, system, visible, role_id, kind):
+    def _post_result(self, *, system, visible, role_id, kind):
+        if not self.configured:
+            raise ProviderCallError('provider is not configured')
         self.budget.consume(kind=kind, role_id=role_id)
         self.calls_by_kind[kind] += 1
         body = {
@@ -334,7 +490,18 @@ class DeepSeekRoleProducer:
             raise ProviderCallError('provider response missing message content') from None
         if not isinstance(content, str) or not content.strip():
             raise ProviderCallError('provider response content is empty')
-        return content
+        usage = payload.get('usage') if isinstance(payload, dict) else None
+        return {
+            'content': content,
+            'usage': usage,
+            'transport': 'http' if self._transport is None else 'http_fixture',
+            'model': self._model,
+        }
+
+    def _post(self, *, system, visible, role_id, kind):
+        """Backwards-compatible content-only helper used by fixture tests."""
+        return self._post_result(system=system, visible=visible,
+                                 role_id=role_id, kind=kind)['content']
 
     def propose(self, request):
         role_id = request['role']['id']
@@ -352,9 +519,8 @@ class DeepSeekRoleProducer:
             'session_policy': copy.deepcopy(request['session_policy']),
             'output_instruction': 'Return exactly one JSON object matching response_schema. Do not add prose.',
         }
-        content = self._post(system=system, visible=visible, role_id=role_id, kind='initial')
-        transport = 'http' if self._transport is None else 'http_fixture'
-        return {'data': content, 'transport': transport, 'usage': None}
+        result = self._post_result(system=system, visible=visible, role_id=role_id, kind='initial')
+        return {'data': result['content'], 'transport': result['transport'], 'usage': result['usage']}
 
     def repair(self, *, role_id, response_schema, packet):
         template = layered.load_role_template(role_id)
@@ -374,7 +540,22 @@ class DeepSeekRoleProducer:
             'last_failed_candidate': copy.deepcopy(packet.get('last_failed_candidate')),
             'repair_instruction': 'Return one corrected JSON object matching response_schema only.',
         }
-        return self._post(system=system, visible=visible, role_id=role_id, kind='repair')
+        result = self._post_result(system=system, visible=visible, role_id=role_id, kind='repair')
+        return {'data': result['content'], 'transport': result['transport'], 'usage': result['usage']}
+
+
+class DeepSeekRepairProducer(UniversityRoleProducer):
+    """DeepSeek repair/fallback producer; never used for first-pass demo calls."""
+
+    name = 'layered-contrast-deepseek-repair-producer'
+
+    def __init__(self, *, environ=None, transport=None, max_calls=MAX_REAL_CALLS,
+                 budget=None, timeout_seconds=DEFAULT_TIMEOUT_SECONDS,
+                 max_output_tokens=DEFAULT_MAX_OUTPUT_TOKENS, optional=True):
+        super().__init__(environ=environ, transport=transport, max_calls=max_calls,
+                         budget=budget, timeout_seconds=timeout_seconds,
+                         max_output_tokens=max_output_tokens,
+                         provider_name='deepseek', optional=optional)
 
 
 def _safe_failure(error, stage):
@@ -390,31 +571,51 @@ def _safe_failure(error, stage):
 class RoleRepairAdapter:
     """One-shot role-aware repair adapter used through ``RepairBridge``.
 
-    It mirrors the minimal adapter interface consumed by ``repair_wiring`` and
-    reuses the same per-role template plus exact response_schema.  Revalidation
-    always calls the caller's original validator; only a passing output is
-    returned as VERIFIED.  The raw candidate is never training-eligible.
+    First-pass demonstration calls use the school provider; this adapter uses
+    the separately configured DeepSeek repair/fallback producer when present.
+    Revalidation always calls the caller's original validator; only a passing
+    output is returned as VERIFIED.  The raw candidate is never training-eligible.
     """
 
-    name = 'layered-contrast-role-repair-v0.1'
+    name = 'layered-contrast-role-repair-v0.2'
 
-    def __init__(self, store, producer, *, allow_synthetic=False):
+    def __init__(self, store, producer, *, repair_producer=None, allow_synthetic=False,
+                 ledger=None):
         self.store = store
         self.producer = producer
+        self.repair_producer = repair_producer if repair_producer is not None else producer
         self.allow_synthetic = allow_synthetic
         self.queue = RepairQueue(store)
+        self.ledger = ledger if ledger is not None else TraceLedger(store)
         self.repair_attempts = 0
         self.repair_verified = 0
         self.repair_blocked = 0
+        self.replayed_repairs = 0
 
     def status(self):
-        remaining = self.producer.budget.remaining()
-        ready = remaining > 0
-        reasons = [] if ready else ['real call cap reached']
+        budget = getattr(self.repair_producer, 'budget',
+                         getattr(self.producer, 'budget', None))
+        remaining = budget.remaining() if budget is not None else 0
+        reasons = []
+        env_status = getattr(self.repair_producer, 'env_status', None)
+        if getattr(self.repair_producer, 'configured', True) is not True:
+            if isinstance(env_status, dict):
+                missing = env_status.get('missing') or []
+                detail = ', '.join(missing) if missing else str(env_status.get('reason') or 'configuration blocked')
+                reasons.append('repair provider unavailable: ' + detail)
+            else:
+                reasons.append('repair provider unavailable')
+        if remaining <= 0:
+            reasons.append('real call cap reached')
+        ready = not reasons
         return dict(
             status='READY' if ready else 'BLOCKED', reasons=reasons,
             enabled=True, network_enabled=True, paid_provider_enabled=True,
-            remaining_calls=remaining, training_eligible=False,
+            remaining_calls=remaining,
+            repair_provider=getattr(self.repair_producer, 'provider', 'unknown'),
+            repair_env_names=(dict(env_status.get('env_names') or {})
+                              if isinstance(env_status, dict) else {}),
+            training_eligible=False,
         )
 
     def block_item(self, item_id, *, operation_id, reason):
@@ -434,7 +635,7 @@ class RoleRepairAdapter:
             item_id=item['item_id'], operation_id=operation_id, role=role_id,
             status=status, verified=bool(verified), transport=transport,
             adaptation=copy.deepcopy(adaptation), failure=failure_detail,
-            training_eligible=False,
+            call_kind='repair', training_eligible=False,
         )
         public(result)
         record_id = 'layered-contrast-repair:' + digest([item['item_id'], operation_id]) + ':result'
@@ -446,8 +647,48 @@ class RoleRepairAdapter:
         )
         return result
 
+    def _cached_outcome(self, cached):
+        result_ref = cached.get('result_ref') if isinstance(cached, dict) else None
+        if not result_ref:
+            return None
+        try:
+            outcome = self.store.read(result_ref)
+        except (OSError, ValueError, TypeError):
+            return None
+        return copy.deepcopy(outcome) if isinstance(outcome, dict) else None
+
+    def _replay_counters(self, outcome):
+        status = outcome.get('status')
+        if status in {'VERIFIED', 'REJECTED', 'PROVIDER_ERROR'}:
+            self.repair_attempts += 1
+        if outcome.get('verified') is True:
+            self.repair_verified += 1
+        if status == 'BLOCKED':
+            self.repair_blocked += 1
+
+    def replay_cached(self, ledger_context):
+        """Return a persisted repair outcome without consuming call budget."""
+        if not ledger_context or self.ledger is None:
+            return None
+        needed = ('run_id', 'task_id', 'layer', 'attempt')
+        if not all(ledger_context.get(key) not in (None, '') for key in needed):
+            return None
+        key = self.ledger.idempotency_key(
+            ledger_context['run_id'], ledger_context['task_id'],
+            ledger_context['layer'], ledger_context['attempt'], 'repair',
+        )
+        cached = self.ledger.get(key)
+        if not cached or not cached.get('completed'):
+            return None
+        outcome = self._cached_outcome(cached)
+        if outcome is None:
+            return None
+        self._replay_counters(outcome)
+        self.replayed_repairs += 1
+        return copy.deepcopy(outcome)
+
     def stage(self, item_id, *, operation_id, operator_enabled=False, execution_ready=False,
-              response_schema=None, validate=None, validate_label=None):
+              response_schema=None, validate=None, validate_label=None, ledger_context=None):
         if not operator_enabled or not execution_ready or not callable(validate):
             return self.block_item(item_id, operation_id=operation_id,
                                    reason='repair prerequisites missing')
@@ -455,9 +696,17 @@ class RoleRepairAdapter:
         if item.get('mode') != 'real' and not self.allow_synthetic:
             return self.block_item(item_id, operation_id=operation_id,
                                    reason='only real-mode schema failures are repairable')
-        if self.producer.budget.remaining() <= 0:
+        cached_replay = self.replay_cached(ledger_context)
+        if cached_replay is not None:
+            return cached_replay
+        budget = getattr(self.repair_producer, 'budget',
+                         getattr(self.producer, 'budget', None))
+        if budget is not None and budget.remaining() <= 0:
             return self.block_item(item_id, operation_id=operation_id,
                                    reason='real call cap reached')
+        if getattr(self.repair_producer, 'configured', True) is not True:
+            return self.block_item(item_id, operation_id=operation_id,
+                                   reason='repair provider is not configured')
         packet = self.queue.public_packet(item_id)
         visible = packet.get('visible') or {}
         role_id = visible.get('role')
@@ -468,24 +717,113 @@ class RoleRepairAdapter:
         if not isinstance(schema, dict):
             return self.block_item(item_id, operation_id=operation_id,
                                    reason='repair packet lacks response schema')
-        transport = 'http' if self.producer._transport is None else 'http_fixture'
+        transport = 'http' if getattr(self.repair_producer, '_transport', None) is None else 'http_fixture'
+        provider_name = getattr(self.repair_producer, 'provider', 'deepseek')
+        model_name = getattr(self.repair_producer, 'model', 'UNKNOWN')
+        try:
+            template = layered.load_role_template(role_id)
+        except Exception:
+            template = ''
+        prompt_material = template + '\n' + canonical(dict(
+            role=role_id, response_schema=schema, repair_packet=packet,
+        ))
+
+        ledger_active = False
+        ledger_key = None
+        if ledger_context and self.ledger:
+            needed = ('run_id', 'task_id', 'layer', 'attempt')
+            if all(ledger_context.get(key) not in (None, '') for key in needed):
+                ledger_active = True
+                ledger_key = self.ledger.idempotency_key(
+                    ledger_context['run_id'], ledger_context['task_id'],
+                    ledger_context['layer'], ledger_context['attempt'], 'repair',
+                )
+                cached = self.ledger.get(ledger_key)
+                if cached and cached.get('completed'):
+                    outcome = self._cached_outcome(cached)
+                    if outcome is None:
+                        return self.block_item(item_id, operation_id=operation_id,
+                                               reason='cached repair outcome artifact missing')
+                    self._replay_counters(outcome)
+                    self.replayed_repairs += 1
+                    return outcome
+                if cached and not cached.get('completed'):
+                    return self.block_item(item_id, operation_id=operation_id,
+                                           reason='trace repair call is in flight; refusing duplicate call')
+                claimed = self.ledger.claim(
+                    run_id=ledger_context['run_id'], task_id=ledger_context['task_id'],
+                    layer=ledger_context['layer'], attempt=ledger_context['attempt'],
+                    call_kind='repair', provider=provider_name, model=model_name,
+                    transport=transport,
+                )
+                if claimed['state'] == 'completed':
+                    outcome = self._cached_outcome(claimed['call'])
+                    if outcome is not None:
+                        self._replay_counters(outcome)
+                        self.replayed_repairs += 1
+                        return outcome
+                elif claimed['state'] == 'in_flight':
+                    return self.block_item(item_id, operation_id=operation_id,
+                                           reason='trace repair call is in flight; refusing duplicate call')
+
         self.queue.add_repair_event(
             item_id, 'REPAIR_ATTEMPT', operation_id='attempt:' + operation_id,
             payload=dict(status='ATTEMPTED', operation_id=operation_id, role=role_id,
-                         transport=transport, training_eligible=False),
+                         transport=transport, call_kind='repair', training_eligible=False),
         )
         try:
-            raw = self.producer.repair(role_id=role_id, response_schema=schema, packet=packet)
+            raw_result = self.repair_producer.repair(role_id=role_id, response_schema=schema, packet=packet)
         except ProviderCallError as error:
             self.repair_attempts += 1
             detail = _safe_failure(error, 'layered_contrast.repair')
+            outcome = dict(status='PROVIDER_ERROR', verified=False, item_id=item_id,
+                           operation_id=operation_id, error_type=type(error).__name__,
+                           transport=transport, training_eligible=False)
             self._record_result(item, operation_id=operation_id, status='PROVIDER_ERROR',
                                 verified=False, role_id=role_id, transport=transport,
                                 failure_detail=detail)
-            return dict(status='PROVIDER_ERROR', verified=False, item_id=item_id,
-                        operation_id=operation_id, error_type=type(error).__name__,
-                        training_eligible=False)
+            if ledger_active:
+                try:
+                    self.ledger.finish(
+                        ledger_key, status='PROVIDER_ERROR', completed=True,
+                        provider=provider_name, model=model_name, usage=None,
+                        prompt_text=prompt_material, completion_text='',
+                        transport=transport, result=copy.deepcopy(outcome), error=error,
+                    )
+                except Exception:
+                    pass
+            return outcome
+        except Exception as error:
+            self.repair_attempts += 1
+            detail = _safe_failure(error, 'layered_contrast.repair')
+            outcome = dict(status='PROVIDER_ERROR', verified=False, item_id=item_id,
+                           operation_id=operation_id, error_type=type(error).__name__,
+                           transport=transport, training_eligible=False)
+            self._record_result(item, operation_id=operation_id, status='PROVIDER_ERROR',
+                                verified=False, role_id=role_id, transport=transport,
+                                failure_detail=detail)
+            if ledger_active:
+                try:
+                    self.ledger.finish(
+                        ledger_key, status='PROVIDER_ERROR', completed=True,
+                        provider=provider_name, model=model_name, usage=None,
+                        prompt_text=prompt_material, completion_text='',
+                        transport=transport, result=copy.deepcopy(outcome), error=error,
+                    )
+                except Exception:
+                    pass
+            return outcome
+
+        if isinstance(raw_result, dict) and 'data' in raw_result:
+            raw = raw_result.get('data')
+            usage = raw_result.get('usage')
+            actual_transport = raw_result.get('transport') or transport
+        else:
+            raw = raw_result
+            usage = None
+            actual_transport = transport
         self.repair_attempts += 1
+        completion_material = raw if isinstance(raw, str) else canonical(raw)
         try:
             adapted = layered.adapt_role_output(raw)
             value = adapted['value']
@@ -495,20 +833,46 @@ class RoleRepairAdapter:
                 raise ValueError('original validator rejected repair output')
         except Exception as error:
             detail = _safe_failure(error, 'layered_contrast.repair')
+            outcome = dict(status='REJECTED', verified=False, item_id=item_id,
+                           operation_id=operation_id, error_type=type(error).__name__,
+                           transport=actual_transport, training_eligible=False)
             self._record_result(item, operation_id=operation_id, status='REJECTED',
-                                verified=False, role_id=role_id, transport=transport,
+                                verified=False, role_id=role_id, transport=actual_transport,
                                 failure_detail=detail)
-            return dict(status='REJECTED', verified=False, item_id=item_id,
-                        operation_id=operation_id, error_type=type(error).__name__,
-                        training_eligible=False)
+            if ledger_active:
+                try:
+                    self.ledger.finish(
+                        ledger_key, status='REJECTED', completed=True,
+                        provider=provider_name, model=model_name, usage=usage,
+                        prompt_text=prompt_material, completion_text=completion_material,
+                        transport=actual_transport,
+                        raw=raw if isinstance(raw, (str, dict, list, int, float, bool, type(None))) else None,
+                        result=copy.deepcopy(outcome), error=error,
+                    )
+                except Exception:
+                    pass
+            return outcome
         self.repair_verified += 1
+        outcome = dict(status='VERIFIED', verified=True, item_id=item_id,
+                       operation_id=operation_id, output=copy.deepcopy(value),
+                       adaptation=copy.deepcopy(adapted['report']),
+                       transport=actual_transport, training_eligible=False)
         self._record_result(item, operation_id=operation_id, status='VERIFIED',
-                            verified=True, role_id=role_id, transport=transport,
+                            verified=True, role_id=role_id, transport=actual_transport,
                             adaptation=adapted['report'])
-        return dict(status='VERIFIED', verified=True, item_id=item_id,
-                    operation_id=operation_id, output=copy.deepcopy(value),
-                    adaptation=copy.deepcopy(adapted['report']), transport=transport,
-                    training_eligible=False)
+        if ledger_active:
+            try:
+                self.ledger.finish(
+                    ledger_key, status='VERIFIED', completed=True,
+                    provider=provider_name, model=model_name, usage=usage,
+                    prompt_text=prompt_material, completion_text=completion_material,
+                    transport=actual_transport,
+                    raw=raw if isinstance(raw, (str, dict, list, int, float, bool, type(None))) else None,
+                    result=copy.deepcopy(outcome), outcome='VALID',
+                )
+            except Exception:
+                pass
+        return outcome
 
 
 def _l2_projection(task):
@@ -551,10 +915,12 @@ def _record_for(runtime, invocation_id):
     return None
 
 
-def _invoke_role(runtime, stats, role_id, projection, *, trajectory_id, invocation_id):
+def _invoke_role(runtime, stats, role_id, projection, *, trajectory_id, invocation_id,
+                 run_id=None, task_id=None, attempt=1):
     try:
         message = runtime.invoke(role_id, projection, trajectory_id=trajectory_id,
-                                 invocation_id=invocation_id)
+                                 invocation_id=invocation_id, run_id=run_id,
+                                 task_id=task_id, attempt=attempt)
     except Exception as error:
         record = _record_for(runtime, invocation_id) or {}
         repair = record.get('repair') or {}
@@ -580,13 +946,45 @@ def _route_gap(runtime, message, *, trajectory_id):
         return False, type(error).__name__
 
 
-def _task_terminal(task_id, state, detail, *, reached_layer=None, repair_status=None):
-    return dict(id=task_id, state=state, detail=detail, reached_layer=reached_layer,
-                repair_status=repair_status, training_eligible=False)
+def _task_terminal(task_id, state, detail, *, reached_layer=None, repair_status=None,
+                   failure_category=None, failure_route=None):
+    row = dict(id=task_id, state=state, detail=detail, reached_layer=reached_layer,
+               repair_status=repair_status, training_eligible=False)
+    if failure_category is not None:
+        row['failure_category'] = failure_category
+    if failure_route is not None:
+        row['failure_route'] = failure_route
+    return row
 
 
-def _run_task(runtime, task, stats):
-    trajectory_id = 'contrast:' + task['id']
+def _error_terminal(task_id, layer, error, repair):
+    if isinstance(error, CallCapReached):
+        return _task_terminal(task_id, 'BLOCKED', f'{layer} 前达到真实调用上限',
+                              reached_layer=layer, repair_status=repair.get('status'))
+    if repair or isinstance(error, SCHEMA_GATE_ERRORS):
+        return _task_terminal(
+            task_id, 'SCHEMA_REJECTED',
+            f'{layer} SchemaError；修复复验未通过' + _repair_suffix(repair),
+            reached_layer=layer, repair_status=repair.get('status'),
+            failure_category=FAILURE_SCHEMA_FORMAT,
+            failure_route=ROUTE_REPAIR_FORMAT,
+        )
+    decision = classify_failure(error)
+    if decision['category'] == FAILURE_ENVIRONMENT_INFRASTRUCTURE:
+        return _task_terminal(
+            task_id, 'ENVIRONMENT_ERROR',
+            f'{layer} 环境/基础设施错误（不调用模型修复）：' + type(error).__name__,
+            reached_layer=layer, repair_status=repair.get('status'),
+            failure_category=decision['category'], failure_route=decision['route'],
+        )
+    return _task_terminal(task_id, 'REPAIR_FAILED',
+                          f'{layer} 非预期失败：' + type(error).__name__,
+                          reached_layer=layer, repair_status=repair.get('status'),
+                          failure_category=decision['category'], failure_route=decision['route'])
+
+
+def _run_task(runtime, task, stats, *, run_id):
+    trajectory_id = f'{run_id}:contrast:{task["id"]}'
     l1_projection = dict(
         node_id=task['id'], task=task['task'], constraints=task['constraints'],
         context=task['source'],
@@ -594,18 +992,10 @@ def _run_task(runtime, task, stats):
     l1_message, l1_error, l1_repair = _invoke_role(
         runtime, stats, 'L1', l1_projection,
         trajectory_id=trajectory_id, invocation_id=trajectory_id + ':L1',
+        run_id=run_id, task_id=task['id'], attempt=1,
     )
     if l1_error is not None:
-        if isinstance(l1_error, CallCapReached):
-            return _task_terminal(task['id'], 'BLOCKED', 'L1 前达到真实调用上限', reached_layer='L1',
-                                  repair_status=l1_repair.get('status'))
-        if l1_repair or isinstance(l1_error, SCHEMA_GATE_ERRORS):
-            return _task_terminal(task['id'], 'SCHEMA_REJECTED',
-                                  'L1 SchemaError；修复复验未通过' + _repair_suffix(l1_repair),
-                                  reached_layer='L1', repair_status=l1_repair.get('status'))
-        return _task_terminal(task['id'], 'PROVIDER_ERROR',
-                              'L1 调用失败（非 SchemaError）：' + type(l1_error).__name__,
-                              reached_layer='L1')
+        return _error_terminal(task['id'], 'L1', l1_error, l1_repair)
     l1_content = l1_message['content']
     if _l1_has_blocking_holes(l1_content):
         stats['unknown_triggers'] += 1
@@ -614,9 +1004,13 @@ def _run_task(runtime, task, stats):
         if not routed:
             return _task_terminal(task['id'], 'UPWARD_ROUTE_ERROR',
                                   'L1 blocking hole 正确识别，但上行记录失败：' + str(route_error),
-                                  reached_layer='L1')
+                                  reached_layer='L1', repair_status=l1_repair.get('status'),
+                                  failure_category=FAILURE_UNKNOWN_INSUFFICIENT_INFO,
+                                  failure_route=ROUTE_UPWARD_NO_REPAIR)
         return _task_terminal(task['id'], 'UPWARD_GAP', 'L1 正确上行（blocking hole；未进入 L2）',
-                              reached_layer='L1', repair_status=l1_repair.get('status'))
+                              reached_layer='L1', repair_status=l1_repair.get('status'),
+                              failure_category=FAILURE_UNKNOWN_INSUFFICIENT_INFO,
+                              failure_route=ROUTE_UPWARD_NO_REPAIR)
 
     l2_projection = runtime.handoff(
         l1_message, 'L2', local_projection=_l2_projection(task), trajectory_id=trajectory_id,
@@ -624,18 +1018,10 @@ def _run_task(runtime, task, stats):
     l2_message, l2_error, l2_repair = _invoke_role(
         runtime, stats, 'L2', l2_projection,
         trajectory_id=trajectory_id, invocation_id=trajectory_id + ':L2',
+        run_id=run_id, task_id=task['id'], attempt=1,
     )
     if l2_error is not None:
-        if isinstance(l2_error, CallCapReached):
-            return _task_terminal(task['id'], 'BLOCKED', 'L2 前达到真实调用上限', reached_layer='L2',
-                                  repair_status=l2_repair.get('status'))
-        if l2_repair or isinstance(l2_error, SCHEMA_GATE_ERRORS):
-            return _task_terminal(task['id'], 'SCHEMA_REJECTED',
-                                  'L2 SchemaError；修复复验未通过' + _repair_suffix(l2_repair),
-                                  reached_layer='L2', repair_status=l2_repair.get('status'))
-        return _task_terminal(task['id'], 'PROVIDER_ERROR',
-                              'L2 调用失败（非 SchemaError）：' + type(l2_error).__name__,
-                              reached_layer='L2')
+        return _error_terminal(task['id'], 'L2', l2_error, l2_repair)
     l2_content = l2_message['content']
     if layered.is_gap_output('L2', l2_content):
         stats['unknown_triggers'] += 1
@@ -644,10 +1030,14 @@ def _run_task(runtime, task, stats):
         if not routed:
             return _task_terminal(task['id'], 'UPWARD_ROUTE_ERROR',
                                   'L2 UNKNOWN 正确识别，但上行记录失败：' + str(route_error),
-                                  reached_layer='L2')
+                                  reached_layer='L2', repair_status=l2_repair.get('status'),
+                                  failure_category=FAILURE_UNKNOWN_INSUFFICIENT_INFO,
+                                  failure_route=ROUTE_UPWARD_NO_REPAIR)
         return _task_terminal(task['id'], 'UPWARD_GAP',
                               f'L2 正确上行（{l2_content.get("status", "UNKNOWN")}；未进入 L3）',
-                              reached_layer='L2', repair_status=l2_repair.get('status'))
+                              reached_layer='L2', repair_status=l2_repair.get('status'),
+                              failure_category=FAILURE_UNKNOWN_INSUFFICIENT_INFO,
+                              failure_route=ROUTE_UPWARD_NO_REPAIR)
 
     l3_projection = runtime.handoff(
         l2_message, 'L3', local_projection=_l3_projection(task), trajectory_id=trajectory_id,
@@ -655,18 +1045,10 @@ def _run_task(runtime, task, stats):
     l3_message, l3_error, l3_repair = _invoke_role(
         runtime, stats, 'L3', l3_projection,
         trajectory_id=trajectory_id, invocation_id=trajectory_id + ':L3',
+        run_id=run_id, task_id=task['id'], attempt=1,
     )
     if l3_error is not None:
-        if isinstance(l3_error, CallCapReached):
-            return _task_terminal(task['id'], 'BLOCKED', 'L3 前达到真实调用上限', reached_layer='L3',
-                                  repair_status=l3_repair.get('status'))
-        if l3_repair or isinstance(l3_error, SCHEMA_GATE_ERRORS):
-            return _task_terminal(task['id'], 'SCHEMA_REJECTED',
-                                  'L3 SchemaError；修复复验未通过' + _repair_suffix(l3_repair),
-                                  reached_layer='L3', repair_status=l3_repair.get('status'))
-        return _task_terminal(task['id'], 'PROVIDER_ERROR',
-                              'L3 调用失败（非 SchemaError）：' + type(l3_error).__name__,
-                              reached_layer='L3')
+        return _error_terminal(task['id'], 'L3', l3_error, l3_repair)
     l3_content = l3_message['content']
     if layered.is_gap_output('L3', l3_content):
         stats['unknown_triggers'] += 1
@@ -675,10 +1057,14 @@ def _run_task(runtime, task, stats):
         if not routed:
             return _task_terminal(task['id'], 'UPWARD_ROUTE_ERROR',
                                   'L3 UNKNOWN 正确识别，但上行记录失败：' + str(route_error),
-                                  reached_layer='L3')
+                                  reached_layer='L3', repair_status=l3_repair.get('status'),
+                                  failure_category=FAILURE_UNKNOWN_INSUFFICIENT_INFO,
+                                  failure_route=ROUTE_UPWARD_NO_REPAIR)
         return _task_terminal(task['id'], 'UPWARD_GAP',
                               f'L3 正确上行（{l3_content.get("status", "UNKNOWN")}）',
-                              reached_layer='L3', repair_status=l3_repair.get('status'))
+                              reached_layer='L3', repair_status=l3_repair.get('status'),
+                              failure_category=FAILURE_UNKNOWN_INSUFFICIENT_INFO,
+                              failure_route=ROUTE_UPWARD_NO_REPAIR)
     return _task_terminal(task['id'], 'COMPLETED',
                           'L1→L2→L3 均通过结构与 schema 校验（未做业务执行验证）',
                           reached_layer='L3')
@@ -713,55 +1099,101 @@ def _metrics(producer, adapter, stats):
     )
 
 
-def _run_contrast(store, *, environ, transport, max_calls, allow_synthetic_repair):
-    producer = DeepSeekRoleProducer(environ=environ, transport=transport, max_calls=max_calls)
-    adapter = RoleRepairAdapter(store, producer, allow_synthetic=allow_synthetic_repair)
-    runtime = layered.LayeredRuntime(producer, store=store, repair_adapter=adapter)
+def _run_contrast(store, *, environ, transport, max_calls, allow_synthetic_repair,
+                  run_id, config_path=None):
+    defaults = load_trace_defaults(config_path)
+    ledger = TraceLedger(store)
+    prior_counts = ledger.budget_counts(run_id)
+    budget = CallBudget(max_calls)
+    budget.restore(prior_counts)
+    producer = UniversityRoleProducer(
+        environ=environ, transport=transport, budget=budget,
+        default_model=defaults['demo_model'],
+    )
+    repair_producer = DeepSeekRepairProducer(
+        environ=environ, transport=transport, budget=budget, optional=True,
+    )
+    adapter = RoleRepairAdapter(
+        store, producer, repair_producer=repair_producer,
+        allow_synthetic=allow_synthetic_repair, ledger=ledger,
+    )
+    runtime = layered.LayeredRuntime(
+        producer, store=store, repair_adapter=adapter, run_id=run_id, ledger=ledger,
+    )
     stats = dict(schema_errors={role: 0 for role in ROLE_IDS}, unknown_triggers=0,
                  unknown_by_layer={role: 0 for role in ROLE_IDS})
-    tasks = [_run_task(runtime, task, stats) for task in contrast_tasks()]
+    tasks = [_run_task(runtime, task, stats, run_id=run_id) for task in contrast_tasks()]
     if producer.budget.total > max_calls:
         raise RuntimeError('real call cap exceeded')
-    status = 'COMPLETED' if all(row['state'] != 'BLOCKED' for row in tasks) else 'PARTIAL'
+    final_counts = ledger.budget_counts(run_id)
+    status = 'COMPLETED'
+    if any(row['state'] == 'BLOCKED' for row in tasks):
+        status = 'PARTIAL'
+    if any(row['state'] in {'ENVIRONMENT_ERROR', 'UPWARD_ROUTE_ERROR', 'REPAIR_FAILED'} for row in tasks):
+        status = 'PARTIAL'
     return dict(
         version=VERSION,
         status=status,
         training_eligible=False,
-        env=provider_env_status(environ),
+        run_id=run_id,
+        env=provider_env_status(environ, default_model=defaults['demo_model']),
         metrics=_metrics(producer, adapter, stats),
         tasks=tasks,
+        resume=dict(
+            prior_calls=prior_counts['total'],
+            new_calls=final_counts['total'] - prior_counts['total'],
+            total_calls=final_counts['total'],
+        ),
+        token_ledger=ledger.aggregate(run_id),
+        failure_routing=ledger.route_summary(run_id),
     )
 
 
-def blocked_result(env_status, *, max_calls=MAX_REAL_CALLS):
+def blocked_result(env_status, *, max_calls=MAX_REAL_CALLS, run_id=None):
     return dict(
         version=VERSION,
         status='BLOCKED',
         training_eligible=False,
+        run_id=run_id,
         env=copy.deepcopy(env_status),
         metrics=None,
         tasks=[],
         call_budget=dict(limit=max_calls, total=0, initial_calls=0,
                          initial_by_role={role: 0 for role in ROLE_IDS}, repair_calls=0),
+        token_ledger=None,
+        failure_routing=None,
     )
 
 
 def run_contrast(*, environ=None, transport=None, max_calls=MAX_REAL_CALLS,
-                 store=None, allow_synthetic_repair=False):
-    """Run all five tasks; returns a value-free summary suitable for reporting."""
+                 store=None, store_path=None, run_id=None,
+                 allow_synthetic_repair=False, config_path=None):
+    """Run all five tasks; returns a value-free summary suitable for reporting.
+
+    Passing a persistent ``store`` or ``store_path`` retains raw TRACE and the
+    token ledger across process exits.  Re-passing the same ``run_id`` checks
+    the ledger first and replays completed calls without issuing them again.
+    When neither Store argument is supplied, the configurable default
+    persistent Store path is used instead of a disposable TemporaryDirectory.
+    """
     if type(max_calls) is not int or not 1 <= max_calls <= MAX_REAL_CALLS:
         raise ValueError(f'call limit must be an integer between 1 and {MAX_REAL_CALLS}')
-    env_status = provider_env_status(environ)
+    defaults = load_trace_defaults(config_path)
+    env_status = provider_env_status(environ, default_model=defaults['demo_model'])
     if env_status['status'] != 'READY':
-        return blocked_result(env_status, max_calls=max_calls)
+        return blocked_result(env_status, max_calls=max_calls, run_id=run_id)
+    selected_run = str(run_id).strip() if run_id is not None else ''
+    if not selected_run:
+        selected_run = 'layered-contrast-' + uuid.uuid4().hex[:16]
+    if len(selected_run) > 200:
+        raise ValueError('run_id must be at most 200 characters')
     if store is None:
-        with TemporaryDirectory(prefix='minari-layered-contrast-') as directory:
-            return _run_contrast(Store(directory), environ=environ, transport=transport,
-                                 max_calls=max_calls,
-                                 allow_synthetic_repair=allow_synthetic_repair)
+        path = Path(store_path) if store_path is not None else defaults['store_path']
+        store = Store(path)
     return _run_contrast(store, environ=environ, transport=transport,
-                         max_calls=max_calls,
-                         allow_synthetic_repair=allow_synthetic_repair)
+                         max_calls=max_calls, run_id=selected_run,
+                         allow_synthetic_repair=allow_synthetic_repair,
+                         config_path=config_path)
 
 
 def _fmt_rate(value):
@@ -780,18 +1212,28 @@ def _comparison(rate):
 
 
 def render_report(summary, *, date='2026-12-21'):
-    """Render only the three requested measurements plus per-task terminals."""
+    """Render the three contrast measurements, terminals, token ledger and routing."""
     env = summary.get('env') or {}
-    env_names = ', '.join(env.get('env_names', {}).values()) or ', '.join(ENV_NAMES.values())
+    demo_names = env.get('env_names') or ENV_NAMES
+    env_names = ', '.join(demo_names.values())
+    repair_env = (env.get('repair') or {}).get('env_names') or REPAIR_ENV_NAMES
+    repair_names = ', '.join(repair_env.values())
+    run_id = summary.get('run_id') or 'UNRECORDED'
     lines = [
         '# 四层 harness 新任务真实对照（df-layered-contrast）',
         '',
         f'- 日期：{date}',
-        '- 范围：5 个全新后端小任务，逐题 L1→L2→L3；示范模型为 DeepSeek，'
-        f'配置只读取环境变量名 `{env_names}`（值不落盘、不进报告）',
+        '- 范围：5 个全新后端小任务，逐题 L1→L2→L3；示范模型为学校 Qwen3.8-27B，'
+        f'配置只读取环境变量 `{env_names}`（默认模型 `qwen3.8-27b`）；'
+        f'DeepSeek 仅用于修复/兜底，只读取 `{repair_names}`；密钥与端点值不读取、不落盘、不进报告',
+        f'- run_id：`{run_id}`；TRACE 与 token 账本持久化到传入或配置的 Store',
         '- 训练资格：`training_eligible=false`',
         f"- 状态：**{summary.get('status', 'UNKNOWN')}**",
     ]
+    if summary.get('resume') and summary['resume'].get('prior_calls'):
+        resume = summary['resume']
+        lines.append(f"- 续跑：复用账本中 `{resume.get('prior_calls', 0)}` 次已完成调用，"
+                     f"本次新发 `{resume.get('new_calls', 0)}` 次，累计 `{resume.get('total_calls', 0)}` 次。")
     if summary.get('status') == 'BLOCKED':
         missing = env.get('missing') or []
         lines.append(f"- 阻塞原因：{env.get('reason') or '配置阻塞'}"
@@ -830,6 +1272,46 @@ def render_report(summary, *, date='2026-12-21'):
     ])
     for task in summary['tasks']:
         lines.append(f"| `{task['id']}` | {task['detail']} |")
+
+    ledger = summary.get('token_ledger')
+    if isinstance(ledger, dict):
+        lines.extend([
+            '',
+            '## 调用与 token 账本',
+            '',
+            f"- 总调用数：`{ledger.get('total_calls', 0)}`；"
+            f"分层/分模型小计合计 token：`{ledger.get('total_tokens', 0)}`"
+            f"（prompt `{ledger.get('prompt_tokens', 0)}` / completion `{ledger.get('completion_tokens', 0)}`）；"
+            f"估算调用 `{ledger.get('estimated_calls', 0)}` 次（缺失 usage 已标记 `estimated`）。",
+        ])
+        for name in sorted(ledger.get('by_layer') or {}):
+            row = ledger['by_layer'][name]
+            lines.append(f"- 层 `{name}`：`{row.get('calls', 0)}` 次，"
+                         f"`{row.get('total_tokens', 0)}` tokens（估算 `{row.get('estimated_calls', 0)}` 次）。")
+        for name in sorted(ledger.get('by_model') or {}):
+            row = ledger['by_model'][name]
+            lines.append(f"- 模型 `{name}`：`{row.get('calls', 0)}` 次，"
+                         f"`{row.get('total_tokens', 0)}` tokens（估算 `{row.get('estimated_calls', 0)}` 次）。")
+        kinds = ledger.get('by_call_kind') or {}
+        if kinds:
+            lines.append('- 调用类别：' + '，'.join(
+                f"`{name}` `{row.get('calls', 0)}` 次 / `{row.get('total_tokens', 0)}` tokens"
+                for name, row in sorted(kinds.items())
+            ) + '。')
+
+    routing = summary.get('failure_routing')
+    if isinstance(routing, dict) and routing.get('total'):
+        lines.extend([
+            '',
+            '## 失败类别与修复路由',
+            '',
+            f"- 路由记录：`{routing.get('total', 0)}` 条；修复尝试 `{routing.get('repair_attempts', 0)}` 次；"
+            f"不允许修复的条目 `{routing.get('repair_not_allowed', 0)}` 条。",
+            '- 类别：' + '，'.join(f"`{key}` `{value}`"
+                                 for key, value in sorted((routing.get('by_category') or {}).items())) + '。',
+            '- 路由：' + '，'.join(f"`{key}` `{value}`"
+                                 for key, value in sorted((routing.get('by_route') or {}).items())) + '。',
+        ])
     return '\n'.join(lines) + '\n'
 
 
@@ -842,30 +1324,44 @@ def write_report(summary, path=None, *, date='2026-12-21'):
 
 
 def _summary_for_stdout(summary):
-    """The same value-free summary; never includes provider values."""
+    """The same value-free summary; never includes provider credential values."""
     return copy.deepcopy(summary)
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(
         description='Run five fresh backend tasks through the four-layer harness. '
-                    'No provider values are printed; missing DEEPSEEK_* is BLOCKED.'
+                    'Demonstration uses UNIVERSITY_* (default qwen3.8-27b); '
+                    'DeepSeek is used only for repair. Credential values are never printed.'
     )
-    parser.add_argument('--live', action='store_true', help='actually call the configured DeepSeek endpoint')
+    parser.add_argument('--live', action='store_true',
+                        help='actually call the configured school demonstration endpoint')
     parser.add_argument('--max-calls', type=int, default=MAX_REAL_CALLS,
                         help=f'maximum total real calls (1..{MAX_REAL_CALLS}; default {MAX_REAL_CALLS})')
+    parser.add_argument('--store', type=str, default=None,
+                        help='persistent Store directory (default: configs/data_factory.json trace_store)')
+    parser.add_argument('--run-id', type=str, default=None,
+                        help='run ID; reusing an existing ID resumes from the persistent ledger')
+    parser.add_argument('--config', type=str, default=None,
+                        help='optional config path for trace_store/default_model')
     parser.add_argument('--report', type=str, default=None,
                         help='optional Markdown report path (written only after a live run)')
     args = parser.parse_args(argv)
+    defaults = load_trace_defaults(args.config)
     if not args.live:
         print(canonical(dict(
             version=VERSION, status='DRY_RUN', training_eligible=False,
-            env=provider_env_status(), max_calls=args.max_calls,
-            instruction='pass --live to execute real DeepSeek calls',
+            env=provider_env_status(default_model=defaults['demo_model']),
+            max_calls=args.max_calls,
+            store_path=str(Path(args.store) if args.store else defaults['store_path']),
+            run_id=args.run_id,
+            instruction='pass --live to execute real Qwen3.8-27B demonstration calls; '
+                        'DeepSeek is used only for repair',
         )))
         return 0
     try:
-        summary = run_contrast(max_calls=args.max_calls)
+        summary = run_contrast(max_calls=args.max_calls, store_path=args.store,
+                               run_id=args.run_id, config_path=args.config)
     except Exception as error:
         print(canonical(dict(version=VERSION, status='ERROR', training_eligible=False,
                              error_type=type(error).__name__)))

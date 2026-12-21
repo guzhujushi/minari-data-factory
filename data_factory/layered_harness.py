@@ -25,6 +25,7 @@ import io
 import os
 import re
 import tempfile
+import time
 import tokenize
 import uuid
 from pathlib import Path
@@ -37,11 +38,25 @@ from behavior_proto.profile import BUILTINS
 
 from .common.feedback import failure
 from .common.schema import ROOT, SchemaError, canonical, digest, parse
-from .common.storage import safe
+from .common.storage import Store, safe
 from .teacher_schema import bir_body
 from .teacher_tools import public
 from .repair_teacher import is_repairable_failure
 from .repair_wiring import RepairBridge, failure_for_repair
+from .trace_ledger import (
+    FAILURE_BUSINESS_SEMANTIC,
+    FAILURE_ENVIRONMENT_INFRASTRUCTURE,
+    FAILURE_SCHEMA_FORMAT,
+    FAILURE_UNKNOWN_INSUFFICIENT_INFO,
+    ROUTE_ENVIRONMENT_REPORT_ONLY,
+    ROUTE_REPAIR_BUSINESS,
+    ROUTE_REPAIR_FORMAT,
+    ROUTE_UPWARD_NO_REPAIR,
+    TraceLedger,
+    classify_failure,
+    is_unknown_outcome,
+    utc_now,
+)
 
 LAYERED_VERSION = 'layered-demo-harness-0.1'
 ROLE_IDS = ('L0', 'L1', 'L2', 'L3')
@@ -1122,6 +1137,8 @@ class LayeredTrajectory:
         self.records = []
         self.handoffs = []
         self.verifications = []
+        self._record_ids = set()
+        self._record_by_id = {}
 
     def _artifact(self, value):
         if self.store is None or value is None:
@@ -1131,6 +1148,29 @@ class LayeredTrajectory:
         except (ValueError, TypeError):
             return None
         return self.store.artifact(value)
+
+    def _persist_and_index(self, record_id, entry):
+        """Persist idempotently and return True only when newly seen in memory.
+
+        A resumed process re-opens the same Store and replays identical
+        deterministic records.  Existing identical records are loaded into
+        memory (for runtime inspection) without writing a duplicate or
+        clobbering the append-only history.  A conflicting payload for the
+        same record ID is rejected.
+        """
+        if record_id in self._record_ids:
+            if self._record_by_id.get(record_id) != entry:
+                raise ValueError('conflicting layered trajectory record ID: ' + record_id)
+            return False
+        if self.store is not None:
+            existing = self.store.get('raw', record_id)
+            if existing is None:
+                self.store.append('raw', record_id, entry)
+            elif existing != entry:
+                raise ValueError('conflicting layered trajectory record ID: ' + record_id)
+        self._record_ids.add(record_id)
+        self._record_by_id[record_id] = copy.deepcopy(entry)
+        return True
 
     def record(self, entry):
         entry = copy.deepcopy(entry)
@@ -1145,17 +1185,17 @@ class LayeredTrajectory:
         entry.setdefault('version', LAYERED_VERSION)
         entry.setdefault('kind', 'layered-role-trajectory')
         public(entry)
-        if self.store is not None:
-            record_id = 'layered-record:' + digest([entry.get('trajectory_id'), entry.get('invocation_id'),
-                                                    entry.get('role'), entry.get('kind')])
-            self.store.append('raw', record_id, entry)
-        self.records.append(copy.deepcopy(entry))
+        record_id = 'layered-record:' + digest([entry.get('trajectory_id'), entry.get('invocation_id'),
+                                                entry.get('role'), entry.get('kind')])
+        if self._persist_and_index(record_id, entry):
+            self.records.append(copy.deepcopy(entry))
         return copy.deepcopy(entry)
 
     def record_invocation(self, *, role_id, trajectory_id, invocation_id, node_id, status,
                           projection=None, raw=None, adapted=None, message=None,
                           adaptation=None, transport=None, template_digest=None,
-                          schema_digest=None, error=None, repair=None):
+                          schema_digest=None, error=None, repair=None,
+                          run_id=None, attempt=None, call_kind=None):
         profile = role_definition(role_id)
         entry = dict(
             version=LAYERED_VERSION, kind='layered-role-trajectory',
@@ -1171,6 +1211,12 @@ class LayeredTrajectory:
             adaptation=copy.deepcopy(adaptation or {'applied': [], 'semantic_repairs': False}),
             training_eligible=False,
         )
+        if run_id is not None:
+            entry['run_id'] = str(run_id)
+        if attempt is not None:
+            entry['attempt'] = int(attempt)
+        if call_kind is not None:
+            entry['call_kind'] = str(call_kind)
         if error is not None:
             entry['error'] = _trajectory_error(error)
         if repair is not None:
@@ -1181,10 +1227,12 @@ class LayeredTrajectory:
             if ref is not None:
                 entry[field] = ref
         public(entry)
-        if self.store is not None:
-            record_id = 'layered-trajectory:' + digest([trajectory_id, invocation_id])
-            self.store.append('raw', record_id, entry)
-        self.records.append(copy.deepcopy(entry))
+        identity = [trajectory_id, invocation_id]
+        if run_id is not None:
+            identity.append(str(run_id))
+        record_id = 'layered-trajectory:' + digest(identity)
+        if self._persist_and_index(record_id, entry):
+            self.records.append(copy.deepcopy(entry))
         return copy.deepcopy(entry)
 
     def record_handoff(self, *, trajectory_id, from_role, to_role, message, node_id):
@@ -1203,10 +1251,9 @@ class LayeredTrajectory:
         if gap is not None:
             entry['gap'] = gap
         public(entry)
-        if self.store is not None:
-            record_id = 'layered-handoff:' + digest([trajectory_id, from_role, to_role, entry['message_digest']])
-            self.store.append('raw', record_id, entry)
-        self.handoffs.append(copy.deepcopy(entry))
+        record_id = 'layered-handoff:' + digest([trajectory_id, from_role, to_role, entry['message_digest']])
+        if self._persist_and_index(record_id, entry):
+            self.handoffs.append(copy.deepcopy(entry))
         return copy.deepcopy(entry)
 
     def record_verification(self, result):
@@ -1222,21 +1269,30 @@ class LayeredTrajectory:
         entry.setdefault('role_name', profile['name'])
         entry.setdefault('layer_index', profile['layer_index'])
         public(entry)
-        if self.store is not None:
-            identity = [entry.get('trajectory_id'), entry.get('attempt_id'), entry.get('patch_digest'),
-                        entry.get('status'), entry.get('stage'), entry.get('error_code'),
-                        entry.get('test_result')]
-            record_id = 'layered-verification:' + digest(identity)
-            self.store.append('raw', record_id, entry)
-        self.verifications.append(copy.deepcopy(entry))
+        identity = [entry.get('trajectory_id'), entry.get('attempt_id'), entry.get('patch_digest'),
+                    entry.get('status'), entry.get('stage'), entry.get('error_code'),
+                    entry.get('test_result')]
+        record_id = 'layered-verification:' + digest(identity)
+        if self._persist_and_index(record_id, entry):
+            self.verifications.append(copy.deepcopy(entry))
         return copy.deepcopy(entry)
+
+
+def _producer_identity(producer):
+    provider = (getattr(producer, 'provider', None)
+                or getattr(producer, 'provider_name', None)
+                or 'unknown')
+    model = (getattr(producer, 'model', None)
+             or getattr(producer, '_model', None)
+             or 'unknown')
+    return str(provider), str(model)
 
 
 class StatelessRoleInvoker:
     """Invoke one role at a time with a fresh request; keep no conversation history."""
 
     def __init__(self, producer, *, template_dir=None, role_templates=None, limits=None,
-                 trajectory=None, repair_adapter=None, store=None):
+                 trajectory=None, repair_adapter=None, store=None, run_id=None, ledger=None):
         if not (callable(getattr(producer, 'propose', None)) or callable(producer)):
             raise TypeError('producer must provide propose(request) or be callable')
         self.producer = producer
@@ -1246,6 +1302,9 @@ class StatelessRoleInvoker:
         self.repair_adapter = repair_adapter
         self._repair_bridge = None
         self.store = store if store is not None else (getattr(trajectory, 'store', None) if trajectory is not None else None)
+        self.run_id = run_id
+        self.ledger = ledger if ledger is not None else (TraceLedger(self.store) if self.store is not None else None)
+        self.last_call_reused = False
 
     def _get_repair_bridge(self):
         if self.repair_adapter is False or self.store is None:
@@ -1262,6 +1321,17 @@ class StatelessRoleInvoker:
         summary.setdefault('item_id', item['item_id'])
         summary['training_eligible'] = False
         return summary
+
+    @staticmethod
+    def _prompt_material(request):
+        visible_request = {key: value for key, value in request.items() if key != 'system_prompt'}
+        return request.get('system_prompt', '') + '\n' + canonical(visible_request)
+
+    @staticmethod
+    def _completion_material(raw):
+        if raw is None:
+            return ''
+        return raw if isinstance(raw, str) else canonical(raw)
 
     def template(self, role_id):
         role_definition(role_id)
@@ -1297,20 +1367,37 @@ class StatelessRoleInvoker:
     def _unwrap(response):
         if isinstance(response, dict) and 'data' in response and 'kind' not in response:
             transport = response.get('transport')
-            return response.get('data'), (transport if isinstance(transport, str) and transport else 'unspecified')
-        return response, 'unspecified'
+            return (response.get('data'),
+                    (transport if isinstance(transport, str) and transport else 'unspecified'),
+                    response.get('usage'))
+        return response, 'unspecified', None
 
     def _remember(self, **kwargs):
         if self.trajectory is not None:
             return self.trajectory.record_invocation(**kwargs)
         return None
 
-    def invoke(self, role_id, projection, *, trajectory_id=None, invocation_id=None):
+    def invoke(self, role_id, projection, *, trajectory_id=None, invocation_id=None,
+               run_id=None, task_id=None, attempt=1, call_kind='original'):
         profile = role_definition(role_id)
         trajectory_id = trajectory_id or ('trajectory-' + uuid.uuid4().hex)
         invocation_id = invocation_id or ('inv-' + uuid.uuid4().hex)
         node_id = projection.get('node_id') if isinstance(projection, dict) and isinstance(projection.get('node_id'), str) else None
         template_digest = digest(self.templates[role_id])
+        effective_run_id = run_id if run_id is not None else self.run_id
+        effective_task_id = task_id if task_id is not None else node_id
+        self.last_call_reused = False
+        ledger_active = bool(effective_run_id and effective_task_id and self.ledger and call_kind == 'original')
+        call_key = None
+        cached_call = None
+        if ledger_active:
+            call_key = self.ledger.idempotency_key(
+                effective_run_id, effective_task_id, role_id, attempt, call_kind
+            )
+            cached_call = self.ledger.get(call_key)
+            if cached_call and not cached_call.get('completed'):
+                raise RuntimeError('trace call is in flight; refusing to duplicate model call')
+
         try:
             request = self.build_request(role_id, projection)
         except Exception as error:
@@ -1322,45 +1409,149 @@ class StatelessRoleInvoker:
             try:
                 self._remember(role_id=role_id, trajectory_id=trajectory_id, invocation_id=invocation_id,
                                node_id=node_id, status='REJECTED', projection=safe_projection,
-                               template_digest=template_digest, error=error)
+                               template_digest=template_digest, error=error,
+                               run_id=effective_run_id, attempt=attempt, call_kind=call_kind)
             except Exception:
                 pass
             raise
 
         schema_digest = digest(request['response_schema'])
+        prompt_material = self._prompt_material(request)
+        provider_name, model_name = _producer_identity(self.producer)
         raw = None
         raw_safe = False
         adapted = None
         transport = 'unspecified'
+        usage = None
         recorded = False
+        ledger_already_recorded = False
+        started_at = utc_now()
+        started_monotonic = time.monotonic()
+
+        replay_call = cached_call if (cached_call and cached_call.get('completed')) else None
+        if ledger_active and replay_call is None:
+            claimed = self.ledger.claim(
+                run_id=effective_run_id, task_id=effective_task_id,
+                layer=role_id, attempt=attempt, call_kind=call_kind,
+                provider=provider_name, model=model_name,
+                started_at=started_at,
+            )
+            if claimed['state'] == 'completed':
+                replay_call = claimed['call']
+            elif claimed['state'] == 'in_flight':
+                raise RuntimeError('trace call is in flight; refusing to duplicate model call')
+
+        if replay_call is not None:
+            self.last_call_reused = True
+            ledger_already_recorded = True
+            if replay_call.get('status') == 'INFRASTRUCTURE_ERROR' and not replay_call.get('raw_ref'):
+                reason = ((replay_call.get('error') or {}).get('reason')
+                          or 'recorded infrastructure failure')
+                # Replayed infrastructure failures do not issue a second call.
+                raise RuntimeError(str(reason))
+            raw_ref = replay_call.get('raw_ref')
+            if not raw_ref:
+                raise ValueError('completed ledger call has no raw response artifact')
+            raw = self.store.read(raw_ref)
+            transport = replay_call.get('transport') or 'ledger-replay'
+
+        if not ledger_already_recorded:
+            try:
+                response = self._call_producer(request)
+            except Exception as error:
+                if type(error).__name__ == 'CallCapReached':
+                    # No model call was issued.  With an active ledger this is a
+                    # resumable budget block, not a completed invocation record.
+                    if ledger_active and call_key is not None:
+                        try:
+                            self.ledger.abandon(call_key)
+                        except Exception:
+                            pass
+                    if not ledger_active:
+                        try:
+                            self._remember(
+                                role_id=role_id, trajectory_id=trajectory_id,
+                                invocation_id=invocation_id, node_id=node_id,
+                                status='REJECTED', projection=request['projection'],
+                                template_digest=template_digest,
+                                schema_digest=schema_digest, error=error,
+                                run_id=effective_run_id, attempt=attempt,
+                                call_kind=call_kind,
+                            )
+                        except Exception:
+                            pass
+                    raise
+                if ledger_active:
+                    try:
+                        self.ledger.finish(
+                            call_key, status='INFRASTRUCTURE_ERROR', completed=True,
+                            provider=provider_name, model=model_name, usage=None,
+                            prompt_text=prompt_material, completion_text='',
+                            transport=transport, error=error,
+                            outcome='ENVIRONMENT_INFRASTRUCTURE',
+                            started_at=started_at,
+                            duration_ms=int((time.monotonic() - started_monotonic) * 1000),
+                        )
+                        self.ledger.record_route(
+                            run_id=effective_run_id, task_id=effective_task_id,
+                            layer=role_id, attempt=attempt,
+                            category=FAILURE_ENVIRONMENT_INFRASTRUCTURE,
+                            route=ROUTE_ENVIRONMENT_REPORT_ONLY,
+                            repair_allowed=False, repair_attempted=False,
+                            outcome_status='INFRASTRUCTURE_ERROR', failure=error,
+                            original_call_key=call_key,
+                            provider=provider_name, model=model_name,
+                        )
+                    except Exception:
+                        pass
+                try:
+                    self._remember(
+                        role_id=role_id, trajectory_id=trajectory_id,
+                        invocation_id=invocation_id, node_id=node_id,
+                        status='REJECTED', projection=request['projection'],
+                        transport=transport, template_digest=template_digest,
+                        schema_digest=schema_digest, error=error,
+                        run_id=effective_run_id, attempt=attempt,
+                        call_kind=call_kind,
+                    )
+                except Exception:
+                    pass
+                raise
+            raw, transport, usage = self._unwrap(response)
+
         try:
-            response = self._call_producer(request)
-            raw, transport = self._unwrap(response)
             safe(raw)
             public(raw)
             raw_safe = True
             adapted = adapt_role_output(raw)
             public(adapted['value'])
             message = validate_role_output(role_id, adapted['value'], projection=request['projection'], limits=self.limits)
-            envelope = dict(
-                version=LAYERED_VERSION, kind='layered_role_message',
-                role=role_id, role_name=profile['name'], layer_index=profile['layer_index'],
-                node_id=request['projection']['node_id'],
-                invocation_id=invocation_id, trajectory_id=trajectory_id,
-                content=copy.deepcopy(message), adaptation=copy.deepcopy(adapted['report']),
-                transport=transport, training_eligible=False,
-            )
-            public(envelope)
-            self._remember(role_id=role_id, trajectory_id=trajectory_id, invocation_id=invocation_id,
-                           node_id=node_id, status='ACCEPTED', projection=request['projection'],
-                           raw=raw, adapted=adapted['value'], message=message,
-                           adaptation=adapted['report'], transport=transport,
-                           template_digest=template_digest, schema_digest=schema_digest)
-            recorded = True
-            return envelope
         except Exception as error:
+            decision = classify_failure(error)
+            if ledger_active and not ledger_already_recorded:
+                initial_status = {
+                    FAILURE_SCHEMA_FORMAT: 'SCHEMA_ERROR',
+                    FAILURE_BUSINESS_SEMANTIC: 'BUSINESS_ERROR',
+                    FAILURE_ENVIRONMENT_INFRASTRUCTURE: 'INFRASTRUCTURE_ERROR',
+                    FAILURE_UNKNOWN_INSUFFICIENT_INFO: 'UNKNOWN_INSUFFICIENT_INFO',
+                }.get(decision['category'], 'INFRASTRUCTURE_ERROR')
+                try:
+                    self.ledger.finish(
+                        call_key, status=initial_status, completed=True,
+                        provider=provider_name, model=model_name, usage=usage,
+                        prompt_text=prompt_material,
+                        completion_text=self._completion_material(raw),
+                        transport=transport, raw=raw if raw_safe else None,
+                        error=error, outcome=decision['category'],
+                        started_at=started_at,
+                        duration_ms=int((time.monotonic() - started_monotonic) * 1000),
+                    )
+                except Exception:
+                    pass
+
             repair_summary = None
-            if not recorded and is_repairable_failure(error) and self.store is not None:
+            repair_call_key = None
+            if decision['repair_allowed'] and self.store is not None:
                 bridge = self._get_repair_bridge()
                 if bridge is not None:
                     try:
@@ -1369,18 +1560,52 @@ class StatelessRoleInvoker:
                                        validation_profile='layered_role_output', limits=copy.deepcopy(self.limits))
                         candidate = adapted['value'] if adapted and adapted.get('value') is not None else (raw if raw_safe else None)
                         item = bridge.enqueue_failure(
-                            run_id=trajectory_id, task_id=invocation_id,
+                            run_id=effective_run_id or trajectory_id,
+                            task_id=effective_task_id or invocation_id,
                             target=request['projection'].get('node_id') or role_id,
                             failure_id=invocation_id, failure=failure_for_repair(error, 'layered.invoke'),
                             before=context, after=context, context=context, candidate=candidate,
                             mode=getattr(self.producer, 'mode', 'unknown'), source_record_id=invocation_id)
+
                         def validate_repaired(value):
                             public(value)
                             return validate_role_output(role_id, value, projection=request['projection'], limits=self.limits)
-                        outcome = bridge.maybe_repair(item, operation_id='layered-repair:' + invocation_id,
-                            response_schema=request['response_schema'], validate=validate_repaired,
-                            validate_label='layered_role_output:' + role_id)
+
+                        ledger_context = None
+                        if ledger_active:
+                            repair_attempt = int(attempt) + 1
+                            repair_call_key = self.ledger.idempotency_key(
+                                effective_run_id, effective_task_id, role_id,
+                                repair_attempt, 'repair'
+                            )
+                            ledger_context = dict(
+                                run_id=effective_run_id, task_id=effective_task_id,
+                                layer=role_id, attempt=repair_attempt,
+                                call_kind='repair', route=decision['route'],
+                                original_call_key=call_key,
+                            )
+                        outcome = bridge.maybe_repair(
+                            item, operation_id='layered-repair:' + invocation_id,
+                            response_schema=request['response_schema'],
+                            validate=validate_repaired,
+                            validate_label='layered_role_output:' + role_id,
+                            ledger_context=ledger_context,
+                        )
                         repair_summary = self._repair_summary(outcome, item)
+                        if ledger_active:
+                            attempted = outcome.get('status') in {'VERIFIED', 'REJECTED', 'PROVIDER_ERROR'}
+                            self.ledger.record_route(
+                                run_id=effective_run_id, task_id=effective_task_id,
+                                layer=role_id, attempt=attempt,
+                                category=decision['category'], route=decision['route'],
+                                repair_allowed=True, repair_attempted=attempted,
+                                repair_status=outcome.get('status'),
+                                revalidated=outcome.get('status') in {'VERIFIED', 'REJECTED'},
+                                original_call_key=call_key,
+                                repair_call_key=repair_call_key if attempted else None,
+                                outcome_status=outcome.get('status'), failure=error,
+                                provider=provider_name, model=model_name,
+                            )
                         if outcome.get('verified') and outcome.get('output') is not None:
                             repaired_value = outcome['output']
                             message = validate_role_output(role_id, repaired_value, projection=request['projection'], limits=self.limits)
@@ -1399,19 +1624,48 @@ class StatelessRoleInvoker:
                                            raw=raw if raw_safe else None, adapted=repaired_value, message=message,
                                            adaptation=adaptation_report, transport='repair',
                                            template_digest=template_digest, schema_digest=schema_digest,
-                                           repair=copy.deepcopy(repair_summary))
+                                           repair=copy.deepcopy(repair_summary),
+                                           run_id=effective_run_id, attempt=attempt, call_kind=call_kind)
                             return envelope
                     except Exception as repair_error:
                         repair_summary = dict(status='REPAIR_ERROR', verified=False,
                             reason='sensitive or unreadable repair failure withheld',
                             error_type=type(repair_error).__name__, training_eligible=False)
+                        if ledger_active:
+                            try:
+                                self.ledger.record_route(
+                                    run_id=effective_run_id, task_id=effective_task_id,
+                                    layer=role_id, attempt=attempt,
+                                    category=decision['category'], route=decision['route'],
+                                    repair_allowed=True, repair_attempted=False,
+                                    repair_status='REPAIR_ERROR', revalidated=False,
+                                    original_call_key=call_key, outcome_status='REPAIR_ERROR',
+                                    failure=error, provider=provider_name, model=model_name,
+                                )
+                            except Exception:
+                                pass
+            elif ledger_active:
+                try:
+                    self.ledger.record_route(
+                        run_id=effective_run_id, task_id=effective_task_id,
+                        layer=role_id, attempt=attempt,
+                        category=decision['category'], route=decision['route'],
+                        repair_allowed=False, repair_attempted=False,
+                        revalidated=False, original_call_key=call_key,
+                        outcome_status=type(error).__name__, failure=error,
+                        provider=provider_name, model=model_name,
+                    )
+                except Exception:
+                    pass
+
             if not recorded:
                 try:
                     remember = dict(role_id=role_id, trajectory_id=trajectory_id, invocation_id=invocation_id,
                                     node_id=node_id, status='REJECTED', projection=request['projection'],
                                     raw=raw if raw_safe else None, adapted=(adapted['value'] if adapted else None),
                                     adaptation=(adapted['report'] if adapted else None), transport=transport,
-                                    template_digest=template_digest, schema_digest=schema_digest, error=error)
+                                    template_digest=template_digest, schema_digest=schema_digest, error=error,
+                                    run_id=effective_run_id, attempt=attempt, call_kind=call_kind)
                     if repair_summary is not None:
                         remember['repair'] = copy.deepcopy(repair_summary)
                     self._remember(**remember)
@@ -1419,9 +1673,53 @@ class StatelessRoleInvoker:
                     pass
             raise
 
+        unknown_output = is_unknown_outcome(message)
+        if ledger_active and not ledger_already_recorded:
+            try:
+                self.ledger.finish(
+                    call_key, status='ACCEPTED', completed=True,
+                    provider=provider_name, model=model_name, usage=usage,
+                    prompt_text=prompt_material,
+                    completion_text=self._completion_material(raw),
+                    transport=transport, raw=raw if raw_safe else None,
+                    outcome=('UNKNOWN_INSUFFICIENT_INFO' if unknown_output else 'VALID'),
+                    started_at=started_at,
+                    duration_ms=int((time.monotonic() - started_monotonic) * 1000),
+                )
+            except Exception:
+                pass
+        if ledger_active and unknown_output:
+            try:
+                self.ledger.record_route(
+                    run_id=effective_run_id, task_id=effective_task_id,
+                    layer=role_id, attempt=attempt,
+                    category=FAILURE_UNKNOWN_INSUFFICIENT_INFO,
+                    route=ROUTE_UPWARD_NO_REPAIR,
+                    repair_allowed=False, repair_attempted=False, revalidated=False,
+                    original_call_key=call_key,
+                    outcome_status=message.get('status') or 'UNKNOWN',
+                    provider=provider_name, model=model_name,
+                )
+            except Exception:
+                pass
 
-# ---------------------------------------------------------------------------
-# L3 snapshot matching, temporary-copy application and fixture verification
+        envelope = dict(
+            version=LAYERED_VERSION, kind='layered_role_message',
+            role=role_id, role_name=profile['name'], layer_index=profile['layer_index'],
+            node_id=request['projection']['node_id'],
+            invocation_id=invocation_id, trajectory_id=trajectory_id,
+            content=copy.deepcopy(message), adaptation=copy.deepcopy(adapted['report']),
+            transport=transport, training_eligible=False,
+        )
+        public(envelope)
+        self._remember(role_id=role_id, trajectory_id=trajectory_id, invocation_id=invocation_id,
+                       node_id=node_id, status='ACCEPTED', projection=request['projection'],
+                       raw=raw if raw_safe else None, adapted=adapted['value'], message=message,
+                       adaptation=adapted['report'], transport=transport,
+                       template_digest=template_digest, schema_digest=schema_digest,
+                       run_id=effective_run_id, attempt=attempt, call_kind=call_kind)
+        recorded = True
+        return envelope
 
 
 class PatchVerificationError(ValueError):
@@ -1883,19 +2181,28 @@ class L3PatchVerifier:
 class LayeredRuntime:
     """Offline coordinator: stateless invocations + bidirectional structured handoffs."""
 
-    def __init__(self, producer, *, store=None, template_dir=None, role_templates=None,
-                 limits=None, repo=None, repair_adapter=None):
+    def __init__(self, producer, *, store=None, store_path=None, run_id=None,
+                 template_dir=None, role_templates=None, limits=None, repo=None,
+                 repair_adapter=None, ledger=None):
         self.limits = resolve_limits(limits)
+        if store is None and store_path is not None:
+            store = Store(store_path)
+        self.store = store
+        self.run_id = run_id
+        self.ledger = ledger if ledger is not None else (TraceLedger(store) if store is not None else None)
         self.trajectory = LayeredTrajectory(store)
         self.l0_tools = L0ReadOnlyTools(repo, limits=self.limits)
         self.invoker = StatelessRoleInvoker(producer, template_dir=template_dir,
                                             role_templates=role_templates,
                                             limits=self.limits, trajectory=self.trajectory,
-                                            repair_adapter=repair_adapter)
+                                            repair_adapter=repair_adapter, store=store,
+                                            run_id=run_id, ledger=self.ledger)
 
-    def invoke(self, role_id, projection, *, trajectory_id=None, invocation_id=None):
+    def invoke(self, role_id, projection, *, trajectory_id=None, invocation_id=None,
+               run_id=None, task_id=None, attempt=1, call_kind='original'):
         return self.invoker.invoke(role_id, projection, trajectory_id=trajectory_id,
-                                   invocation_id=invocation_id)
+                                   invocation_id=invocation_id, run_id=run_id,
+                                   task_id=task_id, attempt=attempt, call_kind=call_kind)
 
     def handoff(self, message, to_role, *, local_projection, trajectory_id=None):
         if not isinstance(message, dict) or message.get('kind') != 'layered_role_message':

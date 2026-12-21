@@ -19,9 +19,12 @@ from data_factory.common.storage import Store
 
 
 TEST_ENV = {
-    'DEEPSEEK_API_KEY': 'sk-CONTRAST_SENTINEL_KEY_1234567890',
-    'DEEPSEEK_BASE_URL': 'https://sentinel-base-url.invalid/v1',
-    'DEEPSEEK_MODEL': 'sentinel-model-value',
+    'UNIVERSITY_API_KEY': 'sk-CONTRAST_SENTINEL_KEY_1234567890',
+    'UNIVERSITY_BASE_URL': 'https://sentinel-base-url.invalid/v1',
+    'UNIVERSITY_MODEL': 'sentinel-model-value',
+    'DEEPSEEK_API_KEY': 'sk-CONTRAST_REPAIR_KEY_1234567890',
+    'DEEPSEEK_BASE_URL': 'https://sentinel-repair-base-url.invalid/v1',
+    'DEEPSEEK_MODEL': 'sentinel-repair-model-value',
 }
 TASKS = {task['id']: task for task in contrast.contrast_tasks()}
 
@@ -413,28 +416,33 @@ class LayeredContrastCases(unittest.TestCase):
         self.assertEqual(calls, [])
         self.assertIsNone(result['metrics'])
         self.assertEqual(result['env']['missing'],
-                         ['DEEPSEEK_API_KEY', 'DEEPSEEK_BASE_URL', 'DEEPSEEK_MODEL'])
+                         ['UNIVERSITY_API_KEY', 'UNIVERSITY_BASE_URL'])
+        self.assertEqual(result['env']['default_model'], 'qwen3.8-27b')
         report = contrast.render_report(result)
         self.assertIn('BLOCKED', report)
         self.assertIn('三数不可计算', report)
 
-        bad_env = dict(TEST_ENV, DEEPSEEK_BASE_URL='http://insecure.invalid/v1')
+        bad_env = dict(TEST_ENV, UNIVERSITY_BASE_URL='http://insecure.invalid/v1')
         result = contrast.run_contrast(environ=bad_env, transport=httpx.MockTransport(handler),
                                        store=self.store)
         self.assertEqual(result['status'], 'BLOCKED')
         self.assertEqual(calls, [])
-        self.assertNotIn(bad_env['DEEPSEEK_BASE_URL'], canonical(result))
+        self.assertNotIn(bad_env['UNIVERSITY_BASE_URL'], canonical(result))
         self.assertNotIn(TEST_ENV['DEEPSEEK_API_KEY'], canonical(result))
         self.assertNotIn(TEST_ENV['DEEPSEEK_MODEL'], canonical(result))
 
-    def test_provider_base_url_and_model_values_never_enter_summary_report_or_store(self):
+    def test_provider_credentials_and_endpoints_never_enter_summary_report_or_store(self):
         result, _ = self._run_handler(self._valid_handler, allow_synthetic_repair=False)
         summary_text = canonical(result) + '\n' + contrast.render_report(result)
         store_dump = canonical(self.store.records('raw'))
-        for sentinel in (TEST_ENV['DEEPSEEK_API_KEY'], TEST_ENV['DEEPSEEK_BASE_URL'],
-                         TEST_ENV['DEEPSEEK_MODEL']):
+        for sentinel in (TEST_ENV['UNIVERSITY_API_KEY'], TEST_ENV['UNIVERSITY_BASE_URL'],
+                         TEST_ENV['DEEPSEEK_API_KEY'], TEST_ENV['DEEPSEEK_BASE_URL']):
             self.assertNotIn(sentinel, summary_text)
             self.assertNotIn(sentinel, store_dump)
+        # Model identity is a required token-ledger dimension (not a credential).
+        self.assertIn(TEST_ENV['UNIVERSITY_MODEL'], store_dump)
+        ledger = result['token_ledger']
+        self.assertEqual(ledger['by_model']['university/' + TEST_ENV['UNIVERSITY_MODEL']]['calls'], 15)
 
     def test_real_call_cap_is_shared_and_never_exceeded(self):
         result, calls = self._run_handler(self._valid_handler, max_calls=2,
@@ -447,7 +455,7 @@ class LayeredContrastCases(unittest.TestCase):
             contrast.run_contrast(environ=TEST_ENV, transport=httpx.MockTransport(self._valid_handler),
                                   max_calls=61, store=self.store)
 
-    def test_report_has_only_three_numbers_and_per_task_terminals(self):
+    def test_report_keeps_three_numbers_and_adds_persistent_ledger_section(self):
         result, _ = self._run_handler(self._valid_handler, allow_synthetic_repair=False)
         report = contrast.render_report(result)
         metrics_section = report.split('## 三数结果', 1)[1].split('## 每题终局', 1)[0]
@@ -455,7 +463,9 @@ class LayeredContrastCases(unittest.TestCase):
         self.assertEqual(metrics_section.count('\n2. '), 1)
         self.assertEqual(metrics_section.count('\n3. '), 1)
         self.assertEqual(metrics_section.count('\n4. '), 0)
-        self.assertNotIn('total_tokens', report)
+        self.assertIn('## 调用与 token 账本', report)
+        self.assertIn('总调用数', report)
+        self.assertIn('qwen3.8-27b', report)
         self.assertNotIn('latency', report.lower())
         self.assertNotIn('通过任务数', report)
         self.assertEqual(len(result['tasks']), 5)

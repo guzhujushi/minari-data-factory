@@ -21,9 +21,12 @@ from data_factory.common.storage import Store
 
 
 TEST_ENV = {
-    'DEEPSEEK_API_KEY': 'sk-EXPAND_SENTINEL_KEY_1234567890',
-    'DEEPSEEK_BASE_URL': 'https://sentinel-expand.invalid/v1',
-    'DEEPSEEK_MODEL': 'sentinel-expand-model',
+    'UNIVERSITY_API_KEY': 'sk-EXPAND_SENTINEL_KEY_1234567890',
+    'UNIVERSITY_BASE_URL': 'https://sentinel-expand.invalid/v1',
+    'UNIVERSITY_MODEL': 'sentinel-expand-model',
+    'DEEPSEEK_API_KEY': 'sk-EXPAND_REPAIR_KEY_1234567890',
+    'DEEPSEEK_BASE_URL': 'https://sentinel-expand-repair.invalid/v1',
+    'DEEPSEEK_MODEL': 'sentinel-expand-repair-model',
 }
 HARD_TASKS = {task['id']: task for task in expand.hard_tasks()}
 UNDER_TASKS = {task['id']: task for task in expand.under_specified_tasks()}
@@ -465,7 +468,8 @@ class LayeredContrastExpandCases(unittest.TestCase):
                 'def ceil_proration_cents(total_cents, used_days, period_days) -> int:\n'
                 '    return 1 if not os.environ.get("DEEPSEEK_API_KEY") else 0\n',
                 encoding='utf-8')
-            with patch.dict(os.environ, {'DEEPSEEK_API_KEY': TEST_ENV['DEEPSEEK_API_KEY']}):
+            with patch.dict(os.environ, {'UNIVERSITY_API_KEY': TEST_ENV['UNIVERSITY_API_KEY'],
+                                          'DEEPSEEK_API_KEY': TEST_ENV['DEEPSEEK_API_KEY']}):
                 result = expand._run_hidden_cases(
                     root, path=task['path'], function=task['function'],
                     cases=[{'name': 'no_secret_env', 'args': [0, 0, 1], 'expected_return': 1}])
@@ -520,8 +524,16 @@ class LayeredContrastExpandCases(unittest.TestCase):
         self.assertTrue(all(row.get('training_eligible') is False for row in raw
                             if 'training_eligible' in row))
         dump = canonical(result) + report + canonical(raw)
-        for sentinel in TEST_ENV.values():
+        for sentinel in (TEST_ENV['UNIVERSITY_API_KEY'], TEST_ENV['UNIVERSITY_BASE_URL'],
+                         TEST_ENV['DEEPSEEK_API_KEY'], TEST_ENV['DEEPSEEK_BASE_URL']):
             self.assertNotIn(sentinel, dump)
+        # Model identity is a required ledger subtotal dimension (not a credential).
+        ledger = result['token_ledger']
+        self.assertEqual(ledger['by_call_kind']['repair']['calls'], 2)
+        self.assertEqual(ledger['by_model']['university/' + TEST_ENV['UNIVERSITY_MODEL']]['calls'], 42)
+        self.assertEqual(ledger['by_model']['deepseek/' + TEST_ENV['DEEPSEEK_MODEL']]['calls'], 2)
+        self.assertIn(TEST_ENV['UNIVERSITY_MODEL'], dump)
+        self.assertIn(TEST_ENV['DEEPSEEK_MODEL'], dump)
 
     def test_natural_schema_error_repairs_once_and_skips_injected_probes(self):
         invalid = {('expand:strict_parse_port', 'L2')}
@@ -655,17 +667,18 @@ class LayeredContrastExpandCases(unittest.TestCase):
         self.assertEqual(calls, [])
         self.assertIsNone(result['metrics'])
         self.assertEqual(result['env']['missing'],
-                         ['DEEPSEEK_API_KEY', 'DEEPSEEK_BASE_URL', 'DEEPSEEK_MODEL'])
+                         ['UNIVERSITY_API_KEY', 'UNIVERSITY_BASE_URL'])
+        self.assertEqual(result['env']['default_model'], 'qwen3.8-27b')
         report = expand.render_report(result)
         self.assertIn('BLOCKED', report)
         self.assertIn('四数不可计算', report)
 
-        bad_env = dict(TEST_ENV, DEEPSEEK_BASE_URL='http://insecure.invalid/v1')
+        bad_env = dict(TEST_ENV, UNIVERSITY_BASE_URL='http://insecure.invalid/v1')
         result = expand.run_contrast(environ=bad_env, transport=httpx.MockTransport(handler),
                                      store=self.store)
         self.assertEqual(result['status'], 'BLOCKED')
         self.assertEqual(calls, [])
-        self.assertNotIn(bad_env['DEEPSEEK_BASE_URL'], canonical(result))
+        self.assertNotIn(bad_env['UNIVERSITY_BASE_URL'], canonical(result))
 
 
 if __name__ == '__main__':

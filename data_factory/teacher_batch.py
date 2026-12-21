@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 
 from .adapters.execution_v012 import PureExecution
+from .common.client import provider_model
 from .common.schema import ROOT, canonical, digest, parse
 from .common.storage import Store
 from .trace_capture import build_run_manifest, record_run_manifest
@@ -120,8 +121,7 @@ def run_batch(store, vault, manifest, *, run_id, search, harness_limits, transcr
                      dict(kind='teacher-batch-input', signature=batch_signature, mode=provenance))
         if live:
             provider_id = cfg['routing']['high_level_decomposition']
-            model_env = provider.get('model_env')
-            model_id = (os.environ.get(model_env) if model_env else None) or 'UNKNOWN'
+            model_id = provider_model(provider)
             config_digest = digest(teacher.client.config)
             budget_caps = {'max_total_calls': cfg.get('max_total_calls')}
         else:

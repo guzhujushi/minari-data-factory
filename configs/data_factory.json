@@ -5,6 +5,7 @@
   "max_total_calls": 100,
   "max_retries": 2,
   "timeout_seconds": 360,
+  "trace_store": "reports/data_factory/runs/trace-store",
   "versions": {
     "profile": "preparation-0.1",
     "validator": "preparation-0.1",
@@ -26,6 +27,7 @@
       "base_url_env": "UNIVERSITY_BASE_URL",
       "api_key_env": "UNIVERSITY_API_KEY",
       "model_env": "UNIVERSITY_MODEL",
+      "default_model": "qwen3.8-27b",
       "paid": false,
       "response_mode": "auto"
     },

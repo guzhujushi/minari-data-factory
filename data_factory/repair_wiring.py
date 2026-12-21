@@ -6,6 +6,7 @@ never grants independent evidence, never bypasses a disabled switch or budget,
 and never stores unredacted model text.
 """
 import copy
+import inspect
 
 from .common.client import ClientError
 from .common.feedback import ConstraintError, failure, public_feedback
@@ -92,7 +93,8 @@ class RepairBridge:
             source_record_id=source_record_id, mode=normalize_repair_mode(mode),
             verification_mode=verification_mode)
 
-    def maybe_repair(self, item, *, operation_id, response_schema, validate, validate_label=None):
+    def maybe_repair(self, item, *, operation_id, response_schema, validate, validate_label=None,
+                     ledger_context=None):
         """Consume using the original validator callback; never silently retry.
 
         Returns a structured summary. When the configuration is explicitly off,
@@ -100,6 +102,12 @@ class RepairBridge:
         When enabled but blocked by budget/configuration, a BLOCKED record is
         persisted and returned; the original failure remains the caller's error.
         """
+        if ledger_context is not None:
+            replay = getattr(self.adapter, 'replay_cached', None)
+            if callable(replay):
+                cached = replay(ledger_context)
+                if cached is not None:
+                    return cached
         status = self.adapter.status()
         gates_on = all(status.get(key) is True for key in
                        ('enabled', 'network_enabled', 'paid_provider_enabled'))
@@ -116,10 +124,19 @@ class RepairBridge:
                             operation_id=operation_id, reason=str(error), training_eligible=False)
             return dict(blocked, training_eligible=False)
         try:
-            return self.adapter.stage(item['item_id'], operation_id=operation_id,
-                                      operator_enabled=True, execution_ready=True,
-                                      response_schema=response_schema, validate=validate,
-                                      validate_label=validate_label)
+            stage_kwargs = dict(
+                operation_id=operation_id, operator_enabled=True, execution_ready=True,
+                response_schema=response_schema, validate=validate,
+                validate_label=validate_label,
+            )
+            if ledger_context is not None:
+                try:
+                    parameters = inspect.signature(self.adapter.stage).parameters
+                except (TypeError, ValueError):
+                    parameters = {}
+                if 'ledger_context' in parameters:
+                    stage_kwargs['ledger_context'] = ledger_context
+            return self.adapter.stage(item['item_id'], **stage_kwargs)
         except PaidRepairBlocked as error:
             return dict(status='BLOCKED', verified=False, item_id=item['item_id'],
                         operation_id=operation_id, reason=str(error), training_eligible=False)

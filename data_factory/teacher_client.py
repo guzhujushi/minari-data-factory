@@ -1,7 +1,7 @@
 """Opt-in Client producer with native tools or independent structured envelopes."""
 import copy
 import os
-from .common.client import Client, ClientError
+from .common.client import Client, ClientError, provider_model
 from .common.schema import canonical, digest
 from .teacher_schema import native_definitions
 from .teacher_tools import public
@@ -49,7 +49,7 @@ class ExplorationClient:
         self.native, self.fallback, self.native_capable = native_tools, structured_fallback, native_tools
         self.requests = {}
         self.fingerprint = digest(dict(provider=provider_id,
-            model=provider.get('model') or os.environ.get(provider.get('model_env', ''), ''),
+            model=provider_model(provider),
             endpoint=provider.get('base_url') or os.environ.get(provider.get('base_url_env', ''), ''),
             temperature=provider.get('temperature', 0), max_output_tokens=output_limit, native=native_tools, fallback=structured_fallback))
 
