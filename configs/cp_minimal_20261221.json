@@ -1,0 +1,935 @@
+{
+  "version": "df-cp-minimal-0.1",
+  "task_id": "CP-20261221-001",
+  "seed": 20261221,
+  "split": "train",
+  "existing_split_assignments": [],
+  "scope": "behavior_proto/profile.py 中 join_type 的函数体",
+  "source": {
+    "repo": "local:behavior-prototype",
+    "commit": "35c4364c838eac805326fbc3355f35d9cff12f34",
+    "path": "behavior_proto/profile.py",
+    "module": "behavior_proto.profile",
+    "symbol": "join_type",
+    "observable_decision": "返回 least known outer type 类型字典或 UNKNOWN（同形合并、send 不一致则保守 UNKNOWN）",
+    "mask_marker": "df-cp-minimal masked target: behavior_proto/profile.py::join_type"
+  },
+  "candidate_pool": [
+    {
+      "path": "behavior_proto/profile.py",
+      "symbol": "join_type"
+    },
+    {
+      "path": "behavior_proto/inventory.py",
+      "symbol": "annotation"
+    },
+    {
+      "path": "data_factory/common/github.py",
+      "symbol": "GitHubAPI.__exit__"
+    },
+    {
+      "path": "examples/roundtrip.generated.py",
+      "symbol": "tally"
+    }
+  ],
+  "public": {
+    "prompt_template": "补全 {path_symbol} 满足 {public_rules_ref} 只改 {scope}",
+    "rules_ref": "PUBLIC_RULES.md（R1–R9；公开依据见 SOURCE.json）",
+    "whitelist": [
+      "behavior_proto/profile.py",
+      "behavior_proto/data/python-3.12.json"
+    ],
+    "basis": [
+      {
+        "kind": "docstring",
+        "path": "behavior_proto/profile.py",
+        "symbol": "join_type",
+        "quote": "Least known outer type using only the existing type grammar."
+      },
+      {
+        "kind": "public_report",
+        "path": "reports/data_factory/P1_TYPE_SYSTEM_20261202.md",
+        "section": "交付与边界 - P1.1",
+        "quote": "P1.1：三值相容、元素协变、send 逆变、同形 join、规范 Union"
+      },
+      {
+        "kind": "public_spec",
+        "path": "reports/data_factory/P1_SPEC_V086_DRAFT.md",
+        "section": "相容与合并",
+        "quote": "既有 named 规则原样保留：同 id 递归 base；不同 id 的 base 任一 UNKNOWN 则 UNKNOWN，否则 FAIL；named 对其他类型 UNKNOWN。"
+      },
+      {
+        "kind": "public_spec",
+        "path": "reports/data_factory/P1_SPEC_V086_DRAFT.md",
+        "section": "相容与合并",
+        "quote": "同形迭代类型合并递归元素；Generator send 不同则 UNKNOWN，避免错误协变。不同形式合并退回 UNKNOWN；只有显式关联返回构造有限 Union，未知事实不构造 Union。"
+      },
+      {
+        "kind": "public_implementation",
+        "path": "reports/data_factory/P1_IMPLEMENTATION_20261202.md",
+        "section": "交付",
+        "quote": "join_type 同形迭代能力递归合并；元素冲突退回 UNKNOWN；不同形式合并仍 UNKNOWN（保守，不自动创建 Union）。"
+      }
+    ],
+    "rules": [
+      {
+        "id": "R1",
+        "title": "相同类型保持不变",
+        "statement": "若 `left == right`，返回与 `left` 等值的类型（可返回原对象或等值对象）；不改变类型形状。",
+        "anchors": [
+          {
+            "pattern": "if left == right:",
+            "occurrence": 0
+          },
+          {
+            "pattern": "return left",
+            "occurrence": 0
+          }
+        ],
+        "basis": [
+          {
+            "path": "public/PUBLIC_RULES.md",
+            "anchor": "R1"
+          },
+          {
+            "path": "behavior_proto/profile.py",
+            "symbol": "join_type",
+            "anchor": "docstring"
+          }
+        ]
+      },
+      {
+        "id": "R2",
+        "title": "UNKNOWN 主导",
+        "statement": "若未命中 R1 且任一侧为 `UNKNOWN`（`{\"unknown\": true}`），返回 `UNKNOWN`。",
+        "anchors": [
+          {
+            "pattern": "if left == UNKNOWN or right == UNKNOWN:",
+            "occurrence": 0
+          },
+          {
+            "pattern": "return UNKNOWN",
+            "occurrence": 0
+          }
+        ],
+        "basis": [
+          {
+            "path": "public/PUBLIC_RULES.md",
+            "anchor": "R2"
+          },
+          {
+            "path": "behavior_proto/profile.py",
+            "symbol": "join_type",
+            "anchor": "docstring"
+          }
+        ]
+      },
+      {
+        "id": "R3",
+        "title": "none 与可选类型",
+        "statement": "若任一侧为 `{\"builtin\": \"none\"}`：另一侧若已含 `optional` 键则原样返回该侧，否则返回 `{\"optional\": <另一侧>}`。两侧都为 none 时由 R1 覆盖。",
+        "anchors": [
+          {
+            "pattern": "if left == none or right == none:",
+            "occurrence": 0
+          },
+          {
+            "pattern": "return other if 'optional' in other else {'optional':other}",
+            "occurrence": 0
+          }
+        ],
+        "basis": [
+          {
+            "path": "public/PUBLIC_RULES.md",
+            "anchor": "R3"
+          },
+          {
+            "path": "reports/data_factory/P1_SPEC_V086_DRAFT.md",
+            "section": "相容与合并"
+          },
+          {
+            "path": "reports/data_factory/P1_TYPE_SYSTEM_20261202.md",
+            "section": "交付与边界 - P1.1"
+          }
+        ]
+      },
+      {
+        "id": "R4",
+        "title": "optional 递归合并",
+        "statement": "若任一侧含 `optional` 键（且未命中 R1–R3），取两侧的 optional 内层（非 optional 一侧取自身），递归调用 `join_type`，返回 `{\"optional\": <合并结果>}`。",
+        "anchors": [
+          {
+            "pattern": "if 'optional' in left or 'optional' in right:",
+            "occurrence": 0
+          },
+          {
+            "pattern": "return {'optional':join_type(left.get('optional',left),right.get('optional',right))}",
+            "occurrence": 0
+          }
+        ],
+        "basis": [
+          {
+            "path": "public/PUBLIC_RULES.md",
+            "anchor": "R4"
+          },
+          {
+            "path": "reports/data_factory/P1_SPEC_V086_DRAFT.md",
+            "section": "相容与合并"
+          }
+        ]
+      },
+      {
+        "id": "R5",
+        "title": "list 同形递归合并",
+        "statement": "若两侧都含 `list` 键，递归合并元素类型并返回 `{\"list\": join_type(left[\"list\"], right[\"list\"])}`。",
+        "anchors": [
+          {
+            "pattern": "if 'list' in left and 'list' in right:",
+            "occurrence": 0
+          },
+          {
+            "pattern": "return {'list':join_type(left['list'],right['list'])}",
+            "occurrence": 0
+          }
+        ],
+        "basis": [
+          {
+            "path": "public/PUBLIC_RULES.md",
+            "anchor": "R5"
+          },
+          {
+            "path": "reports/data_factory/P1_TYPE_SYSTEM_20261202.md",
+            "section": "交付与边界 - P1.1"
+          },
+          {
+            "path": "reports/data_factory/P1_IMPLEMENTATION_20261202.md",
+            "section": "交付"
+          }
+        ]
+      },
+      {
+        "id": "R6",
+        "title": "named 同 id 合并",
+        "statement": "若两侧都是 `named` 形状且 `id` 相同，返回 `{\"named\": {\"id\": <id>, \"base\": join_type(left_base, right_base)}}`。id 不同或只有一侧为 named 时，不在此合并，按 R9 返回 `UNKNOWN`。",
+        "anchors": [
+          {
+            "pattern": "if 'named' in left and 'named' in right and left['named']['id'] == right['named']['id']:",
+            "occurrence": 0
+          },
+          {
+            "pattern": "return {'named':{'id':left['named']['id'],'base':join_type(left['named']['base'],right['named']['base'])}}",
+            "occurrence": 0
+          }
+        ],
+        "basis": [
+          {
+            "path": "public/PUBLIC_RULES.md",
+            "anchor": "R6"
+          },
+          {
+            "path": "reports/data_factory/P1_SPEC_V086_DRAFT.md",
+            "section": "相容与合并"
+          }
+        ]
+      },
+      {
+        "id": "R7",
+        "title": "iterator/iterable 同形合并",
+        "statement": "仅当两侧同时具有 `iterator` 外形或同时具有 `iterable` 外形时，用公开辅助函数 `element_type` 取各自元素类型，递归合并后返回 `{<外形>: {\"element\": <合并元素>}}`。iterator 对 iterable、iterator/iterable 对 generator 等混合外形不合并，按 R9 返回 `UNKNOWN`。",
+        "anchors": [
+          {
+            "pattern": "for key in ('iterator','iterable'):",
+            "occurrence": 0
+          },
+          {
+            "pattern": "return {key:{'element':join_type(element_type(left),element_type(right))}}",
+            "occurrence": 0
+          }
+        ],
+        "basis": [
+          {
+            "path": "public/PUBLIC_RULES.md",
+            "anchor": "R7"
+          },
+          {
+            "path": "behavior_proto/profile.py",
+            "symbol": "element_type",
+            "anchor": "public helper"
+          },
+          {
+            "path": "reports/data_factory/P1_IMPLEMENTATION_20261202.md",
+            "section": "交付"
+          }
+        ]
+      },
+      {
+        "id": "R8",
+        "title": "generator 合并且 send 必须一致",
+        "statement": "若两侧都含 `generator` 键：`send` 不相等时返回 `UNKNOWN`；相等时返回 `{\"generator\": {\"yield\": join_type(y1, y2), \"send\": send, \"return\": join_type(r1, r2)}}`。",
+        "anchors": [
+          {
+            "pattern": "if 'generator' in left and 'generator' in right:",
+            "occurrence": 0
+          },
+          {
+            "pattern": "if a['send'] != b['send']: return UNKNOWN",
+            "occurrence": 0
+          }
+        ],
+        "basis": [
+          {
+            "path": "public/PUBLIC_RULES.md",
+            "anchor": "R8"
+          },
+          {
+            "path": "reports/data_factory/P1_SPEC_V086_DRAFT.md",
+            "section": "相容与合并"
+          },
+          {
+            "path": "reports/data_factory/P1_TYPE_SYSTEM_20261202.md",
+            "section": "交付与边界 - P1.1"
+          }
+        ]
+      },
+      {
+        "id": "R9",
+        "title": "保守回退",
+        "statement": "所有未命中 R1–R8 的组合（不同 builtin、不同外层形状、未列出的类型形状等）返回 `UNKNOWN`；不得自动构造 Union 或猜测兼容性。",
+        "anchors": [
+          {
+            "pattern": "return UNKNOWN",
+            "occurrence": -1
+          }
+        ],
+        "basis": [
+          {
+            "path": "public/PUBLIC_RULES.md",
+            "anchor": "R9"
+          },
+          {
+            "path": "reports/data_factory/P1_IMPLEMENTATION_20261202.md",
+            "section": "交付"
+          }
+        ]
+      }
+    ],
+    "token_clone_min_run": 32
+  },
+  "hidden_tests": {
+    "note": "私有行为测试；仅通过公开 API 调用目标函数，不引用私有实现细节。",
+    "cases": [
+      {
+        "id": "T01_same_builtin",
+        "rule_ids": [
+          "R1"
+        ],
+        "left": {
+          "builtin": "int"
+        },
+        "right": {
+          "builtin": "int"
+        },
+        "expected": {
+          "builtin": "int"
+        }
+      },
+      {
+        "id": "T02_same_optional",
+        "rule_ids": [
+          "R1"
+        ],
+        "left": {
+          "optional": {
+            "builtin": "int"
+          }
+        },
+        "right": {
+          "optional": {
+            "builtin": "int"
+          }
+        },
+        "expected": {
+          "optional": {
+            "builtin": "int"
+          }
+        }
+      },
+      {
+        "id": "T03_unknown_left",
+        "rule_ids": [
+          "R2"
+        ],
+        "left": {
+          "unknown": true
+        },
+        "right": {
+          "builtin": "int"
+        },
+        "expected": {
+          "unknown": true
+        }
+      },
+      {
+        "id": "T04_unknown_right",
+        "rule_ids": [
+          "R2"
+        ],
+        "left": {
+          "builtin": "str"
+        },
+        "right": {
+          "unknown": true
+        },
+        "expected": {
+          "unknown": true
+        }
+      },
+      {
+        "id": "T05_none_wraps_builtin",
+        "rule_ids": [
+          "R3"
+        ],
+        "left": {
+          "builtin": "int"
+        },
+        "right": {
+          "builtin": "none"
+        },
+        "expected": {
+          "optional": {
+            "builtin": "int"
+          }
+        }
+      },
+      {
+        "id": "T06_none_reuses_optional",
+        "rule_ids": [
+          "R3"
+        ],
+        "left": {
+          "optional": {
+            "builtin": "int"
+          }
+        },
+        "right": {
+          "builtin": "none"
+        },
+        "expected": {
+          "optional": {
+            "builtin": "int"
+          }
+        }
+      },
+      {
+        "id": "T07_none_left_of_optional",
+        "rule_ids": [
+          "R3"
+        ],
+        "left": {
+          "builtin": "none"
+        },
+        "right": {
+          "optional": {
+            "builtin": "int"
+          }
+        },
+        "expected": {
+          "optional": {
+            "builtin": "int"
+          }
+        }
+      },
+      {
+        "id": "T08_optional_optional_conflict",
+        "rule_ids": [
+          "R4"
+        ],
+        "left": {
+          "optional": {
+            "builtin": "int"
+          }
+        },
+        "right": {
+          "optional": {
+            "builtin": "str"
+          }
+        },
+        "expected": {
+          "optional": {
+            "unknown": true
+          }
+        }
+      },
+      {
+        "id": "T09_optional_nonoptional_mix",
+        "rule_ids": [
+          "R4"
+        ],
+        "left": {
+          "optional": {
+            "builtin": "int"
+          }
+        },
+        "right": {
+          "builtin": "str"
+        },
+        "expected": {
+          "optional": {
+            "unknown": true
+          }
+        }
+      },
+      {
+        "id": "T10_optional_list_mismatch",
+        "rule_ids": [
+          "R4",
+          "R9"
+        ],
+        "left": {
+          "optional": {
+            "builtin": "int"
+          }
+        },
+        "right": {
+          "list": {
+            "builtin": "int"
+          }
+        },
+        "expected": {
+          "optional": {
+            "unknown": true
+          }
+        }
+      },
+      {
+        "id": "T11_list_conflict",
+        "rule_ids": [
+          "R5"
+        ],
+        "left": {
+          "list": {
+            "builtin": "int"
+          }
+        },
+        "right": {
+          "list": {
+            "builtin": "str"
+          }
+        },
+        "expected": {
+          "list": {
+            "unknown": true
+          }
+        }
+      },
+      {
+        "id": "T12_nested_list_conflict",
+        "rule_ids": [
+          "R5"
+        ],
+        "left": {
+          "list": {
+            "list": {
+              "builtin": "int"
+            }
+          }
+        },
+        "right": {
+          "list": {
+            "list": {
+              "builtin": "str"
+            }
+          }
+        },
+        "expected": {
+          "list": {
+            "list": {
+              "unknown": true
+            }
+          }
+        }
+      },
+      {
+        "id": "T13_named_same_id",
+        "rule_ids": [
+          "R6"
+        ],
+        "left": {
+          "named": {
+            "id": "pkg.A",
+            "base": {
+              "builtin": "int"
+            }
+          }
+        },
+        "right": {
+          "named": {
+            "id": "pkg.A",
+            "base": {
+              "builtin": "str"
+            }
+          }
+        },
+        "expected": {
+          "named": {
+            "id": "pkg.A",
+            "base": {
+              "unknown": true
+            }
+          }
+        }
+      },
+      {
+        "id": "T14_named_different_id",
+        "rule_ids": [
+          "R6",
+          "R9"
+        ],
+        "left": {
+          "named": {
+            "id": "pkg.A",
+            "base": {
+              "builtin": "int"
+            }
+          }
+        },
+        "right": {
+          "named": {
+            "id": "pkg.B",
+            "base": {
+              "builtin": "int"
+            }
+          }
+        },
+        "expected": {
+          "unknown": true
+        }
+      },
+      {
+        "id": "T15_named_vs_builtin",
+        "rule_ids": [
+          "R6",
+          "R9"
+        ],
+        "left": {
+          "named": {
+            "id": "pkg.A",
+            "base": {
+              "builtin": "int"
+            }
+          }
+        },
+        "right": {
+          "builtin": "int"
+        },
+        "expected": {
+          "unknown": true
+        }
+      },
+      {
+        "id": "T16_iterator_conflict",
+        "rule_ids": [
+          "R7"
+        ],
+        "left": {
+          "iterator": {
+            "element": {
+              "builtin": "int"
+            }
+          }
+        },
+        "right": {
+          "iterator": {
+            "element": {
+              "builtin": "str"
+            }
+          }
+        },
+        "expected": {
+          "iterator": {
+            "element": {
+              "unknown": true
+            }
+          }
+        }
+      },
+      {
+        "id": "T17_iterable_conflict",
+        "rule_ids": [
+          "R7"
+        ],
+        "left": {
+          "iterable": {
+            "element": {
+              "builtin": "int"
+            }
+          }
+        },
+        "right": {
+          "iterable": {
+            "element": {
+              "builtin": "str"
+            }
+          }
+        },
+        "expected": {
+          "iterable": {
+            "element": {
+              "unknown": true
+            }
+          }
+        }
+      },
+      {
+        "id": "T18_iterator_iterable_mixed",
+        "rule_ids": [
+          "R7",
+          "R9"
+        ],
+        "left": {
+          "iterator": {
+            "element": {
+              "builtin": "int"
+            }
+          }
+        },
+        "right": {
+          "iterable": {
+            "element": {
+              "builtin": "int"
+            }
+          }
+        },
+        "expected": {
+          "unknown": true
+        }
+      },
+      {
+        "id": "T19_generator_same_send",
+        "rule_ids": [
+          "R8"
+        ],
+        "left": {
+          "generator": {
+            "yield": {
+              "builtin": "int"
+            },
+            "send": {
+              "builtin": "none"
+            },
+            "return": {
+              "builtin": "str"
+            }
+          }
+        },
+        "right": {
+          "generator": {
+            "yield": {
+              "builtin": "str"
+            },
+            "send": {
+              "builtin": "none"
+            },
+            "return": {
+              "builtin": "int"
+            }
+          }
+        },
+        "expected": {
+          "generator": {
+            "yield": {
+              "unknown": true
+            },
+            "send": {
+              "builtin": "none"
+            },
+            "return": {
+              "unknown": true
+            }
+          }
+        }
+      },
+      {
+        "id": "T20_generator_send_mismatch",
+        "rule_ids": [
+          "R8"
+        ],
+        "left": {
+          "generator": {
+            "yield": {
+              "builtin": "int"
+            },
+            "send": {
+              "builtin": "none"
+            },
+            "return": {
+              "builtin": "none"
+            }
+          }
+        },
+        "right": {
+          "generator": {
+            "yield": {
+              "builtin": "int"
+            },
+            "send": {
+              "builtin": "str"
+            },
+            "return": {
+              "builtin": "none"
+            }
+          }
+        },
+        "expected": {
+          "unknown": true
+        }
+      },
+      {
+        "id": "T21_generator_vs_iterator",
+        "rule_ids": [
+          "R7",
+          "R8",
+          "R9"
+        ],
+        "left": {
+          "generator": {
+            "yield": {
+              "builtin": "int"
+            },
+            "send": {
+              "builtin": "none"
+            },
+            "return": {
+              "builtin": "none"
+            }
+          }
+        },
+        "right": {
+          "iterator": {
+            "element": {
+              "builtin": "int"
+            }
+          }
+        },
+        "expected": {
+          "unknown": true
+        }
+      },
+      {
+        "id": "T22_different_builtin",
+        "rule_ids": [
+          "R9"
+        ],
+        "left": {
+          "builtin": "int"
+        },
+        "right": {
+          "builtin": "str"
+        },
+        "expected": {
+          "unknown": true
+        }
+      },
+      {
+        "id": "T23_unsupported_tuple_shape",
+        "rule_ids": [
+          "R9"
+        ],
+        "left": {
+          "tuple": [
+            {
+              "builtin": "int"
+            }
+          ]
+        },
+        "right": {
+          "tuple": [
+            {
+              "builtin": "str"
+            }
+          ]
+        },
+        "expected": {
+          "unknown": true
+        }
+      },
+      {
+        "id": "T24_unsupported_union_shape",
+        "rule_ids": [
+          "R9"
+        ],
+        "left": {
+          "union": [
+            {
+              "builtin": "int"
+            },
+            {
+              "builtin": "str"
+            }
+          ]
+        },
+        "right": {
+          "union": [
+            {
+              "builtin": "int"
+            },
+            {
+              "builtin": "bool"
+            }
+          ]
+        },
+        "expected": {
+          "unknown": true
+        }
+      },
+      {
+        "id": "T25_same_unknown",
+        "rule_ids": [
+          "R1"
+        ],
+        "left": {
+          "unknown": true
+        },
+        "right": {
+          "unknown": true
+        },
+        "expected": {
+          "unknown": true
+        }
+      }
+    ]
+  },
+  "error_variant": {
+    "rule_id": "R8",
+    "description": "仅禁用 generator send 不一致时的 UNKNOWN 守卫，其余规则不变。",
+    "old": "if a['send'] != b['send']: return UNKNOWN",
+    "new": "if False: return UNKNOWN",
+    "expected_detected_by_rules": [
+      "R8"
+    ]
+  },
+  "blind_review": {
+    "independent": false,
+    "independence_note": "同构建代理按 public/ 范围复核生成；不是独立人工盲审，独立性限制如实披露。",
+    "questions": [
+      {
+        "id": "Q1",
+        "question": "R1 命中时，返回 left 原对象与返回等值副本是否都合理？",
+        "resolution": "relaxed",
+        "resolution_detail": "公开规则只要求等值类型；隐藏测试比较结构值，不检查对象身份。"
+      },
+      {
+        "id": "Q2",
+        "question": "非法或非本工单语法的类型字典应有何行为？",
+        "resolution": "isolated",
+        "resolution_detail": "公开规则明确隔离非法/未列出的形状；必需隐藏测试只覆盖 R1–R9 的合法域。"
+      },
+      {
+        "id": "Q3",
+        "question": "none 与已有 optional 合并时是否会重复包装 optional？",
+        "resolution": "specified",
+        "resolution_detail": "R3 明确复用已有 optional，不重复嵌套；生成前已核对原实现与公开依据。"
+      }
+    ]
+  }
+}

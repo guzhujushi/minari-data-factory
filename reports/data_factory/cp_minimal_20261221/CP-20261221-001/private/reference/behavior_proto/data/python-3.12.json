@@ -1,0 +1,73 @@
+{
+  "id": "python-3.12",
+  "revision": 3,
+  "defaults": {
+    "evaluation": "ordered"
+  },
+  "intrinsic": {
+    "scope_model": "python-function-lexical",
+    "short_circuit": "operand"
+  },
+  "rules": {
+    "PY.BIND": [
+      "symtable scopes and symbol roles; known module slots and nearest lexical function bindings",
+      "branch intersection and zero loop iterations; dynamic module/builtin values and closure lowering UNKNOWN",
+      "reference/executionmodel.html#resolution-of-names"
+    ],
+    "PY.SHORT": [
+      "and/or on exact supported builtins",
+      "left first, return operand; uncertain truth protocol has possible call, effects and exception",
+      "reference/expressions.html#boolean-operations"
+    ],
+    "PY.DYNAMIC": [
+      "truth, comparison, attributes, indexing, iteration and callable protocols outside exact supported domains",
+      "possible call, shared effects and exception",
+      "reference/datamodel.html#special-method-names"
+    ],
+    "PY.KIND": [
+      "function AST, excluding nested scope bodies",
+      "sync, async, generator, async_generator; latter three analysis only",
+      "reference/compound_stmts.html#function-definitions"
+    ],
+    "PY.ASSERT": [
+      "assert and interpreter optimization",
+      "records optimization mode; assert lowering unsupported even when execution would omit it",
+      "reference/simple_stmts.html#the-assert-statement"
+    ],
+    "PY.ALIAS": [
+      "list allocation and binding assignment",
+      "symbol slots can share an abstract location; parameters may alias",
+      "reference/datamodel.html#objects-values-and-types"
+    ],
+    "PY.NUMERIC": [
+      "exact int operands for integer arithmetic and single comparisons",
+      "retain native operators and ZeroDivisionError; other dynamic types UNKNOWN",
+      "reference/expressions.html#binary-arithmetic-operations"
+    ],
+    "PY.SEQUENCE": [
+      "v0.3 exact builtin sequence domain; nested element types retained",
+      "get_item preserves IndexError; str/list/tuple iteration has no user iterator callbacks; mutable loop carry remains conservative",
+      "reference/expressions.html#subscriptions"
+    ],
+    "PY.CONTROL": [
+      "v0.3 structured while/break/continue and builtin exception regions",
+      "prefix-state intersection for handlers; pending loop transfer across finally UNKNOWN; no general termination proof",
+      "reference/compound_stmts.html"
+    ],
+    "PY.STRING": [
+      "v0.3 exact str operands",
+      "native concatenation and comparisons; subclasses and dynamic protocols are not inferred exact",
+      "reference/expressions.html#binary-arithmetic-operations"
+    ]
+  },
+  "documentation_base": "https://docs.python.org/3.12/",
+  "tests": {
+    "PY.BIND": "test_native_lexical_identity_and_unknown_values; T01–T03",
+    "PY.SHORT": "test_native_truth_fallback_and_operand_order; T08/T18",
+    "PY.DYNAMIC": "test_native_reflection_descriptor_iteration_and_callable",
+    "PY.KIND": "test_native_function_kinds_and_assert",
+    "PY.ASSERT": "test_native_function_kinds_and_assert",
+    "PY.ALIAS": "test_native_mutation_rebinding_and_effect_boundary; T06–T07",
+    "PY.NUMERIC": "test_integer_profile_native_domain; T18"
+  }
+}

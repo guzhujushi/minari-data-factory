@@ -1,0 +1,10 @@
+{
+  "fixture": "cp_minimal_pure_forwarding",
+  "kind": "pure_forwarding",
+  "candidate": {
+    "path": "behavior_proto/inventory.py",
+    "symbol": "annotation"
+  },
+  "expected_reason": "pure_forwarding",
+  "expected_rejected": true
+}

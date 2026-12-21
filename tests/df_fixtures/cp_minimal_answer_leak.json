@@ -1,0 +1,11 @@
+{
+  "fixture": "cp_minimal_answer_leak",
+  "kind": "answer_leak",
+  "target_file": "behavior_proto/profile.py",
+  "injection": "original_answer_body",
+  "expected": {
+    "status": "QUARANTINED",
+    "detector": "original_exact",
+    "public_published": false
+  }
+}

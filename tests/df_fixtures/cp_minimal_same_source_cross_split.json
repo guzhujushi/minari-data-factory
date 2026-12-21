@@ -1,0 +1,11 @@
+{
+  "fixture": "cp_minimal_same_source_cross_split",
+  "kind": "same_source_cross_split",
+  "lineage_group_ref": "selected_target",
+  "existing_task_id": "CP-20261221-000",
+  "existing_split": "validation",
+  "requested_task_id": "CP-20261221-001",
+  "requested_split": "test",
+  "expected_code": "same_source_cross_set",
+  "expected_rejected": true
+}
