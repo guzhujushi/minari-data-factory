@@ -46,6 +46,15 @@ from .l2_behavior_plan import (
     stage_plan_proposals,
     validate_behavior_plan,
 )
+from .l3_plan_handoff import (
+    HANDOFF_SCHEMA as L3_PLAN_HANDOFF_SCHEMA,
+    PlanFidelityError,
+    audit_l3_plan_fidelity,
+    l3_plan_handoff_schema,
+    plan_fidelity_schema,
+    plan_handoff_report,
+    validate_plan_fidelity,
+)
 from .teacher_tools import public
 from .repair_teacher import is_repairable_failure
 from .repair_wiring import RepairBridge, failure_for_repair
@@ -486,9 +495,14 @@ def _l3_output_schema(projection=None, limits=None):
         'replacement': code,
         'base_hash': ({'const': base_hash} if base_hash is not None
                       else {'type': 'string', 'pattern': '^[a-f0-9]{64}$'}),
+        'plan_fidelity': plan_fidelity_schema(limits),
     }
     patch_required = ['kind', 'target', 'path', 'mode', 'start_line', 'end_line', 'original', 'replacement']
     fim_required = ['kind', 'target', 'path', 'mode', 'start_line', 'end_line', 'prefix', 'suffix', 'replacement']
+    plan_handoff = projection.get('plan_handoff')
+    if isinstance(plan_handoff, dict) and plan_handoff.get('require_fidelity') is True:
+        patch_required.append('plan_fidelity')
+        fim_required.append('plan_fidelity')
     if base_hash is not None:
         patch_required.append('base_hash')
         fim_required.append('base_hash')
@@ -796,6 +810,7 @@ def _projection_schema(role_id, limits):
                 'region': region,
                 'base_hash': {'type': 'string', 'pattern': '^[a-f0-9]{64}$'},
                 'feedback': _feedback_schema(limits),
+                'plan_handoff': l3_plan_handoff_schema(limits),
             },
         })
     raise ValueError('unknown layered role: ' + str(role_id))
@@ -958,6 +973,17 @@ def validate_role_output(role_id, value, *, projection=None, limits=None):
             raise LayeredSchemaError('L3', 'start_line must not exceed end_line')
         if end - start + 1 > resolved['max_edit_region_lines']:
             raise LayeredSchemaError('L3', 'edit span exceeds max_edit_region_lines')
+        plan_handoff = projection.get('plan_handoff') if isinstance(projection, dict) else None
+        if (isinstance(plan_handoff, dict) and plan_handoff.get('require_fidelity') is True
+                and 'plan_fidelity' not in value):
+            raise LayeredSchemaError('L3', 'plan_fidelity is required by plan_handoff')
+        if 'plan_fidelity' in value:
+            try:
+                validate_plan_fidelity(value.get('plan_fidelity'),
+                                       handoff=plan_handoff,
+                                       limits=resolved, enforce=True)
+            except PlanFidelityError as error:
+                raise LayeredSchemaError('L3', str(error), **error.details) from error
         if projection is not None:
             if 'path' in projection and value['path'] != projection['path']:
                 raise LayeredSchemaError('L3', 'edit path differs from projected path')
@@ -1589,16 +1615,18 @@ class StatelessRoleInvoker:
         role_definition(role_id)
         return self.templates[role_id]
 
-    def build_request(self, role_id, projection):
+    def build_request(self, role_id, projection, *, response_schema=None, system_prompt=None):
         profile = role_definition(role_id)
         validate_role_projection(role_id, projection, limits=self.limits)
         projection_copy = copy.deepcopy(projection)
-        schema = _role_output_schema(role_id, projection_copy, self.limits)
+        schema = (copy.deepcopy(response_schema) if response_schema is not None
+                  else _role_output_schema(role_id, projection_copy, self.limits))
         request = dict(
             version=LAYERED_VERSION,
             role=dict((key, copy.deepcopy(list(profile[key]) if key == 'allowed_tools' else profile[key])) for key in
                       ('id', 'name', 'display_name', 'layer_index', 'description', 'allowed_tools', 'can_edit', 'can_execute')),
-            system_prompt=self.templates[role_id],
+            system_prompt=(system_prompt if isinstance(system_prompt, str)
+                           else self.templates[role_id]),
             response_schema=copy.deepcopy(schema),
             projection=projection_copy,
             session_policy=dict(stateless=True, single_role=True, conversation_history=False,
@@ -1630,12 +1658,13 @@ class StatelessRoleInvoker:
         return None
 
     def invoke(self, role_id, projection, *, trajectory_id=None, invocation_id=None,
-               run_id=None, task_id=None, attempt=1, call_kind='original'):
+               run_id=None, task_id=None, attempt=1, call_kind='original',
+               response_schema=None, system_prompt=None, validator=None):
         profile = role_definition(role_id)
         trajectory_id = trajectory_id or ('trajectory-' + uuid.uuid4().hex)
         invocation_id = invocation_id or ('inv-' + uuid.uuid4().hex)
         node_id = projection.get('node_id') if isinstance(projection, dict) and isinstance(projection.get('node_id'), str) else None
-        template_digest = digest(self.templates[role_id])
+        template_digest = digest(system_prompt if isinstance(system_prompt, str) else self.templates[role_id])
         effective_run_id = run_id if run_id is not None else self.run_id
         effective_task_id = task_id if task_id is not None else node_id
         self.last_call_reused = False
@@ -1651,7 +1680,9 @@ class StatelessRoleInvoker:
                 raise RuntimeError('trace call is in flight; refusing to duplicate model call')
 
         try:
-            request = self.build_request(role_id, projection)
+            request = self.build_request(role_id, projection,
+                                         response_schema=response_schema,
+                                         system_prompt=system_prompt)
         except Exception as error:
             safe_projection = projection
             try:
@@ -1777,7 +1808,10 @@ class StatelessRoleInvoker:
             raw_safe = True
             adapted = adapt_role_output(raw)
             public(adapted['value'])
-            message = validate_role_output(role_id, adapted['value'], projection=request['projection'], limits=self.limits)
+            if validator is not None:
+                message = validator(adapted['value'])
+            else:
+                message = validate_role_output(role_id, adapted['value'], projection=request['projection'], limits=self.limits)
         except Exception as error:
             decision = classify_failure(error)
             if ledger_active and not ledger_already_recorded:
@@ -1821,6 +1855,8 @@ class StatelessRoleInvoker:
 
                         def validate_repaired(value):
                             public(value)
+                            if validator is not None:
+                                return validator(value)
                             return validate_role_output(role_id, value, projection=request['projection'], limits=self.limits)
 
                         ledger_context = None
@@ -1860,7 +1896,10 @@ class StatelessRoleInvoker:
                             )
                         if outcome.get('verified') and outcome.get('output') is not None:
                             repaired_value = outcome['output']
-                            message = validate_role_output(role_id, repaired_value, projection=request['projection'], limits=self.limits)
+                            if validator is not None:
+                                message = validator(repaired_value)
+                            else:
+                                message = validate_role_output(role_id, repaired_value, projection=request['projection'], limits=self.limits)
                             adaptation_report = copy.deepcopy(outcome.get('adaptation') or {'applied': [], 'semantic_repairs': False})
                             envelope = dict(
                                 version=LAYERED_VERSION, kind='layered_role_message',
@@ -2451,10 +2490,13 @@ class LayeredRuntime:
                                             run_id=run_id, ledger=self.ledger)
 
     def invoke(self, role_id, projection, *, trajectory_id=None, invocation_id=None,
-               run_id=None, task_id=None, attempt=1, call_kind='original'):
+               run_id=None, task_id=None, attempt=1, call_kind='original',
+               response_schema=None, system_prompt=None, validator=None):
         return self.invoker.invoke(role_id, projection, trajectory_id=trajectory_id,
                                    invocation_id=invocation_id, run_id=run_id,
-                                   task_id=task_id, attempt=attempt, call_kind=call_kind)
+                                   task_id=task_id, attempt=attempt, call_kind=call_kind,
+                                   response_schema=response_schema,
+                                   system_prompt=system_prompt, validator=validator)
 
     def stage_behavior_plan_proposals(self, message, *, trajectory_id=None, scope=None,
                                       failure_ids=(), visible=None, projection=None):
@@ -2636,3 +2678,65 @@ class LayeredRuntime:
                 verification, local_projection=local_projection,
                 trajectory_id=verification.get('trajectory_id'))
         return dict(verification=verification, l2_projection=l2_projection)
+
+    def record_l3_plan_consumption(self, message, *, handoff, verification=None,
+                                   trajectory_id=None, invocation_id=None):
+        """Audit and persist actual L3 consumption of one structured plan handoff."""
+        if not isinstance(message, dict) or message.get('kind') != 'layered_role_message':
+            raise ValueError('requires a layered_role_message envelope')
+        if message.get('role') != 'L3':
+            raise PermissionError('only L3 output may record plan consumption')
+        if message.get('training_eligible') is not False:
+            raise ValueError('training_eligible must always be False')
+        content = message.get('content')
+        if not isinstance(content, dict):
+            raise ValueError('L3 message lacks content')
+        effective_trajectory = trajectory_id or message.get('trajectory_id')
+        effective_invocation = invocation_id or message.get('invocation_id')
+        consumption = audit_l3_plan_fidelity(
+            handoff, content, verification=verification,
+            trajectory_id=effective_trajectory, invocation_id=effective_invocation,
+        )
+        if self.store is not None:
+            arrival = dict(
+                version=LAYERED_VERSION, kind='l3-plan-arrival',
+                schema=L3_PLAN_HANDOFF_SCHEMA,
+                trajectory_id=effective_trajectory,
+                invocation_id=effective_invocation,
+                handoff_digest=handoff.get('handoff_digest'),
+                l3_message_digest=consumption['l3_message_digest'],
+                l3_arrived=True, training_eligible=False,
+            )
+            public(arrival)
+            try:
+                arrival_id = 'l3-plan-arrival:' + digest([
+                    effective_trajectory, effective_invocation,
+                    handoff.get('handoff_digest'), consumption['l3_message_digest']])
+                self.store.append('raw', arrival_id, arrival)
+            except Exception:
+                pass
+            try:
+                record_id = 'l3-plan-consumption:' + digest([
+                    effective_trajectory, effective_invocation,
+                    handoff.get('handoff_digest'), consumption['l3_message_digest']])
+                self.store.append('raw', record_id, consumption)
+            except Exception:
+                pass
+        return consumption
+
+    def plan_handoff_status(self, handoff, *, trajectory_id=None):
+        """Report whether an L3 arrival/consumption record exists for this handoff."""
+        if not isinstance(handoff, dict) or handoff.get('schema') != L3_PLAN_HANDOFF_SCHEMA:
+            return plan_handoff_report(handoff, None)
+        consumption = None
+        if self.store is not None:
+            digest_value = handoff.get('handoff_digest')
+            for row in self.store.records('raw'):
+                if row.get('kind') != 'l3-plan-consumption':
+                    continue
+                if row.get('handoff_digest') != digest_value:
+                    continue
+                if trajectory_id is not None and row.get('trajectory_id') != trajectory_id:
+                    continue
+                consumption = row
+        return plan_handoff_report(handoff, consumption)
