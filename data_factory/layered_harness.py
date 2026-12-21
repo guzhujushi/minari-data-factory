@@ -39,7 +39,13 @@ from behavior_proto.profile import BUILTINS
 from .common.feedback import failure
 from .common.schema import ROOT, SchemaError, canonical, digest, parse
 from .common.storage import Store, safe
-from .teacher_schema import bir_body
+from .teacher_schema import bir_body, core_defs
+from .l2_behavior_plan import (
+    BEHAVIOR_PLAN_KIND,
+    behavior_plan_branch,
+    stage_plan_proposals,
+    validate_behavior_plan,
+)
 from .teacher_tools import public
 from .repair_teacher import is_repairable_failure
 from .repair_wiring import RepairBridge, failure_for_repair
@@ -105,7 +111,7 @@ ROLE_DEFINITIONS = {
     ),
     'L2': dict(
         id='L2', name='reasoning', display_name='L2 推理层', layer_index=2,
-        description='Emit BIR bodies over projected BCS symbols, Primitive bind/plan actions, or an explicit UNKNOWN/NEED_CONTEXT gap; never edits BCS.',
+        description='Emit BIR bodies over projected BCS symbols, Primitive bind/plan actions, a lightweight l2_behavior_plan, or an explicit UNKNOWN/NEED_CONTEXT gap; never edits BCS.',
         template_file='L2.md', output_schema='layered_l2_output_v1',
         projection_schema='layered_l2_projection_v1',
         allowed_tools=(), can_edit=False, can_execute=False,
@@ -398,13 +404,15 @@ def _gap_message_schema(role_id, target_schema, limits):
 
 def _l2_output_schema(projection=None, limits=None):
     limits = resolve_limits(limits)
-    projection = projection if isinstance(projection, dict) else {}
+    has_projection = isinstance(projection, dict)
+    projection = projection if has_projection else {}
     node_id = projection.get('node_id') if isinstance(projection.get('node_id'), str) and projection.get('node_id') else None
     bcs = projection.get('bcs') if isinstance(projection.get('bcs'), dict) else None
     symbols = None
     if bcs is not None and 'symbols' in bcs:
         symbols = list(bcs.get('symbols') or [])
-    primitives = list(projection.get('primitives') or []) if 'primitives' in projection else None
+    primitives = (list(projection.get('primitives') or [])
+                  if 'primitives' in projection else None)
 
     bir = bir_body(symbols)
     defs = bir.pop('$defs')
@@ -413,6 +421,12 @@ def _l2_output_schema(projection=None, limits=None):
         if key in defs and defs[key] != value:
             raise RuntimeError('incompatible frozen schema definition: ' + key)
         defs[key] = value
+    # ``bir_body`` already supplies the frozen core profile_type definition
+    # reused by primitive_suggestion items inside a lightweight behavior plan.
+    profile_type = core_defs()['profile_type']
+    if 'profile_type' in defs and defs['profile_type'] != profile_type:
+        raise RuntimeError('incompatible frozen schema definition: profile_type')
+    defs.setdefault('profile_type', profile_type)
 
     if node_id is not None:
         bir['properties']['target'] = {'const': node_id}
@@ -433,8 +447,13 @@ def _l2_output_schema(projection=None, limits=None):
         'target': copy.deepcopy(target_schema),
         'plan': plan,
     }, ['kind', 'candidate_id', 'target', 'plan'])
+    allowed_for_plan = (sorted(set(primitives)) if primitives is not None
+                        else ([] if has_projection else None))
+    behavior_plan = behavior_plan_branch(
+        target=node_id, allowed_primitives=allowed_for_plan, limits=limits)
     gap_message = _gap_message_schema('L2', target_schema, limits)
-    return _schema_document({'oneOf': [bir, bind, plan_message, gap_message], '$defs': defs})
+    return _schema_document({'oneOf': [bir, bind, plan_message, behavior_plan, gap_message],
+                             '$defs': defs})
 
 
 def _l3_output_schema(projection=None, limits=None):
@@ -922,6 +941,14 @@ def validate_role_output(role_id, value, *, projection=None, limits=None):
             raise LayeredSchemaError('L0', 'unknown L0 output kind')
     elif role_id == 'L1':
         _validate_l1_holes(value)
+    elif role_id == 'L2':
+        if value['kind'] == BEHAVIOR_PLAN_KIND:
+            try:
+                validate_behavior_plan(value, projection=projection, limits=resolved)
+            except ValueError as error:
+                if isinstance(error, LayeredSchemaError):
+                    raise
+                raise LayeredSchemaError('L2', str(error)) from error
     elif role_id == 'L3':
         if value['kind'] == 'l3_need_context':
             return value
@@ -2428,6 +2455,33 @@ class LayeredRuntime:
         return self.invoker.invoke(role_id, projection, trajectory_id=trajectory_id,
                                    invocation_id=invocation_id, run_id=run_id,
                                    task_id=task_id, attempt=attempt, call_kind=call_kind)
+
+    def stage_behavior_plan_proposals(self, message, *, trajectory_id=None, scope=None,
+                                      failure_ids=(), visible=None, projection=None):
+        """Stage L2 plan suggestions through the existing review lane only.
+
+        No proposal is bound, installed, promoted or written into the trusted
+        catalog; every staged record remains pending with training_eligible=False.
+        """
+        if not isinstance(message, dict) or message.get('kind') != 'layered_role_message':
+            raise ValueError('requires a layered_role_message envelope')
+        if message.get('role') != 'L2':
+            raise PermissionError('only L2 behavior plans may stage capability suggestions')
+        content = message.get('content')
+        if not isinstance(content, dict) or content.get('kind') != BEHAVIOR_PLAN_KIND:
+            raise ValueError('L2 message is not a lightweight behavior plan')
+        if projection is not None:
+            validate_role_output('L2', content, projection=projection, limits=self.limits)
+        else:
+            validate_role_output('L2', content, limits=self.limits)
+        if self.store is None:
+            raise ValueError('a Store is required to stage behavior-plan proposals')
+        effective_trajectory = trajectory_id or message.get('trajectory_id')
+        return stage_plan_proposals(
+            self.store, content, projection=projection,
+            scope=scope or self.run_id or effective_trajectory or 'layered-behavior-plan',
+            occurrence_id=effective_trajectory or message.get('invocation_id') or 'behavior-plan',
+            visible=visible, failure_ids=failure_ids, trajectory_id=effective_trajectory)
 
     def handoff(self, message, to_role, *, local_projection, trajectory_id=None):
         if not isinstance(message, dict) or message.get('kind') != 'layered_role_message':

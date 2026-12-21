@@ -819,7 +819,10 @@ def _l2_projection(task, *, l1_content=None, executor=None, top_n=DEFAULT_RETRIE
         '仅处理当前节点；外部符号必须来自已声明的 BCS 或任务签名证据。'
         ' L2 可在行为计划内部为中间结果创建局部逻辑 ID，不要求 L1 预猜每个临时变量；'
         '严格 BIR 分支仍只引用 BCS 外部符号；L3 按契约决定代码内部局部变量。'
-        ' 优先选择合法且最简单的 BIR 方案；信息不足时返回 l2_need_context。'
+        ' 优先选择合法且最简单的 BIR 或已授权 Primitive 方案；'
+        ' 现有能力不足或严格 BIR 表达负担过高时，可使用 l2_behavior_plan 轻量行为计划，'
+        ' 待实现行为通过 proposals 中的 primitive_suggestion 提议（仅暂存待审，不代表绑定或安装）；'
+        ' 信息不足时返回 l2_need_context。'
     )
     symbols = list(task['symbols'])
     projection = dict(
