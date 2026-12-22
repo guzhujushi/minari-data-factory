@@ -265,3 +265,13 @@ Codex 在已批准工程范围内可自主连续开发/测试/诊断/修复，�
 - [x] 18 份进度文档上 main（ad7fe3f）；提示词与未跟踪临时文件已从仓库删除
 - [x] TODO.md 工作队列建立（b61da0f）
 - [x] TODO 三路线调整（2026-12-06，本次）
+
+## Lightweight BIR/BCS v0.1（2026-12-22 提案，待实施）
+提案：~/文档/ChatGPT/Smart Small Language Model/MINARI_BIR_BCS_LIGHTWEIGHT_PYTHON_V0.1_PROPOSAL.md（基线 1031da1）
+- [ ] A 先修 CP 来源错配（_safe_relative/_longest_common_run 哈希错配隔离、verify_source、sidecar）
+- [ ] B 证据路由（decide_gap、claimed/confirmed 分离、L1 过度阻塞修复）
+- [ ] C 紧凑视图 lightweight.py（依赖 B）
+- [ ] C.1 最小跨语言验证（依赖 C，离线协议试验）
+- [ ] D 检索与冷启动（依赖 C 投影接口）
+- [ ] E 交接与验证（依赖 C）
+- [ ] F 轨迹和导出（依赖 A-E，生产前启用）
