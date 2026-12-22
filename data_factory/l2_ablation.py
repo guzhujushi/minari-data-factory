@@ -30,6 +30,7 @@ import httpx
 
 from . import layered_contrast as base
 from . import layered_contrast_expand as expand
+from . import gap_compensation as gaps
 from . import layered_harness as layered
 from .adapters.execution_v012 import PureExecution
 from .common.feedback import failure
@@ -893,6 +894,24 @@ def _l1_has_blocking_holes(content):
     return any(row.get('blocking') is True for row in content.get('holes', []))
 
 
+def _l1_model_correction(event):
+    return (isinstance(event, dict) and event.get('category') is None
+            and event.get('to') == 'L1' and event.get('route') == 'NEXT'
+            and event.get('blocked') is False
+            and event.get('reason') in {
+                'exampleOnly', 'providedButMisread', 'projectionOmitted',
+                'unconfirmedHoleClaim', 'unconfirmedModelClaim', 'evidenceUnsearched'})
+
+
+def _l1_correction_message(event):
+    reason = (event or {}).get('reason')
+    if reason == 'exampleOnly':
+        return '字段已提供，缺少示例不构成缺口；请移除过严的 blocking hole 并继续正式契约。'
+    if reason == 'projectionOmitted':
+        return '源中存在该字段但投影遗漏；请按重投影后的可见事实继续，不要把投影丢失当作需求缺失。'
+    return '当前任务需求与可见事实未由运行时确认为缺失；请基于已有事实修正 L1 契约，不要要求用户补充或停止。'
+
+
 def _verify_business(task, edit, projection, *, trajectory_id, attempt_id, limits=None):
     verifier = layered.L3PatchVerifier({task['path']: task['source']}, limits=limits)
     runner = expand.HiddenAssertionRunner(task)
@@ -927,9 +946,10 @@ def _business_failure_envelope(verification):
     )
 
 
-def _route_gap(runtime, message, *, trajectory_id):
+def _route_gap(runtime, message, *, trajectory_id, trusted_event=None):
     try:
-        runtime.route_upward(message, trajectory_id=trajectory_id)
+        runtime.route_upward(message, trajectory_id=trajectory_id,
+                              trusted_event=trusted_event)
         return True, None
     except Exception as error:
         return False, type(error).__name__
@@ -937,7 +957,8 @@ def _route_gap(runtime, message, *, trajectory_id):
 
 def _terminal(task, arm, state, detail, *, reached_layer, repair_events, first_pass,
               post_repair, repair_status=None, repair_source=None,
-              verification=None, failure_category=None, failure_route=None):
+              verification=None, failure_category=None, failure_route=None,
+              gap_event=None):
     result = dict(
         id=task['id'], arm=arm, function=task['function'], path=task['path'],
         sequence=list(ARM_SEQUENCES[arm]), state=state, detail=detail,
@@ -956,6 +977,8 @@ def _terminal(task, arm, state, detail, *, reached_layer, repair_events, first_p
         result['failure_category'] = failure_category
     if failure_route is not None:
         result['failure_route'] = failure_route
+    if gap_event is not None:
+        result['trusted_event'] = copy.deepcopy(gap_event)
     return result
 
 
@@ -1009,7 +1032,7 @@ def _attach_cost_metrics(result, ledger, producer, run_id):
 
 
 def _invoke_role(runtime, producer, adapter, task, role_id, projection, *, trajectory_id,
-                 invocation_id, run_id, ledger):
+                 invocation_id, run_id, ledger, attempt=1, call_kind='original'):
     before_attempts = adapter.repair_attempts
     before_verified = adapter.repair_verified
     message = None
@@ -1018,11 +1041,11 @@ def _invoke_role(runtime, producer, adapter, task, role_id, projection, *, traje
         message = runtime.invoke(
             role_id, projection, trajectory_id=trajectory_id,
             invocation_id=invocation_id, run_id=run_id,
-            task_id=task['id'], attempt=1,
+            task_id=task['id'], attempt=attempt, call_kind=call_kind,
         )
     except Exception as exc:
         error = exc
-    key = ledger.idempotency_key(run_id, task['id'], role_id, 1, 'original')
+    key = ledger.idempotency_key(run_id, task['id'], role_id, attempt, call_kind)
     row = ledger.get(key)
     attempted = bool(row and row.get('completed'))
     if not attempted and getattr(runtime.invoker, 'last_call_reused', False):
@@ -1197,14 +1220,14 @@ def _run_task(ctx, task, *, limits):
         _, source = _last_repair_info(repair_events)
         return source
 
-    def invoke(role_id, projection, suffix):
+    def invoke(role_id, projection, suffix, *, attempt=1, call_kind='original'):
         nonlocal repair_used, original_schema_failed_any, reached_layer
         reached_layer = role_id
         result = _invoke_role(
             runtime, producer, adapter, task, role_id, projection,
             trajectory_id=trajectory_id,
             invocation_id=trajectory_id + ':' + suffix,
-            run_id=run_id, ledger=ledger,
+            run_id=run_id, ledger=ledger, attempt=attempt, call_kind=call_kind,
         )
         if result['schema_failed']:
             original_schema_failed_any = True
@@ -1231,8 +1254,20 @@ def _run_task(ctx, task, *, limits):
             reached_layer=reached_layer,
         ))
 
-    def finish_unknown(role_id, message, description):
-        routed, route_error = _route_gap(runtime, message, trajectory_id=trajectory_id)
+    def finish_unknown(role_id, message, description, *, trusted_event=None):
+        expected_target = layered.UPWARD_TARGETS.get(role_id)
+        if trusted_event is not None and trusted_event.get('to') != expected_target:
+            return finish(_terminal(
+                task, arm, 'BLOCKED_EVENT', description,
+                reached_layer=role_id, repair_events=repair_events,
+                first_pass=first_pass, post_repair=post_repair,
+                repair_status=last_status(), repair_source=last_source(),
+                failure_category=FAILURE_UNKNOWN_INSUFFICIENT_INFO,
+                failure_route=ROUTE_UPWARD_NO_REPAIR,
+                gap_event=trusted_event,
+            ))
+        routed, route_error = _route_gap(
+            runtime, message, trajectory_id=trajectory_id, trusted_event=trusted_event)
         if not routed:
             return finish(_terminal(
                 task, arm, 'UPWARD_ROUTE_ERROR',
@@ -1242,6 +1277,7 @@ def _run_task(ctx, task, *, limits):
                 repair_status=last_status(), repair_source=last_source(),
                 failure_category=FAILURE_UNKNOWN_INSUFFICIENT_INFO,
                 failure_route=ROUTE_UPWARD_NO_REPAIR,
+                gap_event=trusted_event,
             ))
         return finish(_terminal(
             task, arm, 'UPWARD_GAP', description,
@@ -1250,6 +1286,7 @@ def _run_task(ctx, task, *, limits):
             repair_status=last_status(), repair_source=last_source(),
             failure_category=FAILURE_UNKNOWN_INSUFFICIENT_INFO,
             failure_route=ROUTE_UPWARD_NO_REPAIR,
+            gap_event=trusted_event,
         ))
 
     def evaluate_l3(l3_message, projection):
@@ -1349,13 +1386,80 @@ def _run_task(ctx, task, *, limits):
         return evaluate_l3(invoked['message'], projection)
 
     l1_projection = _l1_projection(task)
-    l1 = invoke('L1', l1_projection, 'L1')
-    if l1['error'] is not None:
-        return finish_error('L1', l1, repair_source=last_source())
-    l1_content = l1['message']['content']
-    if _l1_has_blocking_holes(l1_content):
-        return finish_unknown('L1', l1['message'],
-                              'L1 输出 blocking hole，正确上行且不进入后续层（不调用模型修复）')
+    routing_mode = ctx.get('routing_mode', gaps.ROUTING_MODE_LEGACY)
+    evidence_index = gaps.evidence_index_for_task(task, ctx.get('evidence_index'))
+    l1_event = None
+    compensation_rows = []
+    if routing_mode == gaps.ROUTING_MODE_EVIDENCE:
+        compensation_rows = [
+            row for row in ledger.completed_calls(run_id)
+            if str(row.get('task_id')) == str(task['id'])
+            and row.get('layer') == 'L1' and row.get('call_kind') == 'compensation'
+            and row.get('status') == 'ACCEPTED'
+        ]
+    if compensation_rows:
+        # Resume: replay the single completed compensation without a second one.
+        comp_attempt = max(int(row.get('attempt') or 2) for row in compensation_rows)
+        l1 = invoke('L1', l1_projection, 'L1:compensated',
+                    attempt=comp_attempt, call_kind='compensation')
+        if l1['error'] is not None:
+            return finish_error('L1', l1, repair_source=last_source())
+        l1_content = l1['message']['content']
+        l1_resolution = runtime.resolve_l1(
+            l1_content,
+            gaps.l1_resolution_context(task, l1_projection, evidence_index=evidence_index,
+                                       model_correction_attempted=True))
+        l1_event = l1_resolution['event']
+        if l1_resolution['accepted_content_ref'] is None:
+            return finish_unknown(
+                'L1', l1['message'],
+                f'L1 受信事件 {l1_event.get("reason")}（{l1_event.get("route")}，'
+                f'目标 {l1_event.get("to")}），不进入后续层',
+                trusted_event=l1_event,
+            )
+    else:
+        l1 = invoke('L1', l1_projection, 'L1')
+        if l1['error'] is not None:
+            return finish_error('L1', l1, repair_source=last_source())
+        l1_content = l1['message']['content']
+        if routing_mode == gaps.ROUTING_MODE_EVIDENCE:
+            l1_context = gaps.l1_resolution_context(
+                task, l1_projection, evidence_index=evidence_index)
+            l1_resolution = runtime.resolve_l1(l1_content, l1_context)
+            l1_event = l1_resolution['event']
+            if l1_resolution['accepted_content_ref'] is None and _l1_model_correction(l1_event):
+                controller = gaps.GapCompensationController(
+                    store=ctx.get('store'), run_id=run_id, node_id=task['id'],
+                    max_compensations=1, max_total_compensations=1,
+                    max_infra_retries=0, ledger=ledger)
+                compensation = controller.observe(decision=l1_event, ledger=ledger)
+                if compensation.get('terminal_state') == gaps.TERMINAL_CONTINUE:
+                    compensated_projection = copy.deepcopy(l1_projection)
+                    constraints = list(compensated_projection.get('constraints') or [])
+                    constraints.append('Evidence routing correction: ' + _l1_correction_message(l1_event))
+                    compensated_projection['constraints'] = constraints[:64]
+                    l1_retry = invoke('L1', compensated_projection, 'L1:compensated',
+                                      attempt=2, call_kind='compensation')
+                    if l1_retry['error'] is not None:
+                        return finish_error('L1', l1_retry, repair_source=last_source())
+                    l1 = l1_retry
+                    l1_content = l1['message']['content']
+                    retry_context = gaps.l1_resolution_context(
+                        task, compensated_projection, evidence_index=evidence_index,
+                        model_correction_attempted=True)
+                    retry_resolution = runtime.resolve_l1(l1_content, retry_context)
+                    l1_event = retry_resolution['event']
+                    l1_resolution = retry_resolution
+            if l1_resolution['accepted_content_ref'] is None:
+                return finish_unknown(
+                    'L1', l1['message'],
+                    f'L1 受信事件 {l1_event.get("reason")}（{l1_event.get("route")}，'
+                    f'目标 {l1_event.get("to")}），不进入后续层',
+                    trusted_event=l1_event,
+                )
+        elif _l1_has_blocking_holes(l1_content):
+            return finish_unknown('L1', l1['message'],
+                                  'L1 输出 blocking hole，正确上行且不进入后续层（不调用模型修复）')
 
     if arm == 'B':
         projection = _l3_projection(task, arm='B', l1_content=l1_content)
@@ -1373,16 +1477,24 @@ def _run_task(ctx, task, *, limits):
     )
     l2_projection = runtime.handoff(
         l1['message'], 'L2', local_projection=l2_local_projection,
-        trajectory_id=trajectory_id,
+        trajectory_id=trajectory_id, trusted_event=l1_event,
     )
     l2 = invoke('L2', l2_projection, 'L2')
     if l2['error'] is not None:
         return finish_error('L2', l2, repair_source=last_source())
     l2_content = l2['message']['content']
     if layered.is_gap_output('L2', l2_content):
+        l2_event = None
+        if routing_mode == gaps.ROUTING_MODE_EVIDENCE:
+            l2_context = gaps.l1_resolution_context(
+                task, l2_projection,
+                evidence_index=gaps.evidence_index_for_task(task, ctx.get('evidence_index')),
+                l1_content=l1_content)
+            l2_event = runtime.resolve_gap('L2', l2_content, l2_context)['event']
         return finish_unknown(
             'L2', l2['message'],
             f'L2 输出 {l2_content.get("status", "UNKNOWN")} gap，正确上行且不进入 L3（不调用模型修复）',
+            trusted_event=l2_event,
         )
     l3_projection = runtime.handoff(
         l2['message'], 'L3', local_projection=_l3_projection(task, arm='C'),
@@ -1536,7 +1648,8 @@ def run_ablation(*, environ=None, transport=None, store_root=None, config_path=N
                  clock=time.monotonic, sleep=time.sleep,
                  arm_run_ids=None, tasks_override=None,
                  retrieval_top_n=DEFAULT_RETRIEVAL_TOP_N,
-                 retrieval_max_chars=DEFAULT_RETRIEVAL_MAX_CHARS):
+                 retrieval_max_chars=DEFAULT_RETRIEVAL_MAX_CHARS,
+                 routing_mode='legacy', evidence_routing=None, evidence_index=None):
     """Run or preflight the three-arm L2 ablation.
 
     The arm order is rotated per task (A/B/C, B/C/A, C/A/B, ...) to spread
@@ -1557,6 +1670,8 @@ def run_ablation(*, environ=None, transport=None, store_root=None, config_path=N
         raise ValueError('retrieval_top_n must be an integer between 1 and 64')
     if type(retrieval_max_chars) is not int or retrieval_max_chars < 1024:
         raise ValueError('retrieval_max_chars must be an integer >= 1024')
+    routing_mode = gaps.normalize_routing_mode(
+        routing_mode, evidence_routing=evidence_routing)
 
     env = os.environ if environ is None else environ
     defaults = base.load_trace_defaults(config_path)
@@ -1625,6 +1740,10 @@ def run_ablation(*, environ=None, transport=None, store_root=None, config_path=N
         ],
     )
 
+    if routing_mode == gaps.ROUTING_MODE_EVIDENCE:
+        base_summary['routing_policy'] = dict(
+            mode=routing_mode, evidence_gate=True, legacy_mode_preserved=True,
+            scoring_truth_in_decisions=False, training_eligible=False)
     if preflight_only:
         arms = {}
         for arm in ARMS:
@@ -1700,7 +1819,7 @@ def run_ablation(*, environ=None, transport=None, store_root=None, config_path=N
         )
         runtime = layered.LayeredRuntime(
             producer, store=store, repair_adapter=adapter,
-            run_id=run_id, ledger=ledger,
+            run_id=run_id, ledger=ledger, routing_mode=routing_mode,
         )
         bridge = RepairBridge(store, adapter)
         contexts[arm] = dict(
@@ -1710,6 +1829,7 @@ def run_ablation(*, environ=None, transport=None, store_root=None, config_path=N
             runtime=runtime, bridge=bridge, limits=runtime.limits,
             retrieval_executor=retrieval_executor, retrieval_top_n=retrieval_top_n,
             retrieval_max_chars=retrieval_max_chars,
+            routing_mode=routing_mode, evidence_index=evidence_index,
         )
 
     results_by_arm = {arm: [] for arm in ARMS}

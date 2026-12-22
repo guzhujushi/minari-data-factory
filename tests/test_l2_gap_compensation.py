@@ -867,7 +867,8 @@ def _l3_edit_for(proj):
     return body
 
 
-def _make_handler(*, gap_first_for_empty=True, rate_limit_times=0, always_429=False):
+def _make_handler(*, gap_first_for_empty=True, rate_limit_times=0, always_429=False,
+                   l1_example_gap=False):
     state = {'calls': [], 'rate_limited': 0}
 
     def handler(request):
@@ -884,6 +885,16 @@ def _make_handler(*, gap_first_for_empty=True, rate_limit_times=0, always_429=Fa
             return httpx.Response(429, json={'error': 'rate limited'})
         if role == 'L1':
             content = _tiny_l1(proj['node_id'])
+            if l1_example_gap:
+                node = proj['node_id']
+                seen = state.setdefault('l1_seen', {})
+                seen[node] = seen.get(node, 0) + 1
+                if seen[node] % 2 == 1:
+                    content['holes'] = [{
+                        'id': 'H1', 'kind': 'implementation',
+                        'description': '缺少 rows 示例', 'question': '请提供 rows 示例',
+                        'blocking': True,
+                    }]
         elif role == 'L2':
             is_nl = 'l2_natural_plan' in system
             if is_nl:
@@ -1382,6 +1393,50 @@ class GapExperimentOfflineTests(unittest.TestCase):
                 self.assertTrue(classification.get('confirmed_by_runtime'))
 
 
+    def test_evidence_mode_shared_l1_compensates_once_across_all_groups(self):
+        handler, state = _make_handler(gap_first_for_empty=False, l1_example_gap=True)
+        task = _tiny_task()
+        index = {
+            'required_slots': {
+                'rows': {'owner': 'L1', 'critical': True, 'source': 'task',
+                         'snapshot': 'shared-snap'},
+            },
+            'slots': {'rows': {'present': True, 'projected': True}},
+            'evidence_refs': ['ev-shared-rows'],
+        }
+        with TemporaryDirectory() as tmp:
+            summary = exp.run_experiment(
+                environ=TEST_ENV, transport=httpx.MockTransport(handler),
+                store_root=Path(tmp), tasks_override=[task],
+                min_interval_seconds=0, sleep=lambda _: None,
+                transport_backoff_seconds=0, rate_limit_backoff_seconds=0,
+                max_transport_retries=0, routing_mode='evidence',
+                evidence_index={task['id']: index},
+            )
+            self.assertEqual(summary['status'], 'COMPLETED')
+            self.assertEqual(summary['routing_policy']['mode'], 'evidence')
+            self.assertIs(summary['training_eligible'], False)
+            l1_calls = [call for call in state['calls'] if call[0] == 'L1']
+            # One shared L1 + exactly one shared compensation, reused by C1/C2/NL.
+            self.assertEqual(len(l1_calls), 2)
+            for group in ('C1', 'C2', 'NL'):
+                self.assertEqual(summary['groups'][group]['tasks'][0]['state'], 'COMPLETED')
+                self.assertEqual(
+                    summary['groups'][group]['metrics']['first_pass']['business_passed'], 1)
+            shared_store = Store(Path(tmp) / 'shared-L1')
+            decisions = [row for row in shared_store.records('raw')
+                         if row.get('kind') == gaps.DECISION_KIND
+                         and row.get('event_id')]
+            self.assertEqual(
+                sum(1 for row in decisions if row.get('compensation_applied')), 1)
+            self.assertTrue(any(row.get('event', {}).get('reason') == 'exampleOnly'
+                                for row in decisions))
+            dumped = canonical(shared_store.records('raw'))
+            for case in task['hidden_cases']:
+                self.assertNotIn(case['name'], dumped)
+            self.assertNotIn('expected_return', dumped)
+
+
 class InfraResumeTests(unittest.TestCase):
     def test_paused_infra_retries_only_failed_call_on_same_run_id(self):
         state = {'mode': 'fail', 'calls': []}
@@ -1551,3 +1606,238 @@ class RouteFallbackTests(unittest.TestCase):
             budget=ablation.AblationBudget(10, arm='C1'))
         self.assertFalse(unconfigured.configured)
         self.assertEqual(unconfigured.env_status['status'], 'BLOCKED')
+
+
+class EvidenceRoutingEventTests(unittest.TestCase):
+    """Work-order B: six-category Event routing, evidence coverage and controller resume."""
+
+    @staticmethod
+    def _slot(slot, *, owner='L1', critical=True, source='task', snapshot='snap-1'):
+        return {slot: dict(owner=owner, critical=critical, source=source, snapshot=snapshot)}
+
+    def _evidence(self, **changes):
+        value = dict(role_id='L1', origin=NODE, node=NODE, resume=NODE,
+                     task_specified=True, evidence_refs=['ev-1'])
+        value.update(changes)
+        return value
+
+    def test_seven_transition_graphs_use_closed_event_payload(self):
+        # 1) L1 -> L2 -> L3 -> verify -> END
+        ev = gaps.decide_gap(self._evidence(), {'description': 'ready'})
+        self.assertEqual(set(ev), set(gaps.EVENT_FIELDS))
+        self.assertEqual((ev['to'], ev['category'], ev['reason'], ev['route'], ev['blocked']),
+                         ('L2', None, 'ready', 'NEXT', False))
+        self.assertEqual(gaps.gap_fingerprint(ev), gaps.gap_fingerprint(copy.deepcopy(ev)))
+        changed = copy.deepcopy(ev)
+        changed['refs'] = ['ev-other']
+        self.assertNotEqual(gaps.gap_fingerprint(ev), gaps.gap_fingerprint(changed))
+
+        # 2) L1 -> L0 cache/read-only tool -> L1 -> L2 (missing binding fact)
+        ev = gaps.decide_gap(self._evidence(
+            required_slots=self._slot('binding_source', owner='project', source='binding_source'),
+            coverage={'binding_source': 'absent'}, can_fetch=True,
+        ), {'category': 'INFORMATION', 'description': '缺少 binding 来源'})
+        self.assertEqual((ev['to'], ev['category'], ev['reason'], ev['route'], ev['blocked']),
+                         ('L0', 'MISSING_FACT', 'bindingSource', 'FETCH', True))
+
+        # 3) L2 -> staged suggestion -> L3 local implementation -> verify
+        ev = gaps.decide_gap(self._evidence(
+            role_id='L2', no_reusable_primitive=True, catalog_count=0,
+            abstain_reason_code='EMPTY_CATALOG', evidence_refs=['ev-2'],
+        ), {'category': 'INFORMATION', 'description': '没有可用 Primitive，无法表达'})
+        self.assertEqual((ev['to'], ev['category'], ev['reason'], ev['route'], ev['blocked']),
+                         ('L3', 'CAPABILITY_GAP', 'noBinding', 'SUGGEST', False))
+
+        # 4) L3 -> L2 replan on contract mismatch
+        ev = gaps.decide_gap(self._evidence(
+            role_id='L3', verification_status='FAIL', verification_insufficient=True,
+            contract_mismatch=True,
+        ), {'description': 'contract mismatch'})
+        self.assertEqual((ev['to'], ev['category'], ev['reason'], ev['route'], ev['blocked']),
+                         ('L2', 'VERIFICATION_GAP', 'contractMismatch', 'REPLAN', True))
+
+        # 5) verification FAIL -> L3 repair
+        ev = gaps.decide_gap(self._evidence(
+            role_id='L3', verification_status='FAIL', verification_insufficient=True,
+        ), {'description': 'counterexample'})
+        self.assertEqual((ev['to'], ev['category'], ev['reason'], ev['route'], ev['blocked']),
+                         ('L3', 'VERIFICATION_GAP', 'counterexample', 'REPAIR', True))
+
+        # 6) L1 -> L0 -> user decision -> L1; no project authority can answer
+        ev = gaps.decide_gap(self._evidence(
+            required_slots=self._slot('deletePolicy', owner='user', source='user_decision'),
+            coverage={'deletePolicy': 'absent'}, can_fetch=False,
+        ), {'category': 'CONTRACT', 'description': '删除策略需用户决定'})
+        self.assertEqual((ev['to'], ev['category'], ev['reason'], ev['route'], ev['blocked']),
+                         ('L0', 'MISSING_REQUIREMENT', 'missingRequirement', 'ASK', True))
+
+        # 7) timeout -> Runtime idempotent lookup -> retry or STOP
+        ev = gaps.decide_gap(self._evidence(runtime_error=dict(
+            kind='infra_transport', error_type='TimeoutError', message='timeout', transient=True,
+        ), evidence_refs=['ev-timeout']), {'description': 'timeout'})
+        self.assertEqual((ev['to'], ev['category'], ev['reason'], ev['route'], ev['blocked']),
+                         ('Runtime', 'INFRA_FAILURE', 'timeout', 'RETRY', True))
+        self.assertIn(ev['category'], (None,) + gaps.GAP_CATEGORIES_SIX)
+        self.assertTrue(ev['refs'])
+
+    def test_field_without_example_binding_projection_frozen_table_permission_and_three_splits(self):
+        gathered = gaps.gather_runtime_evidence(
+            role_id='L1', projection=_projection(), l1_content=_l1_message(holes=[{
+                'id': 'H1', 'kind': 'implementation', 'description': 'rows 示例缺失',
+                'question': '请提供 rows 示例', 'blocking': True,
+            }]),
+            evidence_index=dict(
+                required_slots=self._slot('rows'),
+                slots={'rows': dict(present=True, projected=True)},
+                evidence_refs=['ev-rows'],
+            ),
+        )
+        self.assertTrue(gathered['task_specified'])
+        self.assertEqual(gathered['claimed_holes'][0]['id'], 'H1')
+        self.assertEqual(gathered['coverage'], {'rows': 'present'})
+        self.assertEqual(gathered['required_slots']['rows']['owner'], 'L1')
+        self.assertEqual(gathered['required_slots']['rows']['snapshot'], 'snap-1')
+
+        # Field present, only example absent: model correction, never MISSING_REQUIREMENT.
+        ev = gaps.decide_gap(gathered, {'category': 'CONTRACT', 'description': '缺少 rows 示例'})
+        self.assertIsNone(ev['category'])
+        self.assertEqual(ev['reason'], 'exampleOnly')
+        self.assertNotIn(ev['route'], {'ASK', 'STOP'})
+        self.assertNotEqual(ev['category'], gaps.GAP_MISSING_REQUIREMENT)
+
+        # No trusted evidence of absence: blocking hole must not infer requirement missing.
+        no_evidence = gaps.gather_runtime_evidence(
+            projection=_projection(), l1_content=_l1_message(holes=[{
+                'id': 'H1', 'kind': 'contract', 'description': '缺少需求', 'blocking': True,
+            }]),
+        )
+        ev = gaps.decide_gap(no_evidence, {'category': 'CONTRACT', 'description': '缺少需求'})
+        self.assertNotEqual(ev['category'], gaps.GAP_MISSING_REQUIREMENT)
+        self.assertIsNone(ev['category'])
+
+        # Missing binding source -> MISSING_FACT/FETCH.
+        ev = gaps.decide_gap(self._evidence(
+            required_slots=self._slot('binding_source', owner='project', source='binding_source'),
+            coverage={'binding_source': 'absent'}, can_fetch=True,
+        ), {'description': '缺少 binding 来源'})
+        self.assertEqual((ev['category'], ev['reason'], ev['route']),
+                         ('MISSING_FACT', 'bindingSource', 'FETCH'))
+
+        # Complete source exists but projection omitted it -> re-project, not user ask.
+        ev = gaps.decide_gap(self._evidence(
+            required_slots=self._slot('rows'), coverage={'rows': 'omitted'},
+        ), {'description': '缺少 rows'})
+        self.assertIsNone(ev['category'])
+        self.assertEqual(ev['reason'], 'projectionOmitted')
+        self.assertEqual(ev['route'], 'NEXT')
+
+        # Frozen exclusion table absent -> MISSING_FACT/FETCH.
+        ev = gaps.decide_gap(self._evidence(
+            required_slots=self._slot('exclusion_table', owner='project', source='frozen_table'),
+            coverage={'exclusion_table': 'absent'}, can_fetch=True,
+        ), {'description': '缺少冻结表'})
+        self.assertEqual((ev['category'], ev['reason'], ev['route']),
+                         ('MISSING_FACT', 'frozenTable', 'FETCH'))
+
+        # Permission conflict freezes the branch and uses an existing category only.
+        ev = gaps.decide_gap(self._evidence(conflicts=[dict(
+            kind='permission', slot='tool', sources=['allow', 'deny'], evidence_refs=['ev-conflict'],
+        )], evidence_refs=['ev-conflict']), {'description': '继续'})
+        self.assertIn(ev['category'], gaps.GAP_CATEGORIES_SIX)
+        self.assertEqual(ev['route'], 'STOP')
+        self.assertTrue(ev['blocked'])
+        self.assertEqual(ev['reason'], 'permissionConflict')
+
+        # §12.2 three-way split: missing tool vs missing fact vs mapping out of domain.
+        tool_gap = gaps.decide_gap(self._evidence(
+            required_slots=self._slot('api_field', owner='project'),
+            coverage={'api_field': 'absent'}, tool_required=True, tool_available=False,
+        ), {'description': '缺少工具获取字段'})
+        self.assertEqual(tool_gap['category'], gaps.GAP_CAPABILITY_GAP)
+        self.assertEqual(tool_gap['reason'], 'missingTool')
+        self.assertNotEqual(tool_gap['category'], gaps.GAP_MISSING_REQUIREMENT)
+
+        fact_gap = gaps.decide_gap(self._evidence(
+            required_slots=self._slot('api_field', owner='project'),
+            coverage={'api_field': 'absent'}, can_fetch=True,
+        ), {'description': '缺少项目事实'})
+        self.assertEqual(fact_gap['category'], gaps.GAP_MISSING_FACT)
+
+        mapping_gap = gaps.decide_gap(self._evidence(
+            role_id='L2', mapping_out_of_domain=True,
+        ), {'description': '映射超域'})
+        self.assertEqual(mapping_gap['category'], gaps.GAP_CAPABILITY_GAP)
+        self.assertEqual(mapping_gap['reason'], 'mappingOutOfDomain')
+        self.assertNotEqual(mapping_gap['category'], gaps.GAP_MISSING_REQUIREMENT)
+
+    def test_controller_restart_resume_budget_and_late_timeout_response(self):
+        correction = gaps.decide_gap(self._evidence(
+            required_slots=self._slot('rows'), coverage={'rows': 'present'},
+            evidence_refs=['ev-restart'],
+        ), {'description': '缺少 rows 示例'})
+        with TemporaryDirectory() as tmp:
+            store = Store(Path(tmp))
+            first = gaps.GapCompensationController(
+                store=store, run_id='run-restart', node_id=NODE,
+                max_compensations=1, max_total_compensations=1, duplicate_threshold=99)
+            observed = first.observe(decision=correction, ledger=store, slot='rows')
+            self.assertEqual(observed['terminal_state'], gaps.TERMINAL_CONTINUE)
+            self.assertEqual(first.compensation_count, 1)
+            event_id = observed['event_id']
+
+            second = gaps.GapCompensationController(
+                store=store, run_id='run-restart', node_id=NODE,
+                max_compensations=1, max_total_compensations=1, duplicate_threshold=2)
+            self.assertEqual(second.compensation_count, 1)
+            self.assertGreaterEqual(second.summary()['restored_event_decisions'], 1)
+            resumed = second.resume(event_id, ['ev-restart'])
+            self.assertTrue(resumed['resumed_from_persisted'])
+            self.assertFalse(resumed['budget_charged'])
+            self.assertEqual(resumed['compensations_used'], 1)
+            self.assertEqual(second.compensation_count, 1)
+            again = second.observe(decision=correction, ledger=store, slot='rows')
+            self.assertEqual(again['terminal_state'], gaps.TERMINAL_STOPPED_DUPLICATE_GAP)
+            self.assertEqual(second.compensation_count, 1)
+
+            # Budget boundaries are exact.
+            empty_call = gaps.GapCompensationController(max_calls=0, max_compensations=1)
+            self.assertEqual(empty_call.observe(decision=correction)['terminal_state'],
+                             gaps.TERMINAL_STOPPED_CALL_BUDGET)
+            empty_token = gaps.GapCompensationController(max_tokens=0, max_compensations=1)
+            self.assertEqual(empty_token.observe(decision=correction)['terminal_state'],
+                             gaps.TERMINAL_STOPPED_TOKEN_BUDGET)
+            no_comp = gaps.GapCompensationController(max_compensations=0,
+                                                      max_total_compensations=0)
+            self.assertEqual(no_comp.observe(decision=correction)['terminal_state'],
+                             gaps.TERMINAL_STOPPED_MAX_COMPENSATIONS)
+            one_comp = gaps.GapCompensationController(max_compensations=1,
+                                                      max_total_compensations=1,
+                                                      duplicate_threshold=99)
+            self.assertEqual(one_comp.observe(decision=correction)['terminal_state'],
+                             gaps.TERMINAL_CONTINUE)
+            second_event = gaps.decide_gap(self._evidence(
+                required_slots=self._slot('rows'), coverage={'rows': 'present'},
+                evidence_refs=['ev-second'],
+            ), {'description': '缺少 rows 示例'})
+            self.assertEqual(one_comp.observe(decision=second_event)['terminal_state'],
+                             gaps.TERMINAL_STOPPED_MAX_COMPENSATIONS)
+            self.assertEqual(one_comp.compensation_count, 1)
+
+        # Timeout first, then a late persisted response arrives: resume returns it
+        # without another retry or budget unit.
+        timeout = gaps.decide_gap(self._evidence(runtime_error=dict(
+            kind='infra_transport', error_type='TimeoutError', message='timeout', transient=True,
+        ), evidence_refs=['ev-timeout-2']), {'description': 'timeout'})
+        ledger = {'results': {}}
+        ctrl = gaps.GapCompensationController(max_infra_retries=2, ledger=ledger)
+        timed_out = ctrl.observe(decision=timeout, ledger=ledger)
+        self.assertEqual(timed_out['terminal_state'], gaps.TERMINAL_RETRY_INFRA_FAILURE)
+        self.assertEqual(ctrl.infra_retries, 1)
+        ledger['results'][timed_out['event_id']] = dict(
+            event_id=timed_out['event_id'], status='COMPLETED', late_response=True,
+            result={'ok': True}, training_eligible=False,
+        )
+        late = ctrl.resume(timed_out['event_id'], ['ev-timeout-2'])
+        self.assertTrue(late['late_response'])
+        self.assertFalse(late['budget_charged'])
+        self.assertEqual(ctrl.infra_retries, 1)

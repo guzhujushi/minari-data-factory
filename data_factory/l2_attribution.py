@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Mapping
 
 from .common.schema import digest
+from . import gap_compensation as gaps
 from .common.storage import SECRET, Store
 
 ATTRIBUTION_VERSION = 'l2-ablation-attribution-v1'
@@ -130,7 +131,88 @@ def _schema_summary(projection):
     )
 
 
-def classify_l2_gap(gap, *, projection, l1=None):
+def _claimed_l2_categories(text, local_mentions, expression_mentions,
+                           primitive_mentions, zero_primitives, gap):
+    """Model-only category hypotheses; never runtime confirmation."""
+    categories = []
+    if local_mentions or (any(term in text for term in ('局部变量', '局部符号', 'local variable', 'local symbol'))):
+        categories.append('SYMBOL_LIMITATION')
+    if expression_mentions:
+        categories.append('EXPRESSION_LIMITATION')
+    if primitive_mentions or (zero_primitives and any(term in text for term in ('primitive', '能力', '候选', 'capability'))):
+        categories.append('CANDIDATE_INSUFFICIENCY')
+    if any(term in text for term in ('timeout', 'timed out', '超时', '429', 'transport', '连接')):
+        categories.append('TRANSPORT_TIMEOUT')
+    if (isinstance(gap, Mapping) and gap.get('category') in {'CONTRACT', 'CONTEXT'}
+            and any(term in text for term in ('需求', 'requirement', '用户', 'user', '未指定',
+                                              'missing requirement', '缺少需求', '缺需求'))):
+        categories.append('REAL_MISSING')
+    if not categories:
+        categories.append('EXPRESSION_LIMITATION')
+    return categories
+
+
+def _confirmed_l2_evidence(gap, projection, l1, runtime_evidence=None):
+    """Runtime confirmation derived only from trusted evidence, never model prose."""
+    l1 = l1 if isinstance(l1, Mapping) else {}
+    projection = projection if isinstance(projection, Mapping) else {}
+    basis = []
+    categories = []
+    event_category = None
+    event_route = None
+    if runtime_evidence is not None and isinstance(runtime_evidence, Mapping):
+        if runtime_evidence.get('confirmed_by_runtime') is True:
+            basis.append('persisted_runtime_decision')
+            ev_cat = runtime_evidence.get('category')
+            if ev_cat in gaps.GAP_CATEGORIES_SIX:
+                event_category = ev_cat
+                if ev_cat in {gaps.GAP_MISSING_FACT, gaps.GAP_MISSING_REQUIREMENT}:
+                    categories.append('REAL_MISSING')
+        if runtime_evidence.get('runtime_error'):
+            categories.append('TRANSPORT_TIMEOUT')
+            basis.append('runtime_error')
+    evidence_index = l1.get('evidence_index') if isinstance(l1.get('evidence_index'), Mapping) else None
+    missing_projection_parts = [field for field in ('node_id', 'task', 'bcs') if not projection.get(field)]
+    if missing_projection_parts:
+        categories.append('REAL_MISSING')
+        basis.append('missing_projection_part')
+    if evidence_index is not None:
+        try:
+            evidence = gaps.gather_runtime_evidence(
+                role_id='L2', projection=projection, l1_content=l1,
+                task_meta={'specified': True}, evidence_index=evidence_index)
+            claim = gap if isinstance(gap, Mapping) else {}
+            event = gaps.decide_gap(evidence, claim)
+            event_category = event.get('category')
+            event_route = event.get('route')
+            if event_category in {gaps.GAP_MISSING_FACT, gaps.GAP_MISSING_REQUIREMENT}:
+                categories.append('REAL_MISSING')
+                basis.append('trusted_evidence_index')
+            if evidence.get('conflicts'):
+                categories.append('REAL_MISSING')
+                basis.append('trusted_conflict')
+            if (event_category in {gaps.GAP_CAPABILITY_GAP} and
+                    event.get('reason') in {'noBinding', 'missingTool', 'mappingOutOfDomain'}):
+                categories.append('CANDIDATE_INSUFFICIENCY')
+                basis.append('trusted_capability_event')
+        except Exception as error:  # pragma: no cover - defensive for old/corrupt Stores
+            basis.append('evidence_error:' + type(error).__name__)
+    # Legacy blocking holes are model claims, not trusted confirmation, unless
+    # an evidence index above confirmed absence.  Keep this fact explicit.
+    holes = l1.get('holes') if isinstance(l1.get('holes'), list) else []
+    blocking = [row for row in holes if isinstance(row, Mapping) and row.get('blocking') is True]
+    if blocking and not basis:
+        basis.append('model_blocking_holes_only_unconfirmed')
+    return dict(
+        categories=list(dict.fromkeys(categories)),
+        confirmed_by_runtime=bool(categories),
+        event_category=event_category,
+        event_route=event_route,
+        basis=basis,
+    )
+
+
+def classify_l2_gap(gap, *, projection, l1=None, runtime_evidence=None):
     """Classify one L2 INFORMATION/NEED_CONTEXT gap using structured signals.
 
     Raw gap prose is inspected only in memory for phrase-presence counts and is
@@ -209,11 +291,36 @@ def classify_l2_gap(gap, *, projection, l1=None):
     if not runtime_real_missing:
         evidence_codes.append('NO_RUNTIME_EVIDENCE_OF_MISSING_PROJECTION_FACT')
 
+    claimed_categories = _claimed_l2_categories(
+        text, local_mentions, expression_mentions, primitive_mentions,
+        zero_primitives, gap)
+    claimed_primary = max(
+        claimed_categories,
+        key=lambda name: (scores.get(name, 0) if name != 'REAL_MISSING' else 1,
+                          -_PRIMARY_ORDER.index(name)))
+    confirmed = _confirmed_l2_evidence(
+        gap, projection, l1, runtime_evidence=runtime_evidence)
     return dict(
         primary_category=primary,
         primary_label=CATEGORY_LABELS[primary],
         categories=categories,
         category_labels=[CATEGORY_LABELS[name] for name in categories],
+        claimed=dict(
+            primary_category=claimed_primary,
+            primary_label=CATEGORY_LABELS[claimed_primary],
+            categories=claimed_categories,
+            source='model_gap_prose',
+        ),
+        confirmed=dict(
+            primary_category=(confirmed['categories'][0] if confirmed['categories'] else None),
+            primary_label=(CATEGORY_LABELS[confirmed['categories'][0]]
+                           if confirmed['categories'] else None),
+            confirmed_by_runtime=confirmed['confirmed_by_runtime'],
+            categories=confirmed['categories'],
+            basis=confirmed['basis'],
+            event_category=confirmed['event_category'],
+            event_route=confirmed['event_route'],
+        ),
         signal_scores=scores,
         signals=dict(
             local_mention_count=local_mentions,
@@ -225,6 +332,7 @@ def classify_l2_gap(gap, *, projection, l1=None):
             legacy_result_only_hint=legacy_result_only_hint,
             zero_primitive_candidates=zero_primitives,
             runtime_real_missing=runtime_real_missing,
+            trusted_runtime_real_missing=confirmed['confirmed_by_runtime'],
         ),
         evidence_codes=evidence_codes,
     )
@@ -257,6 +365,15 @@ def _transport_classification(*, retries, calls, route):
         primary_label=CATEGORY_LABELS['TRANSPORT_TIMEOUT'],
         categories=['TRANSPORT_TIMEOUT'],
         category_labels=[CATEGORY_LABELS['TRANSPORT_TIMEOUT']],
+        claimed=dict(primary_category=None, primary_label=None, categories=[],
+                     source='not_a_model_gap_claim'),
+        confirmed=dict(primary_category='TRANSPORT_TIMEOUT',
+                       primary_label=CATEGORY_LABELS['TRANSPORT_TIMEOUT'],
+                       confirmed_by_runtime=True,
+                       categories=['TRANSPORT_TIMEOUT'],
+                       basis=['runtime_transport_or_timeout'],
+                       event_category=gaps.GAP_INFRA_FAILURE,
+                       event_route='RETRY' if timeout_observed else 'STOP'),
         signal_scores={'TRANSPORT_TIMEOUT': 10},
         signals=dict(transport_observed=transport_observed,
                      timeout_literal_observed=timeout_observed,
@@ -539,6 +656,12 @@ def _collect_arm(arm, store_info):
         transport_failures=sum(1 for task in observed if isinstance(task.get('classification'), Mapping)
                                and task['classification'].get('primary_category') == 'TRANSPORT_TIMEOUT'),
         business_failures=sum(1 for task in observed if task.get('b_unique_failure')),
+        model_claimed_gaps=sum(1 for task in observed
+                               if isinstance(task.get('classification'), Mapping)
+                               and (task['classification'].get('claimed') or {}).get('categories')),
+        runtime_confirmed_gaps=sum(1 for task in observed
+                                   if isinstance(task.get('classification'), Mapping)
+                                   and (task['classification'].get('confirmed') or {}).get('confirmed_by_runtime')),
     )
     return dict(observed_tasks=observed, counts=counts)
 
@@ -586,6 +709,8 @@ def extract_l2_attribution(store_root):
             counts=collected['counts'],
         )
     primary, multilabel = Counter(), Counter()
+    claimed_counts, confirmed_counts = Counter(), Counter()
+    claimed_tasks = confirmed_tasks = 0
     tasks_by_arm = {}
     for arm in ARMS:
         tasks_by_arm[arm] = {row['task_id']: row for row in result['arms'][arm]['observed_tasks']}
@@ -594,13 +719,29 @@ def extract_l2_attribution(store_root):
             if isinstance(classification, Mapping):
                 primary[classification['primary_category']] += 1
                 multilabel.update(classification.get('categories') or [])
+                claimed = classification.get('claimed') or {}
+                confirmed = classification.get('confirmed') or {}
+                if claimed.get('categories'):
+                    claimed_tasks += 1
+                    claimed_counts.update(claimed.get('categories') or [])
+                if confirmed.get('confirmed_by_runtime'):
+                    confirmed_tasks += 1
+                    confirmed_counts.update(confirmed.get('categories') or [])
+    category_order = ('TRANSPORT_TIMEOUT', 'REAL_MISSING', 'EXPRESSION_LIMITATION',
+                      'SYMBOL_LIMITATION', 'CANDIDATE_INSUFFICIENCY')
     result['classification_summary'] = dict(
         primary=[dict(category=name, label=CATEGORY_LABELS[name], count=primary.get(name, 0))
-                 for name in ('TRANSPORT_TIMEOUT', 'REAL_MISSING', 'EXPRESSION_LIMITATION',
-                              'SYMBOL_LIMITATION', 'CANDIDATE_INSUFFICIENCY')],
+                 for name in category_order],
         multi_label=[dict(category=name, label=CATEGORY_LABELS[name], count=multilabel.get(name, 0))
-                     for name in ('TRANSPORT_TIMEOUT', 'REAL_MISSING', 'EXPRESSION_LIMITATION',
-                                  'SYMBOL_LIMITATION', 'CANDIDATE_INSUFFICIENCY')],
+                     for name in category_order],
+        claimed=[dict(category=name, label=CATEGORY_LABELS[name],
+                      count=claimed_counts.get(name, 0)) for name in category_order],
+        confirmed=[dict(category=name, label=CATEGORY_LABELS[name],
+                        count=confirmed_counts.get(name, 0)) for name in category_order],
+        claimed_tasks=claimed_tasks,
+        confirmed_tasks=confirmed_tasks,
+        separation_policy=('claimed = model gap prose signals; confirmed = trusted evidence/'
+                           'persisted runtime decision only; legacy primary/multi_label kept for compatibility'),
         classification_basis='persisted Store fields + structured keyword-presence signals; not an independent causal ablation',
     )
     b_unique = []

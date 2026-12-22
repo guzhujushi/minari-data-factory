@@ -12,6 +12,7 @@ from tempfile import TemporaryDirectory
 from jsonschema import Draft202012Validator
 
 from behavior_proto.primitive import CATALOG
+from data_factory import gap_compensation as gaps
 from data_factory import layered_harness as layered
 from data_factory.common.schema import SchemaError, canonical, digest
 from data_factory.common.storage import Store
@@ -1118,6 +1119,178 @@ class LayeredHarnessCases(unittest.TestCase):
         self.assertEqual(runtime_pass.trajectory.handoffs, [])
         for row in self.store.records('raw'):
             self.assertIs(row.get('training_eligible'), False)
+
+
+class EvidenceRoutingHarnessTests(unittest.TestCase):
+    """Work-order B: trusted Event gating for metadata/handoff/route_upward."""
+
+    def setUp(self):
+        self.temp = TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.store = Store(Path(self.temp.name) / 'store')
+
+    def _l1_projection(self):
+        return dict(node_id='node-1', task='Return the provided value', constraints=['no mutation'],
+                    context='public context')
+
+    def _l1_hole(self, description='缺少 binding 来源'):
+        return dict(
+            kind='l1_formal_goal_contract', target='node-1',
+            goal=dict(statement='Return the provided value unchanged'),
+            contract=dict(
+                inputs=[dict(name='value', type=dict(builtin='str'))],
+                output=dict(builtin='str'),
+                requires=[dict(predicate='value is a valid string')],
+                ensures=[dict(predicate='result equals value')],
+                effects=[],
+            ),
+            holes=[dict(id='H1', kind='implementation', description=description,
+                        question='please provide it', blocking=True)],
+        )
+
+    def _l1_ready(self):
+        return dict(
+            kind='l1_formal_goal_contract', target='node-1',
+            goal=dict(statement='Return the provided value unchanged'),
+            contract=dict(
+                inputs=[dict(name='value', type=dict(builtin='str'))],
+                output=dict(builtin='str'),
+                requires=[dict(predicate='value is a valid string')],
+                ensures=[dict(predicate='result equals value')],
+                effects=[],
+            ),
+            holes=[],
+        )
+
+    def test_resolve_l1_trusted_event_gates_upward_and_handoff(self):
+        producer = ScriptedDemoModel([self._l1_hole('缺少 binding 来源')])
+        runtime = layered.LayeredRuntime(
+            producer, store=self.store, run_id='evidence-run',
+            role_templates={role: role for role in layered.ROLE_IDS},
+            routing_mode='evidence')
+        l1 = runtime.invoke('L1', self._l1_projection(), trajectory_id='ev-1',
+                            invocation_id='ev-l1')
+        # Model-authored blocking hole is not a route by itself.
+        with self.assertRaises(PermissionError):
+            runtime.route_upward(l1, trajectory_id='ev-1')
+        with self.assertRaises(PermissionError):
+            runtime.handoff(l1, 'L2', local_projection=dict(
+                node_id='node-1', task='x', bcs=dict(function='demo', symbols=[])),
+                trajectory_id='ev-1')
+        forged = copy.deepcopy(l1)
+        forged['trusted_event_id'] = 'forged-by-model'
+        with self.assertRaises(PermissionError):
+            runtime.route_upward(forged, trajectory_id='ev-1')
+        routed_meta = copy.deepcopy(l1)
+        routed_meta['route'] = 'FETCH'
+        with self.assertRaises(PermissionError):
+            runtime.route_upward(routed_meta, trajectory_id='ev-1')
+
+        context = dict(
+            node_id='node-1', origin='node-1', projection=self._l1_projection(),
+            task_meta=dict(specified=True),
+            evidence_index=dict(
+                required_slots={'binding_source': dict(
+                    owner='project', critical=True, source='binding_source', snapshot='snap-1')},
+                slots={'binding_source': dict(present=False, searched=True)},
+                evidence_refs=['ev-binding'],
+                can_fetch=True,
+            ),
+        )
+        resolution = runtime.resolve_l1(l1['content'], context)
+        self.assertEqual(set(resolution), {'event', 'accepted_content_ref'})
+        event = resolution['event']
+        self.assertIsNone(resolution['accepted_content_ref'])
+        self.assertEqual((event['to'], event['category'], event['reason'], event['route']),
+                         ('L0', 'MISSING_FACT', 'bindingSource', 'FETCH'))
+
+        projection = runtime.route_upward(
+            l1, trajectory_id='ev-1', trusted_event=event)
+        self.assertEqual(projection['upstream']['from_role'], 'L1')
+        self.assertIn('bindingSource', projection['request'])
+        record = runtime.trajectory.handoffs[-1]
+        self.assertEqual(record['handoff_kind'], 'gap')
+        self.assertEqual(record['gap']['category'], 'MISSING_FACT')
+        self.assertEqual(record['gap']['needed_from'], 'L0')
+        self.assertIn('trusted_event', record)
+        self.assertFalse(record['training_eligible'])
+        self.assertTrue(any(row.get('kind') == 'layered-trusted-event'
+                            for row in self.store.records('raw')))
+
+        # A trusted NEXT Event accepts the content and allows L1 -> L2 handoff.
+        producer2 = ScriptedDemoModel([self._l1_ready()])
+        runtime2 = layered.LayeredRuntime(
+            producer2, store=self.store, run_id='evidence-ready',
+            role_templates={role: role for role in layered.ROLE_IDS},
+            routing_mode='evidence')
+        l1_ready = runtime2.invoke('L1', self._l1_projection(), trajectory_id='ev-ready',
+                                   invocation_id='ev-ready-l1')
+        ready = runtime2.resolve_l1(
+            l1_ready['content'],
+            dict(node_id='node-1', projection=self._l1_projection(),
+                 task_meta=dict(specified=True)))
+        self.assertEqual(ready['event']['reason'], 'ready')
+        self.assertTrue(ready['accepted_content_ref'])
+        l2_projection = runtime2.handoff(
+            l1_ready, 'L2',
+            local_projection=dict(node_id='node-1', task='Return value',
+                                  bcs=dict(function='demo', symbols=[])),
+            trajectory_id='ev-ready', trusted_event=ready['event'])
+        self.assertEqual(l2_projection['upstream']['from_role'], 'L1')
+        self.assertEqual(runtime2.trajectory.handoffs[-1]['handoff_kind'], 'forward')
+        self.assertFalse(runtime2.trajectory.handoffs[-1]['training_eligible'])
+
+    def test_evidence_mode_l1_overblocking_example_is_compensated_but_never_user_ask(self):
+        producer = ScriptedDemoModel([self._l1_hole('缺少 rows 示例')])
+        runtime = layered.LayeredRuntime(
+            producer, store=self.store, run_id='evidence-example',
+            role_templates={role: role for role in layered.ROLE_IDS},
+            routing_mode='evidence')
+        l1 = runtime.invoke('L1', self._l1_projection(), trajectory_id='ev-example',
+                            invocation_id='ev-example-l1')
+        context = dict(
+            node_id='node-1', projection=self._l1_projection(),
+            task_meta=dict(specified=True),
+            evidence_index=dict(
+                required_slots={'rows': dict(owner='L1', critical=True,
+                                             source='task', snapshot='snap-1')},
+                slots={'rows': dict(present=True, projected=True)},
+                evidence_refs=['ev-rows'],
+            ),
+        )
+        first = runtime.resolve_l1(l1['content'], context)
+        self.assertIsNone(first['event']['category'])
+        self.assertEqual(first['event']['reason'], 'exampleOnly')
+        self.assertNotEqual(first['event']['category'], gaps.GAP_MISSING_REQUIREMENT)
+        self.assertIsNone(first['accepted_content_ref'])
+        # The bounded correction asks the model to remove its own overblocking
+        # hole; the corrected L1 content is then accepted.  Runtime never erases
+        # the referenced hole from model output itself.
+        retry_context = dict(context, model_correction_attempted=True)
+        second = runtime.resolve_l1(self._l1_ready(), retry_context)
+        self.assertEqual(second['event']['reason'], 'ready')
+        self.assertTrue(second['accepted_content_ref'])
+        self.assertEqual(second['event']['category'], None)
+
+    def test_l0_read_only_tool_path_is_unchanged_in_evidence_mode(self):
+        tool_content = dict(kind='l0_tool_call', call_id='c1', tool='read_region',
+                            arguments=dict(path='src/demo.py', start_line=1, end_line=1))
+        producer = ScriptedDemoModel([tool_content])
+        runtime = layered.LayeredRuntime(
+            producer, store=self.store,
+            role_templates={role: role for role in layered.ROLE_IDS},
+            routing_mode='evidence',
+            repo={'src/demo.py': 'def helper(value):\n    return value\n'})
+        message = runtime.invoke('L0', dict(node_id='node-1', request='Read helper'),
+                                 trajectory_id='l0-ev', invocation_id='l0-tool')
+        self.assertEqual(message['content']['kind'], 'l0_tool_call')
+        observation = runtime.call_l0_tool(message)
+        self.assertEqual(observation['status'], 'OK')
+        self.assertEqual(observation['tool'], 'read_region')
+        self.assertTrue(observation['read_only'])
+        self.assertEqual(layered.L0_TOOL_NAMES,
+                         ('repo_overview', 'find_symbol', 'read_region',
+                          'find_references', 'ask_user'))
 
 
 if __name__ == '__main__':

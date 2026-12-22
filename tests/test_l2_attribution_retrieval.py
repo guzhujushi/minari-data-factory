@@ -487,6 +487,16 @@ class L2AttributionTests(unittest.TestCase):
             self.assertEqual(counts_c['transport_failures'], 1)
             self.assertEqual(result['arms']['B']['counts']['business_failures'], 1)
             self.assertEqual(result['arms']['B']['counts']['retries'], 1)
+            # claimed and confirmed are reported separately, never conflated.
+            summary = result['classification_summary']
+            self.assertIn('claimed', summary)
+            self.assertIn('confirmed', summary)
+            claimed_counts = {row['category']: row['count'] for row in summary['claimed']}
+            confirmed_counts = {row['category']: row['count'] for row in summary['confirmed']}
+            self.assertGreaterEqual(claimed_counts.get('EXPRESSION_LIMITATION', 0), 1)
+            self.assertEqual(confirmed_counts.get('TRANSPORT_TIMEOUT', 0), 1)
+            self.assertGreaterEqual(summary['claimed_tasks'], 1)
+            self.assertEqual(summary['claimed_tasks'] + 0 >= 1, True)
 
             c_tasks = {row['task_id']: row for row in result['arms']['C']['observed_tasks']}
             gap_row = c_tasks['ablation:gap_demo']
@@ -498,6 +508,9 @@ class L2AttributionTests(unittest.TestCase):
             self.assertEqual(gap_row['gap_summary']['category'], 'INFORMATION')
             self.assertEqual(gap_row['gap_summary']['needed_from'], 'L1')
             self.assertEqual(gap_row['gap_summary']['missing_count'], 2)
+            self.assertTrue(classification['claimed']['categories'])
+            self.assertFalse(classification['confirmed']['confirmed_by_runtime'])
+            self.assertEqual(classification['confirmed']['categories'], [])
             l2_projection = next(row for row in gap_row['trajectories']
                                  if row['role'] == 'L2')['projection']
             self.assertEqual(l2_projection['primitives'], [])
@@ -536,6 +549,27 @@ class L2AttributionTests(unittest.TestCase):
         self.assertIn('REAL_MISSING', real['categories'])
         self.assertEqual(real['primary_category'], 'REAL_MISSING')
         self.assertIn('L1_BLOCKING_HOLES_OBSERVED', real['evidence_codes'])
+        # A model blocking hole alone is a claim, not runtime confirmation.
+        self.assertFalse(real['confirmed']['confirmed_by_runtime'])
+        self.assertEqual(real['confirmed']['categories'], [])
+
+        trusted_l1 = {
+            'holes': [],
+            'evidence_index': {
+                'required_slots': {
+                    'exclusion_table': {'owner': 'project', 'critical': True,
+                                        'source': 'frozen_table', 'snapshot': 'snap-1'},
+                },
+                'slots': {'exclusion_table': {'present': False, 'searched': True}},
+                'evidence_refs': ['ev-exclusion'],
+                'can_fetch': True,
+            },
+        }
+        confirmed = classify_l2_gap(gap, projection=projection, l1=trusted_l1)
+        self.assertTrue(confirmed['confirmed']['confirmed_by_runtime'])
+        self.assertIn('REAL_MISSING', confirmed['confirmed']['categories'])
+        self.assertEqual(confirmed['confirmed']['event_category'], 'MISSING_FACT')
+        self.assertEqual(confirmed['confirmed']['event_route'], 'FETCH')
 
     def test_missing_store_is_reported_without_exception(self):
         with TemporaryDirectory() as directory:

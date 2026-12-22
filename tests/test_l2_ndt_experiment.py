@@ -19,6 +19,7 @@ from tempfile import TemporaryDirectory
 import httpx
 
 from data_factory import cp_minimal as cp
+from data_factory import gap_compensation as gaps
 from data_factory import l2_ablation as ablation
 from data_factory import l2_behavior_plan as bp
 from data_factory import l2_ndt_experiment as ndt
@@ -152,7 +153,17 @@ def _make_handler(options=None):
             state['rate_limited'] = True
             return httpx.Response(429, json={'error': 'rate limited'})
         if role_id == 'L1':
-            if node in set(opts.get('l1_gap_nodes') or []):
+            if node in set(opts.get('example_gap_nodes') or []):
+                seen = state.setdefault('l1_seen', {})
+                seen[node] = seen.get(node, 0) + 1
+                content = _tiny_l1(node)
+                if seen[node] % 2 == 1:
+                    content['holes'] = [{
+                        'id': 'H1', 'kind': 'implementation',
+                        'description': '缺少 rows 示例', 'question': '请提供 rows 示例',
+                        'blocking': True,
+                    }]
+            elif node in set(opts.get('l1_gap_nodes') or []):
                 content = {
                     'kind': 'l1_formal_goal_contract', 'target': node,
                     'goal': {'hole': 'H1'}, 'contract': {'hole': 'H1'},
@@ -587,6 +598,51 @@ class NDTExperimentOfflineTests(unittest.TestCase):
             self.assertNotIn('test-deepseek-key', canonical(summary))
 
 
+    def test_evidence_mode_shared_l1_only_compensates_once_for_nd_t_reuse(self):
+        tasks = [_tiny_task('probe-a'), _tiny_task('probe-b')]
+        index = {
+            'required_slots': {
+                'rows': {'owner': 'L1', 'critical': True, 'source': 'task',
+                         'snapshot': 'ndt-snap'},
+            },
+            'slots': {'rows': {'present': True, 'projected': True}},
+            'evidence_refs': ['ev-ndt-rows'],
+        }
+        with TemporaryDirectory() as tmp:
+            summary, state = _run(
+                tasks, tmp=tmp,
+                handler_options={'example_gap_nodes': ['probe-a', 'probe-b']},
+                routing_mode='evidence',
+                evidence_index={task['id']: index for task in tasks},
+            )
+            self.assertEqual(summary['status'], 'COMPLETED')
+            self.assertEqual(summary['routing_policy']['mode'], 'evidence')
+            self.assertTrue(summary['routing_policy']['evidence_gate'])
+            self.assertIs(summary['training_eligible'], False)
+            # Each task runs shared L1 once + one shared compensation; N/D/T
+            # reuse it and do not trigger three separate retries.
+            for node in ('probe-a', 'probe-b'):
+                l1_calls = [call for call in state['calls']
+                            if call['role'] == 'L1' and call['node'] == node]
+                self.assertEqual(len(l1_calls), 2)
+            for group in ('N', 'D', 'T'):
+                metrics = summary['groups'][group]['metrics']['first_pass']
+                self.assertEqual(metrics['tasks_passed'], 2)
+                self.assertEqual(metrics['assertions_passed'], 4)
+            shared = Store(Path(tmp) / 'shared-L1')
+            decisions = [row for row in shared.records('raw')
+                         if row.get('kind') == gaps.DECISION_KIND
+                         and row.get('event_id')]
+            self.assertEqual(sum(1 for row in decisions if row.get('compensation_applied')), 2)
+            self.assertTrue(any(row.get('event', {}).get('reason') == 'exampleOnly'
+                                for row in decisions))
+            dumped = canonical(shared.records('raw'))
+            for task in tasks:
+                for case in task['hidden_cases']:
+                    self.assertNotIn(case['name'], dumped)
+            self.assertNotIn('expected_return', dumped)
+
+
 # ---------------------------------------------------------------------------
 # 工单 A 先修 CP：来源错配隔离 / verify_source / source sidecar 回归
 #
@@ -725,6 +781,8 @@ def _build_minimal_cp_repo(root, *, crlf=False):
         cwd=str(root), check=True, capture_output=True, text=True).stdout.strip()
     assert re.fullmatch(r'[0-9a-f]{40}', commit)
     return commit
+
+
 
 
 class NDTSourceSidecarCPTests(unittest.TestCase):

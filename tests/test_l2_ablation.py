@@ -283,9 +283,10 @@ class FakeClock:
 class Script:
     def __init__(self, *, l1_gaps=(), l2_gaps=(), l3_gaps=(), invalid=(), wrong_l3=(),
                  env_fail=(), missing_usage_once=False, first_429=False,
-                 always_500_nodes=(),
+                 always_500_nodes=(), example_gap_nodes=(),
                  repair_wrong_l3=False, clock=None):
         self.l1_gaps = set(l1_gaps)
+        self.example_gap_nodes = set(example_gap_nodes)
         self.l2_gaps = set(l2_gaps)
         self.l3_gaps = set(l3_gaps)
         if isinstance(invalid, dict):
@@ -349,6 +350,15 @@ class Script:
             if role == 'L2':
                 return model_reply(dict(_l2_valid(projection), target='wrong-node'), model)
             return model_reply(dict(_l3_valid(projection), target='wrong-node'), model)
+        if node in self.example_gap_nodes and role == 'L1':
+            self._example_seen = getattr(self, '_example_seen', {})
+            self._example_seen[node] = self._example_seen.get(node, 0) + 1
+            if self._example_seen[node] % 2 == 1:
+                gap = _l1_gap(projection)
+                gap['holes'][0]['description'] = '缺少 rows 示例'
+                gap['holes'][0]['question'] = '请提供 rows 示例'
+                return model_reply(gap, model)
+            return model_reply(_l1_valid(projection), model)
         if node in self.l1_gaps and role == 'L1':
             return model_reply(_l1_gap(projection), model)
         if node in self.l2_gaps and role == 'L2':
@@ -374,7 +384,7 @@ class L2AblationTests(unittest.TestCase):
     def _run(self, script, *, limit=60, max_retries=0, min_interval=0.0, clock=None,
              sleep=None, allow_synthetic=True, tasks_override=None, store_root=None,
              rate_backoff=0.0, transport_backoff=0.0, retrieval_top_n=10,
-             retrieval_max_chars=32000):
+             retrieval_max_chars=32000, routing_mode='legacy', evidence_index=None):
         transport = httpx.MockTransport(script.handler)
         kwargs = dict(
             environ=TEST_ENV, transport=transport,
@@ -388,6 +398,7 @@ class L2AblationTests(unittest.TestCase):
             tasks_override=tasks_override,
             retrieval_top_n=retrieval_top_n,
             retrieval_max_chars=retrieval_max_chars,
+            routing_mode=routing_mode, evidence_index=evidence_index,
         )
         if clock is not None:
             kwargs['clock'] = clock.clock
@@ -796,6 +807,51 @@ class L2AblationTests(unittest.TestCase):
         self.assertEqual(blocked['env']['missing'],
                          ['UNIVERSITY_API_KEY', 'UNIVERSITY_BASE_URL'])
         self.assertIn('BLOCKED', ablation.render_report(blocked))
+
+
+    def test_evidence_routing_new_mode_uses_resolve_l1_and_compensates_once_per_arm(self):
+        task = TASKS['ablation:canonical_csv_row']
+        index = {
+            'required_slots': {
+                'rows': {'owner': 'L1', 'critical': True, 'source': 'task',
+                         'snapshot': 'ablation-snap'},
+            },
+            'slots': {'rows': {'present': True, 'projected': True}},
+            'evidence_refs': ['ev-ablation-rows'],
+        }
+        script = Script(example_gap_nodes={task['id']})
+        result = self._run(
+            script, tasks_override=[task], routing_mode='evidence',
+            evidence_index={task['id']: index},
+        )
+        self.assertEqual(result['status'], 'COMPLETED')
+        self.assertEqual(result['routing_policy']['mode'], 'evidence')
+        self.assertTrue(result['routing_policy']['evidence_gate'])
+        self.assertFalse(result['routing_policy']['scoring_truth_in_decisions'])
+        self.assertIs(result['training_eligible'], False)
+        # B and C each resolve L1 once, compensate exactly once, then continue.
+        for arm in ('B', 'C'):
+            self.assertEqual(result['arms'][arm]['metrics']['first_pass']['business_passed'], 1)
+            self.assertEqual(result['arms'][arm]['tasks'][0]['state'], 'COMPLETED')
+        l1_calls = [call for call in script.calls if call['role'] == 'L1']
+        self.assertEqual(len(l1_calls), 4)  # B: 2, C: 2
+        for arm in ('B', 'C'):
+            ledger = TraceLedger(Store(self.root / 'stores' / arm))
+            calls = ledger.completed_calls(result['arms'][arm]['run_id'])
+            self.assertEqual(sum(1 for row in calls
+                                 if row.get('layer') == 'L1'
+                                 and row.get('call_kind') == 'compensation'), 1)
+        resolved = [row for row in Store(self.root / 'stores' / 'B').records('raw')
+                    if row.get('kind') == 'layered-l1-resolution']
+        self.assertTrue(resolved)
+        for row in resolved:
+            self.assertEqual(row['event']['category'], None)
+            self.assertIn(row['event']['reason'], {'exampleOnly', 'ready'})
+            dumped = canonical(row)
+            for hidden in task['hidden_cases']:
+                self.assertNotIn(hidden['name'], dumped)
+            self.assertNotIn('expected_return', dumped)
+            self.assertIs(row['training_eligible'], False)
 
 
 if __name__ == '__main__':

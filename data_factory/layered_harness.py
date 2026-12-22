@@ -56,6 +56,7 @@ from .l3_plan_handoff import (
     plan_handoff_report,
     validate_plan_fidelity,
 )
+from . import gap_compensation as gaps
 from .teacher_tools import public
 from .repair_teacher import is_repairable_failure
 from .repair_wiring import RepairBridge, failure_for_repair
@@ -1538,7 +1539,36 @@ def _trajectory_error(error):
                     reason='sensitive or private diagnostic withheld', error_type=type(error).__name__)
 
 
-def _handoff_gap_metadata(from_role, content):
+def _handoff_gap_metadata(from_role, content, *, trusted_event=None, require_event=False):
+    """Return handoff gap metadata.
+
+    In evidence-routing mode the Runtime supplies a validated trusted Event;
+    model-authored holes or gap prose never establish a gap by themselves.
+    The legacy hole heuristic remains only when ``require_event`` is False.
+    """
+    if trusted_event is not None:
+        event = gaps._decision_event(trusted_event)
+        ready = (event.get('route') == 'NEXT' and event.get('category') is None
+                 and event.get('blocked') is False
+                 and event.get('reason') in {'ready', 'boundedGap', 'readyForVerification'})
+        if ready:
+            return None
+        return dict(
+            status='BLOCKED' if event.get('blocked') else 'EVENT',
+            category=event.get('category') or 'MODEL_CORRECTION',
+            description=event.get('reason'),
+            missing=[],
+            needed_from=event.get('to'),
+            route=event.get('route'),
+            blocked=event.get('blocked'),
+            event_origin=event.get('origin'),
+            event_node=event.get('node'),
+            event_resume=event.get('resume'),
+        )
+    if require_event:
+        # No trusted Event means no routing decision, even if model content
+        # happens to contain blocking holes or l2_need_context/l3_need_context.
+        return None
     if from_role in ('L2', 'L3') and is_gap_output(from_role, content):
         gap = content['gap']
         return dict(
@@ -1667,10 +1697,13 @@ class LayeredTrajectory:
             self.records.append(copy.deepcopy(entry))
         return copy.deepcopy(entry)
 
-    def record_handoff(self, *, trajectory_id, from_role, to_role, message, node_id):
+    def record_handoff(self, *, trajectory_id, from_role, to_role, message, node_id,
+                       trusted_event=None, require_event=False, event_id=None):
         profile = role_definition(from_role)
         direction = 'upward' if (from_role, to_role) in UPWARD_HANDOFFS else 'downward'
-        gap = _handoff_gap_metadata(from_role, message.get('content'))
+        gap = _handoff_gap_metadata(
+            from_role, message.get('content'), trusted_event=trusted_event,
+            require_event=require_event)
         entry = dict(
             version=LAYERED_VERSION, kind='layered-handoff',
             trajectory_id=trajectory_id, from_role=from_role, to_role=to_role,
@@ -1682,6 +1715,10 @@ class LayeredTrajectory:
         )
         if gap is not None:
             entry['gap'] = gap
+        if trusted_event is not None:
+            entry['trusted_event'] = copy.deepcopy(gaps._decision_event(trusted_event))
+            entry['event_id'] = event_id or gaps.event_identity(
+                trusted_event, run_id=message.get('run_id'), node_id=node_id)
         public(entry)
         record_id = 'layered-handoff:' + digest([trajectory_id, from_role, to_role, entry['message_digest']])
         if self._persist_and_index(record_id, entry):
@@ -1822,7 +1859,7 @@ class StatelessRoleInvoker:
         effective_run_id = run_id if run_id is not None else self.run_id
         effective_task_id = task_id if task_id is not None else node_id
         self.last_call_reused = False
-        ledger_active = bool(effective_run_id and effective_task_id and self.ledger and call_kind == 'original')
+        ledger_active = bool(effective_run_id and effective_task_id and self.ledger and call_kind in {'original', 'compensation'})
         call_key = None
         cached_call = None
         if ledger_active:
@@ -2648,24 +2685,254 @@ class L3PatchVerifier:
 
 
 class LayeredRuntime:
-    """Offline coordinator: stateless invocations + bidirectional structured handoffs."""
+    """Offline coordinator: stateless invocations + bidirectional structured handoffs.
+
+    ``routing_mode='legacy'`` preserves historical experiment behavior.  In
+    ``routing_mode='evidence'`` upward handoffs and gap metadata are driven by
+    trusted Runtime Events (``resolve_l1`` / ``resolve_gap``), never by
+    model-authored blocking holes or gap prose.  L0 read-only tool calls remain
+    on their original path in both modes.
+    """
 
     def __init__(self, producer, *, store=None, store_path=None, run_id=None,
                  template_dir=None, role_templates=None, limits=None, repo=None,
-                 repair_adapter=None, ledger=None):
+                 repair_adapter=None, ledger=None, routing_mode='legacy',
+                 evidence_routing=None):
         self.limits = resolve_limits(limits)
         if store is None and store_path is not None:
             store = Store(store_path)
         self.store = store
         self.run_id = run_id
+        self.routing_mode = gaps.normalize_routing_mode(
+            routing_mode, evidence_routing=evidence_routing)
         self.ledger = ledger if ledger is not None else (TraceLedger(store) if store is not None else None)
         self.trajectory = LayeredTrajectory(store)
         self.l0_tools = L0ReadOnlyTools(repo, limits=self.limits)
+        self.trusted_events = {}
+        self._load_trusted_events()
         self.invoker = StatelessRoleInvoker(producer, template_dir=template_dir,
                                             role_templates=role_templates,
                                             limits=self.limits, trajectory=self.trajectory,
                                             repair_adapter=repair_adapter, store=store,
                                             run_id=run_id, ledger=self.ledger)
+
+    def _artifact_ref(self, content):
+        if self.store is not None:
+            try:
+                return self.store.artifact(content)
+            except Exception:
+                pass
+        return digest(content)
+
+    def _load_trusted_events(self):
+        if self.store is None:
+            return
+        try:
+            for row in self.store.records('raw'):
+                if (isinstance(row, dict) and row.get('kind') == 'layered-trusted-event'
+                        and isinstance(row.get('event_id'), str)
+                        and isinstance(row.get('event'), dict)):
+                    self.trusted_events[row['event_id']] = copy.deepcopy(row)
+        except Exception:
+            pass
+
+    def register_trusted_event(self, event, content=None, *, event_id=None, context=None):
+        """Register a Runtime-authored Event; return its idempotency key."""
+        validated = gaps._decision_event(event)
+        context = context if isinstance(context, dict) else {}
+        node_id = context.get('node_id') or validated.get('node')
+        effective_id = event_id or gaps.event_identity(
+            validated, run_id=self.run_id, node_id=node_id)
+        content_digest = digest(content) if isinstance(content, dict) else None
+        record = dict(
+            kind='layered-trusted-event', event_id=effective_id,
+            event=validated, content_digest=content_digest,
+            run_id=self.run_id, node_id=node_id, training_eligible=False,
+        )
+        public(record)
+        if self.store is not None:
+            record_id = 'layered-trusted-event:' + effective_id
+            try:
+                self.store.append('raw', record_id, record)
+            except Exception:
+                pass
+        self.trusted_events[effective_id] = copy.deepcopy(record)
+        return effective_id
+
+    def _event_for_message(self, message, trusted_event=None, to_role=None):
+        """Validate a trusted Event against one Runtime message.
+
+        An Event passed explicitly by Runtime (not by model output) is accepted
+        after structural/content checks and registered.  An Event looked up via
+        ``trusted_event_id`` must already be in the trusted registry.  Model
+        content never creates routing by itself.
+        """
+        if not isinstance(message, dict):
+            return None, None
+        content = message.get('content')
+        content_digest = digest(content) if content is not None else None
+        role = message.get('role')
+        message_node = message.get('node_id')
+        if trusted_event is not None:
+            validated = gaps._decision_event(trusted_event)
+            if message_node and validated.get('origin') != message_node:
+                raise PermissionError('trusted Event origin does not match message node')
+            if to_role is not None and validated.get('to') not in {to_role, 'Runtime'}:
+                raise PermissionError('trusted Event target differs from handoff target')
+            for existing_id, row in self.trusted_events.items():
+                if row.get('event') != validated:
+                    continue
+                recorded_content = row.get('content_digest')
+                if recorded_content is None or content_digest is None or recorded_content == content_digest:
+                    return copy.deepcopy(validated), existing_id
+                raise PermissionError('trusted Event content digest does not match this message')
+            event_id = self.register_trusted_event(
+                validated, content, context={'node_id': message.get('node_id')})
+            return copy.deepcopy(validated), event_id
+        trusted_id = message.get('trusted_event_id')
+        if trusted_id is not None:
+            row = self.trusted_events.get(trusted_id)
+            if not isinstance(row, dict):
+                raise PermissionError('trusted_event_id is not registered by Runtime')
+            validated = gaps._decision_event(row.get('event'))
+            recorded_content = row.get('content_digest')
+            if recorded_content is not None and content_digest is not None and recorded_content != content_digest:
+                raise PermissionError('trusted_event_id does not match message content digest')
+            if message_node and validated.get('origin') != message_node:
+                raise PermissionError('trusted Event origin does not match message node')
+            if to_role is not None and validated.get('to') not in {to_role, 'Runtime'}:
+                raise PermissionError('trusted Event target differs from handoff target')
+            return validated, trusted_id
+        if content_digest is not None:
+            matches = []
+            for event_id, row in self.trusted_events.items():
+                validated = row.get('event') if isinstance(row.get('event'), dict) else {}
+                if row.get('content_digest') != content_digest:
+                    continue
+                if message_node and validated.get('origin') != message_node:
+                    continue
+                if to_role is not None and validated.get('to') not in {to_role, 'Runtime'}:
+                    continue
+                matches.append((event_id, validated))
+            if len(matches) == 1:
+                return copy.deepcopy(matches[0][1]), matches[0][0]
+        if any(key in message for key in ('event', 'route', 'routing', 'routing_event')):
+            raise PermissionError('untrusted model-supplied routing metadata is rejected')
+        return None, None
+
+    def resolve_l1(self, content: dict, context: dict) -> dict:
+        """Resolve one L1 output into a trusted Event and accepted content ref.
+
+        Returns exactly ``{event, accepted_content_ref}``.  A paused/blocking
+        Event or a model-correction Event yields ``accepted_content_ref=None``;
+        only an accepted NEXT Event produces an artifact reference.  The
+        resolver reads only public context fields and never scoring truth.
+        """
+        if not isinstance(content, dict):
+            raise TypeError('resolve_l1 content must be an object')
+        if not isinstance(context, dict):
+            raise TypeError('resolve_l1 context must be an object')
+        return self._resolve_content('L1', content, context)
+
+    def resolve_gap(self, role_id: str, content: dict, context: dict) -> dict:
+        """Resolve an L2/L3 gap output (or a ready layer output) to a trusted Event."""
+        if role_id not in ('L2', 'L3'):
+            raise ValueError('resolve_gap supports L2 or L3')
+        if not isinstance(content, dict):
+            raise TypeError('resolve_gap content must be an object')
+        if not isinstance(context, dict):
+            raise TypeError('resolve_gap context must be an object')
+        return self._resolve_content(role_id, content, context)
+
+    def _resolve_content(self, role_id, content, context):
+        projection = context.get('projection') if isinstance(context.get('projection'), dict) else {}
+        raw_meta = context.get('task_meta') if isinstance(context.get('task_meta'), dict) else context
+        allowed_meta = {
+            'specified', 'requirement_complete', 'requirement_incomplete',
+            'missing_facts', 'missing_requirements', 'required_external_symbols',
+            'required_slots', 'evidence_refs', 'rules', 'conflicts',
+            'verification_required', 'verification_obligations',
+            'verification_obligations_unmet', 'tool_required', 'tool_available',
+            'tool_authorized', 'can_fetch', 'authorized', 'permission_denied',
+            'project_authority_available', 'authority_available',
+            'different_choices_change_output', 'choices_change_output',
+            'mapping_out_of_domain', 'out_of_domain', 'local_implementation_allowed',
+            'business_slot', 'business_decision', 'contract_conflict', 'contract_mismatch',
+        }
+        task_meta = {key: copy.deepcopy(raw_meta[key]) for key in allowed_meta if key in raw_meta}
+        for key in allowed_meta:
+            if key not in task_meta and key in context:
+                task_meta[key] = copy.deepcopy(context[key])
+        evidence_index = context.get('evidence_index')
+        if not isinstance(evidence_index, dict):
+            evidence_index = None
+        verification = context.get('verification') if isinstance(context.get('verification'), dict) else None
+        l1_content = content if role_id == 'L1' else context.get('l1_content')
+        evidence = gaps.gather_runtime_evidence(
+            role_id=role_id, projection=projection, l1_content=l1_content,
+            task_meta=task_meta, verification=verification,
+            runtime_error=context.get('runtime_error'),
+            retry_evidence=context.get('retry_evidence'),
+            evidence_index=evidence_index,
+        )
+        claim = context.get('claim')
+        if isinstance(claim, dict):
+            claim = copy.deepcopy(claim)
+            if not claim.get('target') and not claim.get('node'):
+                claim['target'] = content.get('target') or context.get('node_id')
+        if claim is None:
+            if role_id == 'L1':
+                blocking = [row for row in content.get('holes', [])
+                            if isinstance(row, dict) and row.get('blocking') is True]
+                if blocking:
+                    descriptions = []
+                    for row in blocking:
+                        parts = [row.get('description'), row.get('question')]
+                        text_value = ' '.join(str(part) for part in parts if isinstance(part, str) and part.strip())
+                        descriptions.append(text_value or row.get('id') or 'missing')
+                    claim = dict(target=content.get('target') or context.get('node_id'),
+                                 category='CONTRACT',
+                                 description='; '.join(descriptions), missing=descriptions,
+                                 needed_from='L0')
+                else:
+                    claim = dict(target=content.get('target'), description='ready')
+            else:
+                claim = content
+        event = gaps.decide_gap(evidence, claim)
+        node_id = context.get('node_id') or event.get('node')
+        event_id = context.get('event_id') or gaps.event_identity(
+            event, run_id=self.run_id, node_id=node_id)
+        kind = 'layered-l1-resolution' if role_id == 'L1' else 'layered-gap-resolution'
+        resolution_id = kind + ':' + digest([self.run_id, node_id, event_id, digest(content)])
+        if self.store is not None:
+            try:
+                existing = self.store.get('raw', resolution_id)
+                if isinstance(existing, dict) and isinstance(existing.get('event'), dict):
+                    return dict(event=copy.deepcopy(existing['event']),
+                                accepted_content_ref=existing.get('accepted_content_ref'))
+            except Exception:
+                pass
+        accepted_ref = None
+        if (event.get('route') == 'NEXT' and event.get('category') is None
+                and event.get('blocked') is False
+                and event.get('reason') in {'ready', 'boundedGap', 'readyForVerification'}):
+            accepted_ref = self._artifact_ref(content)
+        self.register_trusted_event(event, content, event_id=event_id,
+                                    context={'node_id': node_id})
+        record = dict(
+            kind=kind, event_id=event_id, event=copy.deepcopy(event),
+            accepted_content_ref=accepted_ref, node_id=node_id,
+            origin=event.get('origin'), role_id=role_id,
+            content_digest=digest(content), run_id=self.run_id,
+            routing_mode=self.routing_mode, training_eligible=False,
+        )
+        public(record)
+        if self.store is not None:
+            try:
+                self.store.append('raw', resolution_id, record)
+            except Exception:
+                pass
+        return dict(event=copy.deepcopy(event), accepted_content_ref=accepted_ref)
 
     def invoke(self, role_id, projection, *, trajectory_id=None, invocation_id=None,
                run_id=None, task_id=None, attempt=1, call_kind='original',
@@ -2703,7 +2970,8 @@ class LayeredRuntime:
             occurrence_id=effective_trajectory or message.get('invocation_id') or 'behavior-plan',
             visible=visible, failure_ids=failure_ids, trajectory_id=effective_trajectory)
 
-    def handoff(self, message, to_role, *, local_projection, trajectory_id=None):
+    def handoff(self, message, to_role, *, local_projection, trajectory_id=None,
+                trusted_event=None):
         if not isinstance(message, dict) or message.get('kind') != 'layered_role_message':
             raise ValueError('Runtime handoff requires a layered_role_message envelope')
         origin = message.get('role')
@@ -2715,18 +2983,38 @@ class LayeredRuntime:
             raise PermissionError('role handoff is not allowed: ' + str(origin) + ' -> ' + str(to_role))
         content = validate_role_output(origin, message.get('content'), limits=self.limits)
         direction = 'upward' if (origin, to_role) in UPWARD_HANDOFFS else 'downward'
+        evidence_mode = self.routing_mode == gaps.ROUTING_MODE_EVIDENCE
+        event = None
+        event_id = None
+        if evidence_mode or trusted_event is not None:
+            event, event_id = self._event_for_message(message, trusted_event, to_role=to_role)
         if direction == 'downward':
             if origin == 'L0' and content.get('kind') != 'l0_handoff':
                 raise ValueError('L0 interaction/tool outputs are terminal; only l0_handoff may enter L1')
             if origin in ('L2', 'L3') and is_gap_output(origin, content):
                 raise ValueError('an information gap must be routed upward, not forced into the next professional layer')
+            if evidence_mode and origin == 'L1' and to_role == 'L2' and any(
+                    row.get('blocking') is True for row in content.get('holes', [])):
+                if (event is None or event.get('route') != 'NEXT' or event.get('blocked')
+                        or event.get('category') is not None or event.get('to') != 'L2'):
+                    raise PermissionError(
+                        'L1 blocking holes require an accepted trusted Event before handoff to L2')
         else:
             if origin == 'L3' and content.get('kind') != 'l3_need_context':
                 raise ValueError('L3 upward handoff requires l3_need_context')
             if origin == 'L2' and content.get('kind') != 'l2_need_context':
                 raise ValueError('L2 upward handoff requires l2_need_context')
-            if origin == 'L1' and not any(row.get('blocking') is True for row in content.get('holes', [])):
-                raise ValueError('L1 upward handoff requires at least one blocking hole for external information')
+            if evidence_mode:
+                if event is None:
+                    raise PermissionError('upward handoff requires a trusted Runtime Event')
+                if event.get('to') != to_role:
+                    raise PermissionError('trusted Event target differs from upward handoff target')
+                if (event.get('route') == 'NEXT' and event.get('category') is None
+                        and not event.get('blocked')):
+                    raise ValueError('a ready Event cannot be handed off upward')
+            else:
+                if origin == 'L1' and not any(row.get('blocking') is True for row in content.get('holes', [])):
+                    raise ValueError('L1 upward handoff requires at least one blocking hole for external information')
         if not isinstance(local_projection, dict):
             raise ValueError('local_projection must be an object')
         forbidden = {'upstream', 'history', 'messages', 'conversation', 'conversation_history',
@@ -2741,36 +3029,65 @@ class LayeredRuntime:
         projection['upstream'] = dict(from_role=origin, message=copy.deepcopy(content))
         validate_role_projection(to_role, projection, limits=self.limits)
         trajectory_id = trajectory_id or message.get('trajectory_id') or ('trajectory-' + uuid.uuid4().hex)
-        self.trajectory.record_handoff(trajectory_id=trajectory_id, from_role=origin, to_role=to_role,
-                                       message=message, node_id=projection['node_id'])
+        self.trajectory.record_handoff(
+            trajectory_id=trajectory_id, from_role=origin, to_role=to_role,
+            message=message, node_id=projection['node_id'],
+            trusted_event=event, require_event=evidence_mode, event_id=event_id)
         return projection
 
-    def _default_upward_projection(self, message, to_role):
+    def _default_upward_projection(self, message, to_role, *, trusted_event=None):
         origin, content = message['role'], message['content']
         target = content.get('target') or message.get('node_id')
         if not isinstance(target, str) or not target:
             raise ValueError('upward message lacks a node target')
-        gap = _handoff_gap_metadata(origin, content) or {}
-        description = _sanitized_reason(gap.get('description') or 'upstream feedback requires revision', self.limits)
+        gap = _handoff_gap_metadata(
+            origin, content, trusted_event=trusted_event,
+            require_event=self.routing_mode == gaps.ROUTING_MODE_EVIDENCE) or {}
+        description = _sanitized_reason(
+            gap.get('description') or 'upstream feedback requires revision', self.limits)
         if to_role == 'L0':
+            event_text = (gap.get('route') + ':' + str(gap.get('category') or 'EVENT')
+                          if gap.get('route') else 'resolve upstream L1 blocking information only')
             return dict(node_id=target, request=description,
-                        constraints=['read-only', 'resolve upstream L1 blocking information only'])
+                        constraints=['read-only', 'upstream trusted event: ' + event_text][:2])
         if to_role == 'L1':
             return dict(node_id=target, task=description, context=description)
         if to_role in ('L2', 'L3'):
             return dict(node_id=target, task=description)
         raise ValueError('unsupported upward target: ' + str(to_role))
 
-    def route_upward(self, message, *, local_projection=None, trajectory_id=None, feedback=None):
-        """Route a validated L1/L2/L3 gap message one layer upward and record it."""
+    def route_upward(self, message, *, local_projection=None, trajectory_id=None,
+                     feedback=None, trusted_event=None):
+        """Route a validated L1/L2/L3 gap message one layer upward and record it.
+
+        In evidence mode the route must be justified by a trusted Runtime Event
+        registered by ``resolve_l1``/``resolve_gap`` (or explicitly passed by
+        Runtime).  Model-authored gap prose/blocking holes cannot choose a route.
+        """
         if not isinstance(message, dict) or message.get('kind') != 'layered_role_message':
             raise ValueError('upward routing requires a layered_role_message envelope')
         origin = message.get('role')
         if origin not in UPWARD_TARGETS:
             raise PermissionError('only L1, L2 or L3 may route a gap upward: ' + str(origin))
         to_role = UPWARD_TARGETS[origin]
+        evidence_mode = self.routing_mode == gaps.ROUTING_MODE_EVIDENCE
+        event = None
+        if evidence_mode or trusted_event is not None:
+            if evidence_mode and any(key in message for key in (
+                    'event', 'route', 'routing', 'routing_event')) and not message.get('trusted_event_id'):
+                raise PermissionError('untrusted model-supplied routing metadata is rejected')
+            event, _ = self._event_for_message(message, trusted_event, to_role=to_role)
+            if evidence_mode:
+                if event is None:
+                    raise PermissionError('upward routing requires a trusted Runtime Event')
+                if event.get('to') != to_role:
+                    raise PermissionError('trusted Event target differs from upward layer')
+                if (event.get('route') == 'NEXT' and event.get('category') is None
+                        and not event.get('blocked')):
+                    raise ValueError('a ready Event cannot be routed upward')
         if local_projection is None:
-            local_projection = self._default_upward_projection(message, to_role)
+            local_projection = self._default_upward_projection(
+                message, to_role, trusted_event=event)
         else:
             if not isinstance(local_projection, dict):
                 raise ValueError('local_projection must be an object')
@@ -2790,7 +3107,9 @@ class LayeredRuntime:
             if len(existing) > self.limits['max_array_items']:
                 raise LayeredSchemaError(to_role, 'feedback exceeds max_array_items')
             local_projection['feedback'] = existing
-        return self.handoff(message, to_role, local_projection=local_projection, trajectory_id=trajectory_id)
+        return self.handoff(
+            message, to_role, local_projection=local_projection,
+            trajectory_id=trajectory_id, trusted_event=event)
 
     def call_l0_tool(self, message):
         if not isinstance(message, dict) or message.get('role') != 'L0':
@@ -2832,16 +3151,29 @@ class LayeredRuntime:
         upward = verification.get('upward_message')
         if not isinstance(upward, dict):
             raise ValueError('failed L3 verification lacks an upward gap message')
+        target = verification.get('target') or upward.get('node_id')
+        if not isinstance(target, str) or not target:
+            raise ValueError('verification result lacks a node target')
         if local_projection is None:
-            target = verification.get('target') or upward.get('node_id')
-            if not isinstance(target, str) or not target:
-                raise ValueError('verification result lacks a node target')
             local_projection = dict(node_id=target,
                                     task='Resolve L3 verification gap: ' + verification.get('reason', 'unspecified'))
+        trusted_event = None
+        if self.routing_mode == gaps.ROUTING_MODE_EVIDENCE:
+            stage = verification.get('stage') or 'verification'
+            reason = 'contractMismatch' if stage in {'patch-match', 'snapshot-match'} else 'counterexample'
+            trusted_event = gaps._make_event(
+                origin='L3', node=target, resume=target, to='L2',
+                category=gaps.GAP_VERIFICATION_GAP, reason=reason,
+                blocked=True,
+                refs=[verification.get('patch_digest') or ('verification_' + digest(verification)[:16]),
+                      'verification_' + str(verification.get('status') or 'FAIL').lower()],
+                rules=[], route='REPLAN')
+            self.register_trusted_event(trusted_event, upward.get('content'),
+                                        context={'node_id': target})
         return self.route_upward(
             upward, local_projection=local_projection,
             trajectory_id=trajectory_id or verification.get('trajectory_id'),
-            feedback=verification.get('feedback') or [])
+            feedback=verification.get('feedback') or [], trusted_event=trusted_event)
 
     def verify_and_return_l3(self, message, snapshot, *, test_runner=None, base_hash=None,
                              projection=None, local_projection=None, trajectory_id=None,
@@ -2918,3 +3250,8 @@ class LayeredRuntime:
                     continue
                 consumption = row
         return plan_handoff_report(handoff, consumption)
+
+
+# The architecture documents call this coordinator "Runtime"; keep one obvious
+# alias while preserving the historical LayeredRuntime class name.
+Runtime = LayeredRuntime

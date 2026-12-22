@@ -847,7 +847,8 @@ def _attach_cost_metrics(result, ledger, producer, run_id, *, l1_reuse=None, sha
 
 def _base_terminal(task, group, state, detail, *, first_pass, post_repair, repair_events=None,
                    l2_summary=None, l3_summary=None, compensation_summary=None,
-                   failure_category=None, failure_route=None, counts_as_reasoning_error=None):
+                   failure_category=None, failure_route=None, counts_as_reasoning_error=None,
+                   gap_event=None):
     result = dict(
         id=task['id'], task_id=task['id'], group=group, function=task['function'],
         path=task['path'], state=state, detail=detail,
@@ -864,6 +865,8 @@ def _base_terminal(task, group, state, detail, *, first_pass, post_repair, repai
         result['failure_route'] = failure_route
     if counts_as_reasoning_error is not None:
         result['counts_as_reasoning_error'] = bool(counts_as_reasoning_error)
+    if gap_event is not None:
+        result['trusted_event'] = copy.deepcopy(gap_event)
     return result
 
 
@@ -938,7 +941,26 @@ def _finish_infra_or_error(task, group, role_id, invoked, *, first_pass, post_re
 
 
 def _record_gap_decision(controller, gap_message, *, role_id, projection, l1_content, task,
-                         verification=None, runtime_error=None):
+                         verification=None, runtime_error=None, runtime=None,
+                         routing_mode=gaps.ROUTING_MODE_LEGACY, evidence_index=None):
+    if routing_mode == gaps.ROUTING_MODE_EVIDENCE and runtime is not None:
+        context = gaps.l1_resolution_context(
+            task, projection, evidence_index=(evidence_index if isinstance(evidence_index, dict)
+                                              else gaps.evidence_index_for_task(task)),
+            l1_content=l1_content)
+        if isinstance(runtime_error, dict):
+            context['runtime_error'] = copy.deepcopy(runtime_error)
+        if isinstance(verification, dict):
+            context['verification'] = {
+                key: copy.deepcopy(verification[key])
+                for key in ('status', 'stage', 'error_code')
+                if key in verification
+            }
+        content = gap_message.get('content') if isinstance(gap_message, dict) else gap_message
+        if not isinstance(content, dict):
+            raise ValueError('gap message lacks structured content')
+        resolution = runtime.resolve_gap(role_id, content, context)
+        return controller.observe(decision=resolution['event'], ledger=controller.ledger)
     task_meta = {
         'specified': True,
         'requirement_complete': True,
@@ -976,9 +998,10 @@ def _contract_change_upward_message(task, l3_content):
     )
 
 
-def _route_upward_safely(runtime, message, trajectory_id):
+def _route_upward_safely(runtime, message, trajectory_id, *, trusted_event=None):
     try:
-        runtime.route_upward(message, trajectory_id=trajectory_id)
+        runtime.route_upward(message, trajectory_id=trajectory_id,
+                              trusted_event=trusted_event)
         return True, None
     except Exception as error:
         return False, type(error).__name__
@@ -1112,7 +1135,39 @@ def _run_group_task(ctx, task, l1_outcome):
     l1_message = l1_outcome['message']
     l1_content = l1_message['content']
     first_pass['l1_reused'] = True
-    if ablation._l1_has_blocking_holes(l1_content):
+    routing_mode = ctx.get('routing_mode', gaps.ROUTING_MODE_LEGACY)
+    evidence_index = gaps.evidence_index_for_task(task, ctx.get('evidence_index'))
+    l1_event = None
+    if routing_mode == gaps.ROUTING_MODE_EVIDENCE:
+        resolution = l1_outcome.get('l1_resolution')
+        if resolution is None:
+            resolution = runtime.resolve_l1(
+                l1_content, gaps.l1_resolution_context(
+                    task, ablation._l1_projection(task), evidence_index=evidence_index))
+        l1_event = resolution.get('event')
+        if resolution.get('accepted_content_ref') is None:
+            routed = False
+            route_error = None
+            if l1_event and l1_event.get('to') == layered.UPWARD_TARGETS.get('L1'):
+                runtime.register_trusted_event(
+                    l1_event, l1_content, context={'node_id': task['id']})
+                routed, route_error = _route_upward_safely(
+                    runtime, l1_message, trajectory_id, trusted_event=l1_event)
+            l2_summary['l1_event'] = copy.deepcopy(l1_event)
+            l2_summary['routed_upward'] = routed
+            if route_error:
+                l2_summary['upward_route_error'] = route_error
+            return finish(_base_terminal(
+                task, group, 'L1_UPWARD_GAP',
+                f'L1 受信事件未接受（reason={l1_event.get("reason")}，route={l1_event.get("route")}），不进入 L2',
+                first_pass=first_pass, post_repair=post_repair,
+                l2_summary=l2_summary,
+                failure_category=FAILURE_UNKNOWN_INSUFFICIENT_INFO,
+                failure_route=ROUTE_UPWARD_NO_REPAIR,
+                counts_as_reasoning_error=False,
+                gap_event=l1_event,
+            ))
+    elif ablation._l1_has_blocking_holes(l1_content):
         return finish(_base_terminal(
             task, group, 'L1_UPWARD_GAP', 'L1 输出 blocking hole（共享 L1 复用，不进入 L2）',
             first_pass=first_pass, post_repair=post_repair,
@@ -1125,6 +1180,7 @@ def _run_group_task(ctx, task, l1_outcome):
     l2_local = _prepare_l2_projection(task, group, l1_content, ctx)
     l2_projection = runtime.handoff(
         l1_message, 'L2', local_projection=l2_local, trajectory_id=trajectory_id,
+        trusted_event=l1_event,
     )
     if group in ('C1', 'C2'):
         l2_schema = lightweight_l2_output_schema(l2_local, ctx['limits'])
@@ -1182,7 +1238,8 @@ def _run_group_task(ctx, task, l1_outcome):
     if layered.is_gap_output('L2', l2_content):
         decision = _record_gap_decision(
             controller, l2['message'], role_id='L2', projection=l2_local,
-            l1_content=l1_content, task=task,
+            l1_content=l1_content, task=task, runtime=runtime,
+            routing_mode=routing_mode, evidence_index=evidence_index,
         )
         l2_summary['gap_classification'] = decision
         if decision['action'] == gaps.ACTION_RETURN_ORIGINAL_NODE:
@@ -1224,10 +1281,11 @@ def _run_group_task(ctx, task, l1_outcome):
             if layered.is_gap_output('L2', l2_content):
                 decision2 = _record_gap_decision(
                     controller, l2['message'], role_id='L2', projection=compensated_projection,
-                    l1_content=l1_content, task=task,
+                    l1_content=l1_content, task=task, runtime=runtime,
+                    routing_mode=routing_mode, evidence_index=evidence_index,
                 )
                 l2_summary['gap_classification_after_compensation'] = decision2
-                routed, route_error = _route_upward_safely(runtime, l2['message'], trajectory_id)
+                routed, route_error = _route_upward_safely(runtime, l2['message'], trajectory_id, trusted_event=decision2.get('event'))
                 l2_summary['routed_upward'] = routed
                 if not routed:
                     l2_summary['upward_route_error'] = route_error
@@ -1243,7 +1301,8 @@ def _run_group_task(ctx, task, l1_outcome):
                     counts_as_reasoning_error=False,
                 ))
         else:
-            routed, route_error = _route_upward_safely(runtime, l2['message'], trajectory_id)
+            routed, route_error = _route_upward_safely(
+                runtime, l2['message'], trajectory_id, trusted_event=decision.get('event'))
             l2_summary['routed_upward'] = routed
             if not routed:
                 l2_summary['upward_route_error'] = route_error
@@ -1335,7 +1394,8 @@ def _run_group_task(ctx, task, l1_outcome):
     if layered.is_gap_output('L3', l3_content):
         decision = _record_gap_decision(
             controller, l3['message'], role_id='L3', projection=l3_projection,
-            l1_content=l1_content, task=task,
+            l1_content=l1_content, task=task, runtime=runtime,
+            routing_mode=routing_mode, evidence_index=evidence_index,
         )
         l3_summary['gap_classification'] = decision
         if decision['action'] == gaps.ACTION_RETURN_ORIGINAL_NODE:
@@ -1378,10 +1438,12 @@ def _run_group_task(ctx, task, l1_outcome):
             if layered.is_gap_output('L3', l3_content):
                 decision2 = _record_gap_decision(
                     controller, l3['message'], role_id='L3', projection=compensated_l3,
-                    l1_content=l1_content, task=task,
+                    l1_content=l1_content, task=task, runtime=runtime,
+                    routing_mode=routing_mode, evidence_index=evidence_index,
                 )
                 l3_summary['gap_classification_after_compensation'] = decision2
-                routed, route_error = _route_upward_safely(runtime, l3['message'], trajectory_id)
+                routed, route_error = _route_upward_safely(
+                    runtime, l3['message'], trajectory_id, trusted_event=decision2.get('event'))
                 l3_summary['routed_upward'] = routed
                 if not routed:
                     l3_summary['upward_route_error'] = route_error
@@ -1397,7 +1459,8 @@ def _run_group_task(ctx, task, l1_outcome):
                     counts_as_reasoning_error=False,
                 ))
         else:
-            routed, route_error = _route_upward_safely(runtime, l3['message'], trajectory_id)
+            routed, route_error = _route_upward_safely(
+                runtime, l3['message'], trajectory_id, trusted_event=decision.get('event'))
             l3_summary['routed_upward'] = routed
             if not routed:
                 l3_summary['upward_route_error'] = route_error
@@ -1444,7 +1507,17 @@ def _run_group_task(ctx, task, l1_outcome):
     )
     if preliminary_consumption.get('requires_upward'):
         upward = _contract_change_upward_message(task, l3_content)
-        routed, route_error = _route_upward_safely(runtime, upward, trajectory_id)
+        upward_event = None
+        if routing_mode == gaps.ROUTING_MODE_EVIDENCE:
+            upward_event = gaps._make_event(
+                origin='L3', node=task['id'], resume=task['id'], to='L2',
+                category=gaps.GAP_VERIFICATION_GAP, reason='contractMismatch',
+                blocked=True, refs=['contract_change_' + digest(upward['content'])[:16]],
+                rules=[], route='REPLAN')
+            runtime.register_trusted_event(upward_event, upward['content'],
+                                           context={'node_id': task['id']})
+        routed, route_error = _route_upward_safely(
+            runtime, upward, trajectory_id, trusted_event=upward_event)
         l3_summary['contract_change_upward'] = True
         l3_summary['routed_upward'] = routed
         if not routed:
@@ -1959,7 +2032,8 @@ def run_experiment(*, environ=None, transport=None, store_root=None, config_path
                    max_tokens_per_group=DEFAULT_MAX_TOKENS_PER_GROUP,
                    max_tokens_shared_l1=DEFAULT_MAX_TOKENS_SHARED_L1,
                    max_tokens_total=DEFAULT_MAX_TOKENS_TOTAL,
-                   allow_free_fallback=True, force_free_route=False):
+                   allow_free_fallback=True, force_free_route=False,
+                   routing_mode='legacy', evidence_routing=None, evidence_index=None):
     """Run or preflight the C1/C2/NL controlled experiment."""
     if total_call_limit is not None and (type(total_call_limit) is not int or total_call_limit < 1):
         raise ValueError('total_call_limit must be a positive integer')
@@ -1967,6 +2041,8 @@ def run_experiment(*, environ=None, transport=None, store_root=None, config_path
         raise ValueError('compensation_cap must be a nonnegative integer')
     if type(max_tokens_per_group) is not int or max_tokens_per_group < 1:
         raise ValueError('max_tokens_per_group must be a positive integer')
+    routing_mode = gaps.normalize_routing_mode(
+        routing_mode, evidence_routing=evidence_routing)
     env = os.environ if environ is None else environ
     defaults = base.load_trace_defaults(config_path)
     env_status = base.provider_env_status(env, default_model=defaults['demo_model'])
@@ -2056,6 +2132,10 @@ def run_experiment(*, environ=None, transport=None, store_root=None, config_path
         ),
     )
 
+    if routing_mode == gaps.ROUTING_MODE_EVIDENCE:
+        base_summary['routing_policy'] = dict(
+            mode=routing_mode, evidence_gate=True, legacy_mode_preserved=True,
+            scoring_truth_in_decisions=False, training_eligible=False)
     if preflight_only:
         arms = {}
         for group in GROUPS:
@@ -2175,7 +2255,7 @@ def run_experiment(*, environ=None, transport=None, store_root=None, config_path
         )
         runtime = layered.LayeredRuntime(
             producer, store=store, repair_adapter=adapter,
-            run_id=run_id, ledger=ledger,
+            run_id=run_id, ledger=ledger, routing_mode=routing_mode,
         )
         bridge = RepairBridge(store, adapter)
         return dict(
@@ -2187,7 +2267,8 @@ def run_experiment(*, environ=None, transport=None, store_root=None, config_path
             retrieval_top_n=retrieval_top_n, retrieval_max_chars=retrieval_max_chars,
             shared_store_root=shared_store_root, shared_ledger=shared_ledger,
             max_tokens_for_group=max_tokens, max_tokens_total=max_tokens_total,
-            is_shared=is_shared,
+            is_shared=is_shared, routing_mode=routing_mode,
+            evidence_index=evidence_index,
         )
 
     prior_infra = bool(
@@ -2288,6 +2369,74 @@ def run_experiment(*, environ=None, transport=None, store_root=None, config_path
         elif invoked['repair_attempted']:
             shared_ctx['adapter'].repair_disabled_reason = None
         invoked['reused'] = True
+        if (routing_mode == gaps.ROUTING_MODE_EVIDENCE
+                and invoked.get('error') is None
+                and isinstance(invoked.get('message'), dict)
+                and isinstance(invoked['message'].get('content'), dict)):
+            evidence_idx = gaps.evidence_index_for_task(task, evidence_index)
+            comp_rows = [
+                row for row in shared_ledger.completed_calls(SHARED_L1_RUN_ID)
+                if str(row.get('task_id')) == str(task['id'])
+                and row.get('layer') == 'L1' and row.get('call_kind') == 'compensation'
+                and row.get('status') == 'ACCEPTED'
+            ]
+            replayed_compensation = bool(comp_rows)
+            if comp_rows:
+                comp_attempt = max(int(row.get('attempt') or 2) for row in comp_rows)
+                comp_invoked = _invoke_role(
+                    shared_ctx['runtime'], shared_ctx['producer'], shared_ctx['adapter'],
+                    task, 'L1', projection, trajectory_id=trajectory_id,
+                    invocation_id=trajectory_id + f':L1:compensated:a{comp_attempt}',
+                    run_id=SHARED_L1_RUN_ID, ledger=shared_ledger,
+                    attempt=comp_attempt, call_kind='compensation')
+                if (comp_invoked.get('error') is None
+                        and isinstance(comp_invoked.get('message'), dict)
+                        and isinstance(comp_invoked['message'].get('content'), dict)):
+                    invoked = comp_invoked
+                    invoked['reused'] = True
+                    invoked['l1_compensation_replayed'] = True
+            l1_context = gaps.l1_resolution_context(
+                task, projection, evidence_index=evidence_idx,
+                model_correction_attempted=replayed_compensation)
+            resolution = shared_ctx['runtime'].resolve_l1(
+                invoked['message']['content'], l1_context)
+            l1_event = resolution['event']
+            if (not replayed_compensation
+                    and resolution.get('accepted_content_ref') is None
+                    and ablation._l1_model_correction(l1_event)):
+                shared_ctrl = gaps.GapCompensationController(
+                    store=shared_store, run_id=SHARED_L1_RUN_ID, node_id=task['id'],
+                    max_compensations=1, max_total_compensations=1,
+                    max_infra_retries=0, ledger=shared_ledger)
+                compensation = shared_ctrl.observe(decision=l1_event, ledger=shared_ledger)
+                invoked['l1_compensation'] = copy.deepcopy(compensation)
+                if compensation.get('terminal_state') == gaps.TERMINAL_CONTINUE:
+                    comp_projection = copy.deepcopy(projection)
+                    constraints = list(comp_projection.get('constraints') or [])
+                    constraints.append('Evidence routing correction: '
+                                       + ablation._l1_correction_message(l1_event))
+                    comp_projection['constraints'] = constraints[:64]
+                    comp_attempt = max(2, int(shared_attempt) + 1)
+                    comp_invocation = trajectory_id + f':L1:compensated:a{comp_attempt}'
+                    comp_invoked = _invoke_role(
+                        shared_ctx['runtime'], shared_ctx['producer'], shared_ctx['adapter'],
+                        task, 'L1', comp_projection, trajectory_id=trajectory_id,
+                        invocation_id=comp_invocation, run_id=SHARED_L1_RUN_ID,
+                        ledger=shared_ctx['ledger'], attempt=comp_attempt,
+                        call_kind='compensation')
+                    if (comp_invoked.get('error') is None
+                            and isinstance(comp_invoked.get('message'), dict)
+                            and isinstance(comp_invoked['message'].get('content'), dict)):
+                        retry_context = gaps.l1_resolution_context(
+                            task, comp_projection, evidence_index=evidence_idx,
+                            model_correction_attempted=True)
+                        resolution = shared_ctx['runtime'].resolve_l1(
+                            comp_invoked['message']['content'], retry_context)
+                    comp_invoked['l1_compensation'] = copy.deepcopy(compensation)
+                    comp_invoked['reused'] = True
+                    invoked = comp_invoked
+            invoked['l1_resolution'] = resolution
+            invoked['reused'] = True
         l1_outcomes[task['id']] = invoked
         if invoked['ledger_row'] and invoked['ledger_row'].get('status') == 'INFRASTRUCTURE_ERROR':
             global_stopped = True
