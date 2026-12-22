@@ -8,6 +8,7 @@ Covers the three scoped deliverables without network/real model calls:
    schema, catalog or promotion gates.
 """
 import copy
+import subprocess
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -20,7 +21,7 @@ from data_factory import layered_harness as layered
 from data_factory.common.schema import digest
 from data_factory.common.storage import Store
 from data_factory.contamination import ExclusionTable
-from data_factory.primitive_ingest import ingest
+from data_factory.primitive_ingest import TrustedProgram, ingest, promote
 from data_factory.primitive_variants import (
     SIDECAR_SCHEMA,
     attach_candidate_sidecar,
@@ -461,6 +462,9 @@ class CapabilityColdStartTests(unittest.TestCase):
         recorded = bp.record_verified_local_implementation(
             self.store, plan, l3_message=edit, verification=passed,
             suggestion_outcomes=outcomes, source={'path': 'src/demo.py'},
+            reuse_value={'assessed': True, 'has_reuse_value': True,
+                         'scope': 'task_local_pending_review',
+                         'rationale': 'Unsupported proposal still needs review evidence.'},
             task_id=NODE, trajectory_id='traj-unsupported')
         self.assertIs(recorded['recorded'], True)
         self.assertEqual(recorded['candidate_records'][0]['state'], 'Suggestion')
@@ -526,12 +530,16 @@ class CapabilityColdStartTests(unittest.TestCase):
         source_ref = {
             'repo': 'local/demo', 'commit': 'a' * 40, 'path': 'src/demo.py',
             'sha256': digest(source), 'line': 1, 'end_line': 2,
+            'git_blob': 'c' * 40,
         }
         recorded = bp.record_verified_local_implementation(
             self.store, l2_message['content'], l3_message=l3_message,
             verification=verification, suggestion_outcomes=staged,
             source={'path': 'src/demo.py', 'base_hash': snapshot.base_hash,
                     'source_refs': [source_ref]},
+            reuse_value={'assessed': True, 'has_reuse_value': True,
+                         'scope': 'task_local_pending_review',
+                         'rationale': 'Post-verification local edit for review only.'},
             task_id=NODE, trajectory_id='traj-cold')
         self.assertIs(recorded['recorded'], True)
         self.assertIs(recorded['promoted'], False)
@@ -553,6 +561,11 @@ class CapabilityColdStartTests(unittest.TestCase):
         self.assertEqual(evidence['verification']['status'], 'PASS')
         self.assertEqual(evidence['verification']['formal_primitive_certification'], 'NOT_APPLIED')
         self.assertEqual(evidence['source_refs'], [source_ref])
+        self.assertEqual(evidence['source_provenance']['status'], 'COMPLETE_CP')
+        self.assertIs(evidence['independent_evidence'], False)
+        self.assertEqual(evidence['verification_scope'], 'whole_task_patch_context_only')
+        self.assertIs(evidence['promotion_eligible'], False)
+        self.assertIs(record['promotion_eligible'], False)
         self.assertIs(evidence['training_eligible'], False)
         self.assertIs(evidence['available_for_bind'], False)
         self.assertIs(evidence['formal_verification'], False)
@@ -601,6 +614,321 @@ class CapabilityColdStartTests(unittest.TestCase):
                'gap': {'category': 'CONTRACT', 'description': 'Is order required?',
                        'missing': ['order requirement'], 'needed_from': 'L1'}}
         self.assertEqual(layered.validate_role_output('L2', gap, projection=blocked), gap)
+
+
+class ExpressionFixRegressionTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.store = Store(Path(self.temp.name) / 'store')
+
+    def _full_proposal(self, name='collection.remove_preserve_order', **changes):
+        value = _proposal(name, **changes)
+        return value
+
+    def _two_behavior_plan(self):
+        first = self._full_proposal('demo.first', needed_function='First behavior')
+        second = self._full_proposal('demo.second', needed_function='Second behavior')
+        steps = [
+            _obligation_step('demo.first', id='first', output='first_out'),
+            _obligation_step('demo.second', id='second', inputs=['first_out'],
+                             output='result', depends_on=['first']),
+        ]
+        return _plan(proposal=first, steps=steps, proposals=[first, second])
+
+    def _recording_inputs(self, plan, *, source_refs=None):
+        edit = {
+            'kind': 'l3_local_edit', 'target': NODE, 'path': 'src/demo.py',
+            'mode': 'patch', 'start_line': 2, 'end_line': 2,
+            'original': '    return items',
+            'replacement': '    return [item for item in items if item != target]',
+        }
+        verification = {
+            'status': 'PASS', 'stage': 'business',
+            'test_result': {'cases': [{'name': 'order', 'status': 'PASS'}]},
+            'training_eligible': False,
+        }
+        source = {'path': 'src/demo.py', 'source_refs': copy.deepcopy(source_refs or [])}
+        return edit, verification, source
+
+    def _cp_source_ref(self, path='src/demo.py', source='def demo(items, target):\n    return items\n'):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'src').mkdir()
+            (root / 'src' / 'demo.py').write_text(source, encoding='utf-8')
+            subprocess.run(['git', 'init', '-q'], cwd=root, check=True,
+                           capture_output=True, text=True)
+            subprocess.run(['git', 'add', 'src/demo.py'], cwd=root, check=True,
+                           capture_output=True, text=True)
+            subprocess.run(
+                ['git', '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+                 'commit', '-q', '-m', 'fixture'], cwd=root, check=True,
+                capture_output=True, text=True)
+            commit = subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=root, check=True,
+                                    capture_output=True, text=True).stdout.strip()
+            blob = subprocess.run(['git', 'rev-parse', 'HEAD:src/demo.py'], cwd=root,
+                                  check=True, capture_output=True, text=True).stdout.strip()
+        digest_value = digest(source)
+        return {
+            'repo': 'local/cp-fixture', 'commit': commit, 'path': path,
+            'symbol': 'demo', 'start_line': 1, 'end_line': 2,
+            'git_blob': blob, 'file_sha256': digest_value,
+            'function_sha256': digest_value, 'function_ast_sha256': digest_value,
+            'docstring_sha256': None, 'fixed_source': True,
+        }
+
+    def test_harness_fills_context_defaults_and_records_conflicts_without_repairing_semantics(self):
+        projection = _projection_with_candidate()
+        plan = _plan()
+        del plan['schema_version']
+        plan['target'] = 'wrong-node'
+        plan['proposals'][0]['related_task'] = 'wrong-task'
+        filled, fills = layered.fill_role_context_defaults('L2', plan, projection)
+        self.assertEqual(filled['schema_version'], 'l2_behavior_plan_v1')
+        self.assertEqual(filled['target'], NODE)
+        self.assertEqual(filled['proposals'][0]['related_task'], NODE)
+        fields = {(row['field'], row['action']) for row in fills}
+        self.assertIn(('$.schema_version', 'filled_missing'), fields)
+        self.assertIn(('$.target', 'replaced_context_owned_conflict'), fields)
+        self.assertIn(('$.proposals[0].related_task', 'replaced_context_owned_conflict'), fields)
+        self.assertEqual(layered.validate_role_output('L2', filled, projection=projection), filled)
+
+        # A semantically invalid return is never "repaired" by the harness.
+        bad_return = copy.deepcopy(filled)
+        bad_return['return'] = 'fn:demo/sym:items,fn:demo/sym:target'
+        with self.assertRaises(layered.LayeredSchemaError) as caught:
+            layered.validate_role_output('L2', bad_return, projection=projection)
+        self.assertEqual(caught.exception.code, 'BEHAVIOR_PLAN_SCHEMA')
+        self.assertEqual(caught.exception.field, '$.return')
+        self.assertEqual(caught.exception.error_class, 'FORMAT')
+        self.assertIn('hint', caught.exception.details)
+
+        missing_proposal = copy.deepcopy(filled)
+        missing_proposal['steps'][0]['proposal_ref'] = 'proposal:missing'
+        with self.assertRaises(layered.LayeredSchemaError) as caught:
+            layered.validate_role_output('L2', missing_proposal, projection=projection)
+        self.assertEqual(caught.exception.code, 'BEHAVIOR_PLAN_PROPOSAL_MISSING')
+        self.assertEqual(caught.exception.field, '$.steps[0].proposal_ref')
+        self.assertEqual(caught.exception.error_class, 'REFERENCE')
+
+    def test_harness_fills_unique_primitive_revision_before_validation(self):
+        projection = _projection_with_candidate()
+        projection['primitives'] = ['demo.clean']
+        projection = bp.apply_candidate_permissions(projection)
+        step = {
+            'id': 'clean', 'kind': 'primitive_ref', 'primitive_id': 'demo.clean',
+            'inputs': ['fn:demo/sym:items'], 'output': 'cleaned',
+        }
+        plan = _plan(steps=[step, _obligation_step(id='remove', inputs=['cleaned'])])
+        filled, fills = layered.fill_role_context_defaults('L2', plan, projection)
+        self.assertEqual(filled['steps'][0]['revision'], 1)
+        self.assertTrue(any(row['field'] == '$.steps[0].revision' for row in fills))
+        self.assertEqual(layered.validate_role_output('L2', filled, projection=projection), filled)
+
+    def test_harness_fill_is_traceable_and_raw_model_output_stays_untouched(self):
+        projection = _l2_projection(l1=_l1_message())
+        plan = _plan()
+        del plan['schema_version']
+        plan['target'] = 'wrong-node'
+        runtime = layered.LayeredRuntime(ScriptedDemoModel([plan]), store=self.store)
+        message = runtime.invoke('L2', projection, trajectory_id='traj-fill',
+                                 invocation_id='inv-fill')
+        self.assertEqual(message['content']['schema_version'], 'l2_behavior_plan_v1')
+        self.assertEqual(message['content']['target'], NODE)
+        self.assertEqual(message['harness_context_fill']['count'], 2)
+        record = next(row for row in self.store.records('raw')
+                      if row.get('kind') == 'layered-role-trajectory'
+                      and row.get('invocation_id') == 'inv-fill')
+        self.assertEqual(record['harness_context_fill']['count'], 2)
+        raw = self.store.read(record['raw_ref'])
+        self.assertNotIn('schema_version', raw)
+        self.assertEqual(raw['target'], 'wrong-node')
+
+    def test_reference_candidates_have_exclusive_non_bindable_permissions(self):
+        reference = {
+            'id': 'demo.reference', 'revision': 1,
+            'candidate_class': 'reference_candidate',
+            'compatibility': {'status': 'UNKNOWN', 'hard_blockers': []},
+            'binding_authorized': False, 'executable': False,
+        }
+        projection = _l2_projection(
+            primitives=[], l1=_l1_message(),
+            primitive_projection={
+                'schema': 'primitive_projection_v1',
+                'formal_candidates': [],
+                'reference_candidates': [reference],
+                'suggestions': [],
+                'evidence': {},
+            },
+        )
+        projection = bp.apply_candidate_permissions(projection)
+        permission = projection['primitive_projection']['reference_candidates'][0]['permission']
+        self.assertIs(permission['formal_candidate'], False)
+        self.assertIs(permission['reference_only'], True)
+        self.assertIs(permission['plan_reference_allowed'], False)
+        self.assertIs(permission['binding_authorized'], False)
+        self.assertIs(permission['executable'], False)
+        self.assertEqual(projection['primitive_permissions']['authorized_plan_refs'], [])
+        self.assertIn('demo.reference', projection['primitive_permissions']['reference_only_ids'])
+        plan = _plan(steps=[{
+            'id': 'ref', 'kind': 'primitive_ref', 'primitive_id': 'demo.reference',
+            'revision': 1, 'inputs': ['fn:demo/sym:items'], 'output': 'result',
+        }])
+        with self.assertRaises(bp.BehaviorPlanError) as caught:
+            bp.validate_behavior_plan(plan, projection=projection)
+        self.assertEqual(caught.exception.code, 'BEHAVIOR_PLAN_PRIMITIVE_REFERENCE_ONLY')
+        self.assertEqual(caught.exception.field, '$.steps[0].primitive_id')
+        # Even a mistaken projection list cannot turn a reference candidate into a formal one.
+        projection['primitives'] = ['demo.reference']
+        projection = bp.apply_candidate_permissions(projection)
+        with self.assertRaises(bp.BehaviorPlanError) as caught:
+            bp.validate_behavior_plan(plan, projection=projection)
+        self.assertEqual(caught.exception.code, 'BEHAVIOR_PLAN_PRIMITIVE_REFERENCE_ONLY')
+
+    def test_compact_proposal_boilerplate_is_optional_and_staged_as_full_suggestion(self):
+        proposal = {
+            'kind': 'primitive_suggestion', 'name': 'collection.remove_preserve_order',
+            'needed_function': 'Remove target preserving order',
+            'inputs': [LIST_INT, INT], 'output': LIST_INT,
+            'requires': ['target occurs at most once'],
+            'ensures': ['target absent', 'order preserved'], 'effects': [],
+        }
+        projection = _l2_projection(primitives=(), l1=_l1_message())
+        plan = _plan(proposal=proposal)
+        self.assertEqual(bp.validate_behavior_plan(plan, projection=projection), plan)
+        outcomes = bp.stage_plan_proposals(
+            self.store, plan, projection=projection, scope='run-compact',
+            occurrence_id='attempt-1', visible={'nodes': {NODE: {}}})
+        self.assertEqual(len(outcomes), 1)
+        self.assertIs(outcomes[0]['stored'], True)
+        self.assertTrue(outcomes[0]['harness_normalization'])
+        staged = self.store.read(outcomes[0]['suggestion_ref'])
+        for field in ('use_case', 'applicability', 'gap_reason', 'possible_providers',
+                      'validation_plan', 'related_task', 'related_failures'):
+            self.assertIn(field, staged)
+        self.assertEqual(staged['related_task'], NODE)
+        self.assertIn('result contains all original items', staged['validation_plan'])
+
+    def test_reuse_value_must_be_explicit_and_real_cp_source_refs_are_intact(self):
+        projection = _l2_projection(primitives=(), l1=_l1_message())
+        plan = _plan()
+        edit, verification, source = self._recording_inputs(plan)
+        source['source_refs'] = [self._cp_source_ref()]
+        missing = bp.record_verified_local_implementation(
+            self.store, plan, l3_message=edit, verification=verification,
+            source=source, projection=projection)
+        self.assertIs(missing['recorded'], False)
+        self.assertEqual(missing['reason'], 'reuse_value_assessment_required')
+        no_value = bp.record_verified_local_implementation(
+            self.store, plan, l3_message=edit, verification=verification,
+            source=source, projection=projection,
+            reuse_value={'assessed': True, 'has_reuse_value': False,
+                         'scope': 'task_local_only', 'rationale': 'No reusable behavior.'})
+        self.assertIs(no_value['recorded'], False)
+        self.assertEqual(no_value['reason'], 'no_reuse_value')
+        recorded = bp.record_verified_local_implementation(
+            self.store, plan, l3_message=edit, verification=verification,
+            source=source, projection=projection,
+            reuse_value={'assessed': True, 'has_reuse_value': True,
+                         'scope': 'generic', 'rationale': 'Reusable behavior candidate.'})
+        self.assertIs(recorded['recorded'], True)
+        self.assertEqual(recorded['source_provenance']['status'], 'COMPLETE_CP')
+        self.assertIs(recorded['source_provenance']['promotion_eligible'], True)
+        source_ref = source['source_refs'][0]
+        evidence = self.store.read(recorded['candidate_records'][0]['evidence_ref'])
+        self.assertEqual(evidence['source_refs'], [source_ref])
+        candidate = self.store.get('primitives', recorded['candidate_records'][0]['candidate_id'])
+        self.assertEqual(candidate['proposal']['source_refs'], [source_ref])
+        self.assertEqual(candidate['proposal']['source_provenance']['status'], 'COMPLETE_CP')
+
+    def test_synthetic_source_is_explicit_and_promotion_is_blocked(self):
+        projection = _l2_projection(primitives=(), l1=_l1_message())
+        plan = _plan()
+        edit, verification, source = self._recording_inputs(plan)
+        source['source_refs'] = [{
+            'repo': 'l2-ablation-task-fixture', 'path': 'src/demo.py',
+            'sha256': digest('fixture-source'), 'line': 1, 'end_line': 2,
+            'source_kind': 'synthetic_experiment', 'experiment_source': True,
+            'fixture_id': NODE,
+        }]
+        recorded = bp.record_verified_local_implementation(
+            self.store, plan, l3_message=edit, verification=verification,
+            source=source, projection=projection,
+            reuse_value={'assessed': True, 'has_reuse_value': True,
+                         'scope': 'task_local_pending_review',
+                         'rationale': 'Fixture candidate for review.'})
+        self.assertIs(recorded['recorded'], True)
+        self.assertEqual(recorded['source_provenance']['status'], 'EXPERIMENT_ONLY')
+        self.assertIs(recorded['source_provenance']['promotion_eligible'], False)
+        evidence = self.store.read(recorded['candidate_records'][0]['evidence_ref'])
+        self.assertEqual(evidence['source_refs'], source['source_refs'])
+        self.assertNotIn('commit', evidence['source_refs'][0])
+        with self.assertRaisesRegex(ValueError, 'source provenance'):
+            promote(self.store, recorded['candidate_records'][0]['candidate_id'], 'Verified',
+                    authority=TrustedProgram('test'), evidence=[], reason='test')
+
+    def test_one_patch_for_two_behaviors_is_whole_task_context_not_independent_evidence(self):
+        projection = _l2_projection(primitives=(), l1=_l1_message())
+        plan = self._two_behavior_plan()
+        edit, verification, source = self._recording_inputs(plan)
+        source['source_refs'] = [self._cp_source_ref()]
+        recorded = bp.record_verified_local_implementation(
+            self.store, plan, l3_message=edit, verification=verification,
+            source=source, projection=projection,
+            reuse_value={'assessed': True, 'has_reuse_value': True,
+                         'scope': 'generic', 'rationale': 'Review candidate.'})
+        self.assertEqual(len(recorded['candidate_records']), 2)
+        patch_digests = set()
+        for record in recorded['candidate_records']:
+            self.assertIs(record['independent_evidence'], False)
+            self.assertEqual(record['verification_scope'], 'whole_task_patch_context_only')
+            self.assertIs(record['shared_patch_context'], True)
+            self.assertEqual(record['evidence_status'], 'PENDING_INDEPENDENT_BEHAVIOR_TESTS')
+            self.assertIs(record['promotion_eligible'], False)
+            self.assertIn('INDEPENDENT_BEHAVIOR_EVIDENCE_MISSING',
+                          record['promotion_blockers'])
+            evidence = self.store.read(record['evidence_ref'])
+            patch_digests.add(evidence['patch_digest'])
+            self.assertIs(evidence['whole_task_verification_context_only'], True)
+            self.assertEqual(evidence['shared_patch_behavior_count'], 2)
+            self.assertIsNone(evidence['declared_independent_test'])
+        self.assertEqual(len(patch_digests), 1)
+
+    def test_behavior_subregion_and_family_variant_evidence_are_supported(self):
+        projection = _l2_projection(primitives=(), l1=_l1_message())
+        plan = self._two_behavior_plan()
+        edit, verification, source = self._recording_inputs(plan)
+        source['source_refs'] = [self._cp_source_ref()]
+        behavior_evidence = {
+            'demo.first': {
+                'source_region': {'path': 'src/demo.py', 'start_line': 2, 'end_line': 2},
+                'independent_test': {'status': 'PASS', 'independent': True,
+                                     'name': 'first_behavior'},
+                'parent_primitive_id': 'demo.parent', 'parent_revision': 1,
+                'family_id': 'demo.family', 'variant_id': 'v1',
+                'implementation': {'source': 'def first(): return 1', 'lang': 'python3.12'},
+                'environment': {'python': '3.12', 'runtime': 'local'},
+            },
+        }
+        recorded = bp.record_verified_local_implementation(
+            self.store, plan, l3_message=edit, verification=verification,
+            source=source, projection=projection,
+            reuse_value={'assessed': True, 'has_reuse_value': True,
+                         'scope': 'generic', 'rationale': 'Review candidate.'},
+            behavior_evidence=behavior_evidence)
+        by_name = {row['proposal_name']: row for row in recorded['candidate_records']}
+        self.assertIs(by_name['demo.first']['independent_evidence'], True)
+        self.assertEqual(by_name['demo.first']['verification_scope'], 'independent_behavior_test')
+        self.assertIs(by_name['demo.second']['independent_evidence'], False)
+        evidence = self.store.read(by_name['demo.first']['evidence_ref'])
+        self.assertEqual(evidence['behavior_subregion']['granularity'], 'behavior_sub_region')
+        self.assertEqual(evidence['family_id'], 'demo.family')
+        self.assertEqual(evidence['variant_id'], 'v1')
+        self.assertEqual(evidence['parent_primitive_id'], 'demo.parent')
+        link = next(row for row in self.store.records('raw')
+                    if row.get('kind') == 'l2-local-implementation-candidate'
+                    and row.get('proposal_name') == 'demo.first')
+        self.assertTrue(link['family_sidecar']['attached'])
 
 
 class ScriptedDemoModel:

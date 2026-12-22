@@ -723,19 +723,26 @@ class AblationRoleProducer(base.UniversityRoleProducer):
                                   follow_redirects=False, trust_env=False) as client:
                     response = client.post(self._endpoint, json=body, headers=headers)
             except httpx.HTTPError:
-                error = base.ProviderCallError('provider transport failed')
+                error = base.ProviderCallError('provider transport failed', kind='transport')
             else:
                 if response.status_code != 200:
-                    error = base.ProviderCallError('provider HTTP ' + str(response.status_code))
+                    code = response.status_code
+                    kind = ('rate_limit' if code == 429 else
+                            'payment_required' if code == 402 else 'http_status')
+                    error = base.ProviderCallError('provider HTTP ' + str(code),
+                                                   status_code=code, kind=kind)
                 else:
                     try:
                         payload = response.json()
                         content = payload['choices'][0]['message']['content']
                     except (ValueError, KeyError, IndexError, TypeError):
-                        error = base.ProviderCallError('provider response missing message content')
+                        error = base.ProviderCallError(
+                            'provider response missing message content',
+                            kind='malformed_response')
                     else:
                         if not isinstance(content, str) or not content.strip():
-                            error = base.ProviderCallError('provider response content is empty')
+                            error = base.ProviderCallError(
+                                'provider response content is empty', kind='empty_response')
                         else:
                             usage = payload.get('usage') if isinstance(payload, dict) else None
                             return {

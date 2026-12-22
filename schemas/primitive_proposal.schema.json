@@ -220,6 +220,10 @@
             "type": "string",
             "minLength": 1
           },
+          "symbol": {
+            "type": "string",
+            "minLength": 1
+          },
           "sha256": {
             "type": "string",
             "pattern": "^[0-9a-f]{64}$"
@@ -228,21 +232,131 @@
             "type": "integer",
             "minimum": 0
           },
+          "start_line": {
+            "type": "integer",
+            "minimum": 0
+          },
           "end_line": {
             "type": "integer",
             "minimum": 0
+          },
+          "git_blob": {
+            "type": "string",
+            "minLength": 1
+          },
+          "blob": {
+            "type": "string",
+            "minLength": 1
+          },
+          "file_sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "function_sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "function_ast_sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "docstring_sha256": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "fixed_source": {
+            "type": "boolean"
+          },
+          "source_kind": {
+            "enum": [
+              "git_cp",
+              "synthetic_experiment",
+              "pending_review"
+            ]
+          },
+          "experiment_source": {
+            "type": "boolean"
+          },
+          "fixture_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "note": {
+            "type": "string"
           }
         },
-        "required": [
-          "repo",
-          "commit",
-          "path",
-          "sha256",
-          "line",
-          "end_line"
-        ],
-        "additionalProperties": false
+        "additionalProperties": true
       }
+    },
+    "source_provenance": {
+      "type": "object",
+      "properties": {
+        "status": {
+          "enum": [
+            "COMPLETE_CP",
+            "PENDING_REVIEW",
+            "EXPERIMENT_ONLY"
+          ]
+        },
+        "promotion_eligible": {
+          "type": "boolean"
+        },
+        "review_required": {
+          "type": "boolean"
+        },
+        "missing_fields": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "source_refs_digest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "per_ref": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "index": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "status": {
+                "enum": [
+                  "COMPLETE_CP",
+                  "PENDING_REVIEW",
+                  "EXPERIMENT_ONLY"
+                ]
+              },
+              "missing_fields": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              }
+            },
+            "required": [
+              "index",
+              "status"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": [
+        "status",
+        "promotion_eligible",
+        "review_required",
+        "source_refs_digest"
+      ],
+      "additionalProperties": false
     },
     "assumptions": {
       "type": "array",

@@ -85,6 +85,18 @@ class ContrastBlocked(RuntimeError):
 class ProviderCallError(RuntimeError):
     """Non-repairable provider/transport failure (never a SchemaError)."""
 
+    def __init__(self, message, *, status_code=None, kind=None):
+        self.status_code = status_code
+        self.kind = kind
+        details = {}
+        if status_code is not None:
+            details['status_code'] = status_code
+        if kind is not None:
+            details['kind'] = kind
+        if details:
+            self.details = details
+        super().__init__(message)
+
 
 class CallCapReached(ContrastBlocked):
     """The explicit total real-call cap was reached."""
@@ -459,16 +471,22 @@ class UniversityRoleProducer:
                               follow_redirects=False, trust_env=False) as client:
                 response = client.post(self._endpoint, json=body, headers=headers)
         except httpx.HTTPError:
-            raise ProviderCallError('provider transport failed') from None
+            raise ProviderCallError('provider transport failed', kind='transport') from None
         if response.status_code != 200:
-            raise ProviderCallError('provider HTTP ' + str(response.status_code))
+            code = response.status_code
+            kind = ('rate_limit' if code == 429 else
+                    'payment_required' if code == 402 else 'http_status')
+            raise ProviderCallError('provider HTTP ' + str(code),
+                                    status_code=code, kind=kind)
         try:
             payload = response.json()
             content = payload['choices'][0]['message']['content']
         except (ValueError, KeyError, IndexError, TypeError):
-            raise ProviderCallError('provider response missing message content') from None
+            raise ProviderCallError('provider response missing message content',
+                                    kind='malformed_response') from None
         if not isinstance(content, str) or not content.strip():
-            raise ProviderCallError('provider response content is empty')
+            raise ProviderCallError('provider response content is empty',
+                                    kind='empty_response')
         usage = payload.get('usage') if isinstance(payload, dict) else None
         return {
             'content': content,
@@ -810,6 +828,8 @@ class RoleRepairAdapter:
             validated = validate(value)
             if validated is False or (isinstance(validated, dict) and validated.get('verified') is False):
                 raise ValueError('original validator rejected repair output')
+            if isinstance(validated, dict):
+                value = validated
         except Exception as error:
             detail = _safe_failure(error, 'layered_contrast.repair')
             outcome = dict(status='REJECTED', verified=False, item_id=item_id,

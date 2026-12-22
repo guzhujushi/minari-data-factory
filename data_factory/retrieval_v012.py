@@ -75,6 +75,24 @@ def _symbol_search_text(symbol):
     return symbol.replace('fn:', ' ').replace('/sym:', ' ')
 
 
+def permission_flags(candidate_class):
+    """Return explicit, mutually exclusive plan/binding permission flags.
+
+    Retrieval itself never grants plan or binding authorization.  Formal
+    candidates differ from reference-only candidates; an operator-authorized
+    projection may later mark a formal candidate as plan-reference-allowed.
+    """
+    formal = candidate_class == 'formal_candidate'
+    return {
+        'formal_candidate': formal,
+        'reference_only': not formal,
+        'plan_reference_allowed': False,
+        'binding_authorized': False,
+        'executable': False,
+        'mutually_exclusive': True,
+    }
+
+
 def build_retrieval_query(*, task=None, l1=None, sub_behaviors=(), environment=None,
                           symbols=None, explicit_query=None):
     """Build one bounded retrieval query from visible upstream structure."""
@@ -443,6 +461,7 @@ class PrimitiveCandidateProjector:
                 provider_revision=(provider.get('revision') if provider else None),
             ),
             candidate_class=candidate_class,
+            permission=permission_flags(candidate_class),
             binding_authorized=False,
             executable=False,
             runtime_revalidation_required=True,

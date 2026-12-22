@@ -305,6 +305,20 @@ def promote(store, candidate_id, target_state, *, authority, evidence, reason, a
     if candidate.get("snapshot") != snapshot:
         raise ValueError("catalog/provider snapshot changed since Candidate ingestion")
 
+    proposal = candidate.get("proposal") if isinstance(candidate.get("proposal"), Mapping) else {}
+    provenance = proposal.get("source_provenance") if isinstance(proposal, Mapping) else None
+    if isinstance(provenance, Mapping) and provenance.get("promotion_eligible") is not True:
+        raise ValueError(
+            "candidate source provenance is pending review or experiment-only; promotion is blocked: "
+            + str(provenance.get("status") or "PENDING_REVIEW")
+        )
+    source_refs = proposal.get("source_refs") if isinstance(proposal, Mapping) else None
+    if isinstance(source_refs, list) and any(
+            isinstance(row, Mapping) and (row.get("experiment_source") is True
+                                          or row.get("source_kind") == "synthetic_experiment")
+            for row in source_refs):
+        raise ValueError("experimental or synthetic source candidate cannot be promoted")
+
     table = ExclusionTable.load()
     matches = table.matches(_proposal_identities(candidate["proposal"]))
     if matches:

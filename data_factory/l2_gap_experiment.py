@@ -97,6 +97,121 @@ DEFAULT_RETRIEVAL_MAX_CHARS = DEFAULT_PROJECTION_MAX_CHARS
 HANDOFF_RECORD_KIND = 'l2-l3-plan-handoff'
 L1_REUSE_RECORD_KIND = 'l2-gap-l1-reuse'
 
+EVALUATION_POLICY = {
+    'same_task_obligations': True,
+    'same_hidden_oracle': True,
+    'first_pass_frozen': True,
+    'diagnostic_repair_max_per_task_group': 1,
+    'diagnostic_repair_excluded_from_first_pass': True,
+    'plan_fidelity_required': False,
+    'reuse_claim_requires_code_evidence': True,
+    'execution_reuse_verification': False,
+    'same_model_route_fallback_only': True,
+    'paid_model_switch_allowed': False,
+    'training_eligible': False,
+}
+
+
+def classify_infrastructure_error(error_or_row):
+    """Separate transport, 429, 402 and other infra failures deterministically."""
+    parts = []
+    status_code = None
+    if isinstance(error_or_row, BaseException):
+        parts.extend([type(error_or_row).__name__, str(error_or_row)])
+        status_code = getattr(error_or_row, 'status_code', None)
+        parts.extend([str(getattr(error_or_row, 'kind', '') or '')])
+        details = getattr(error_or_row, 'details', None)
+    elif isinstance(error_or_row, dict):
+        error = error_or_row.get('error') if isinstance(error_or_row.get('error'), dict) else {}
+        details = error.get('details') if isinstance(error.get('details'), dict) else {}
+        parts.extend([
+            str(error_or_row.get('status') or ''),
+            str(error_or_row.get('transport') or ''),
+            str(error_or_row.get('reason') or ''),
+            str(error.get('error_type') or ''),
+            str(error.get('reason') or ''),
+            str(details.get('kind') or ''),
+        ])
+        status_code = details.get('status_code')
+    elif isinstance(error_or_row, str):
+        parts.append(error_or_row)
+    else:
+        details = {}
+        parts.append(str(error_or_row))
+    if status_code is None and isinstance(details, dict):
+        status_code = details.get('status_code')
+    text = ' '.join(part for part in parts if part).lower()
+    if ('interrupted' in text or 'unknown-outcome' in text
+            or 'unknown_outcome' in text):
+        return 'interrupted_unknown_outcome'
+    if (status_code == 402 or 'http 402' in text or 'payment required' in text
+            or 'insufficient balance' in text):
+        return 'insufficient_balance_402'
+    if status_code == 429 or 'http 429' in text or 'rate limit' in text or 'rate_limit' in text:
+        return 'rate_limit_429'
+    if ('provider transport failed' in text or 'transport' in text
+            or 'timeout' in text or 'connection' in text):
+        return 'transport'
+    if (status_code in {500, 502, 503, 504}
+            or any('http ' + str(code) in text for code in (500, 502, 503, 504))):
+        return 'provider_5xx'
+    if ('empty' in text or 'missing message content' in text
+            or 'malformed' in text):
+        return 'empty_or_malformed_response'
+    if 'callcapreached' in text or 'cap reached' in text or 'budget' in text:
+        return 'budget_cap'
+    return 'other_infrastructure'
+
+
+def _infra_breakdown(rows, retries=()):
+    by_kind = Counter()
+    by_status = Counter()
+    for row in rows or ():
+        if not isinstance(row, dict):
+            continue
+        status = str(row.get('status') or '')
+        if status not in {'INFRASTRUCTURE_ERROR', 'PROVIDER_ERROR'}:
+            continue
+        by_status[status] += 1
+        by_kind[classify_infrastructure_error(row)] += 1
+    retry_counts = Counter()
+    for event in retries or ():
+        if isinstance(event, dict):
+            retry_counts[str(event.get('retry_reason') or 'unknown')] += 1
+    return {
+        'total': sum(by_kind.values()),
+        'by_kind': dict(sorted(by_kind.items())),
+        'by_status': dict(sorted(by_status.items())),
+        'retries_by_reason': dict(sorted(retry_counts.items())),
+        'counts_as_reasoning_error': False,
+        'training_eligible': False,
+    }
+
+
+def _error_diagnostics(error):
+    if error is None:
+        return {}
+    details = copy.deepcopy(getattr(error, 'details', {}) or {})
+    code = (details.get('code') or getattr(error, 'code', None)
+            or (error.get('error_type') if isinstance(error, dict) else None))
+    if not code and details.get('constraint'):
+        code = 'SCHEMA_' + str(details['constraint']).upper()
+    field = details.get('field') or getattr(error, 'field', None)
+    error_class = details.get('error_class') or getattr(error, 'error_class', None)
+    if not error_class:
+        if isinstance(error, base.SCHEMA_GATE_ERRORS) or str(code or '').startswith('SCHEMA_'):
+            error_class = 'FORMAT'
+        elif getattr(error, 'repair_category', None) == 'MODEL_ERROR':
+            error_class = 'SEMANTIC'
+    result = {}
+    if code:
+        result['error_code'] = str(code)
+    if field:
+        result['error_field'] = field
+    if error_class:
+        result['error_class'] = str(error_class)
+    return result
+
 
 class ExperimentBlocked(RuntimeError):
     """Configuration or budget block; carries environment names only."""
@@ -194,15 +309,32 @@ class RouteFallbackProducer:
         self.budget = getattr(primary, 'budget', None)
         self.retry_tracker = getattr(primary, 'retry_tracker', None)
         self.retry_events = getattr(primary, 'retry_events', [])
+        primary_model = getattr(primary, 'model', None)
+        fallback_model = getattr(fallback, 'model', None) if fallback is not None else None
+        self.fallback_same_model = bool(
+            primary_model and fallback_model and primary_model == fallback_model)
         self.configured = bool(
             getattr(primary, 'configured', False)
             or (fallback is not None and getattr(fallback, 'configured', False)))
         self.env_status = getattr(primary, 'env_status', None)
-        self.prefer_fallback = bool(prefer_fallback and fallback is not None
-                                    and getattr(fallback, 'configured', False))
+        self.prefer_fallback = bool(prefer_fallback and self._can_fallback())
         self.fallback_calls = 0
+        self.fallback_blocked_model_mismatch = 0
         self.route_switched = False
         self.route_events = []
+
+    def _can_fallback(self):
+        return bool(self.fallback is not None
+                    and getattr(self.fallback, 'configured', False)
+                    and self.fallback_same_model)
+
+    def _record_blocked_fallback(self, role_id, task_id, call_kind):
+        self.fallback_blocked_model_mismatch += 1
+        self._public_event(
+            'l2-gap-route-fallback-blocked', role=role_id, task_id=task_id,
+            call_kind=call_kind,
+            reason='fallback_model_must_match_primary_model',
+        )
 
     @property
     def provider_retries(self):
@@ -237,7 +369,7 @@ class RouteFallbackProducer:
         return row
 
     def _switch(self, reason, error=None):
-        if self.route_switched:
+        if self.route_switched or not self._can_fallback():
             return
         self.route_switched = True
         self.prefer_fallback = True
@@ -256,26 +388,26 @@ class RouteFallbackProducer:
         )
 
     def propose(self, request):
-        if self.prefer_fallback and self.fallback is not None and self.fallback.configured:
-            self._record_fallback_call(request.get('role', {}).get('id'),
-                                       request.get('projection', {}).get('node_id'),
-                                       'initial', None)
+        role_id = request.get('role', {}).get('id')
+        task_id = request.get('projection', {}).get('node_id')
+        if self.prefer_fallback and self._can_fallback():
+            self._record_fallback_call(role_id, task_id, 'initial', None)
             return self.fallback.propose(request)
         try:
             return self.primary.propose(request)
         except base.ProviderCallError as error:
-            if self.fallback is None or not self.fallback.configured:
+            if not self._can_fallback():
+                if self.fallback is not None and getattr(self.fallback, 'configured', False):
+                    self._record_blocked_fallback(role_id, task_id, 'initial')
                 raise
             self._switch('primary_route_failed', error)
-            self._record_fallback_call(request.get('role', {}).get('id'),
-                                       request.get('projection', {}).get('node_id'),
-                                       'initial', error)
+            self._record_fallback_call(role_id, task_id, 'initial', error)
             return self.fallback.propose(request)
 
     def repair(self, *, role_id, response_schema, packet):
         visible = (packet or {}).get('visible') or {}
         task_id = (visible.get('projection') or {}).get('node_id')
-        if self.prefer_fallback and self.fallback is not None and self.fallback.configured:
+        if self.prefer_fallback and self._can_fallback():
             self._record_fallback_call(role_id, task_id, 'repair', None)
             return self.fallback.repair(role_id=role_id, response_schema=response_schema,
                                         packet=packet)
@@ -283,7 +415,9 @@ class RouteFallbackProducer:
             return self.primary.repair(role_id=role_id, response_schema=response_schema,
                                        packet=packet)
         except base.ProviderCallError as error:
-            if self.fallback is None or not self.fallback.configured:
+            if not self._can_fallback():
+                if self.fallback is not None and getattr(self.fallback, 'configured', False):
+                    self._record_blocked_fallback(role_id, task_id, 'repair')
                 raise
             self._switch('primary_route_failed', error)
             self._record_fallback_call(role_id, task_id, 'repair', error)
@@ -349,7 +483,15 @@ def lightweight_l2_validator(projection, limits=None):
         except ValueError as error:
             if isinstance(error, layered.LayeredSchemaError):
                 raise
-            raise layered.LayeredSchemaError('L2', str(error)) from error
+            details = copy.deepcopy(getattr(error, 'details', {}) or {})
+            code = details.pop('code', None) or getattr(error, 'code', 'BEHAVIOR_PLAN_INVALID')
+            field = details.pop('field', None) or getattr(error, 'field', None)
+            error_class = details.pop('error_class', None) or getattr(error, 'error_class', 'FORMAT')
+            details.pop('role', None)
+            details.pop('reason', None)
+            raise layered.LayeredSchemaError(
+                'L2', str(error), code=code, field=field,
+                error_class=error_class, **details) from error
         return value
 
     return validate
@@ -384,47 +526,63 @@ def nl_plan_validator(projection, limits=None):
         if errors:
             first = errors[0]
             raise layered.LayeredSchemaError(
-                'L2', f'l2_natural_plan_v1: {first.json_path}: {first.message}')
+                'L2', f'l2_natural_plan_v1: {first.json_path}: {first.message}',
+                code='L2_NATURAL_PLAN_SCHEMA', field=first.json_path,
+                error_class='FORMAT', constraint=first.validator,
+                expected=first.validator_value, actual=first.instance)
         node_id = projection.get('node_id') if isinstance(projection, dict) else None
         if isinstance(node_id, str) and value.get('target') != node_id:
-            raise layered.LayeredSchemaError('L2', 'output target differs from projected node_id')
+            raise layered.LayeredSchemaError(
+                'L2', 'output target differs from projected node_id',
+                code='L2_NATURAL_PLAN_TARGET', field='$.target',
+                error_class='SEMANTIC', expected=node_id, actual=value.get('target'))
         return value
 
     return validate
 
 
 def structured_l2_prompt(base_prompt):
-    return (base_prompt.rstrip() + '\n\n'
-            '本次实验只允许输出 l2_behavior_plan 或 l2_need_context。'
-            ' 使用 l2_behavior_plan 的 steps 描述行为顺序与依赖：可复用且允许的 Primitive 用 primitive_ref'
-            '（精确复制 ID 与 revision，仅限投影 primitives 列表内）；缺失或待实现行为用'
-            ' implementation_obligation，并在 proposals 中用 primitive_suggestion 暂存待审提案。'
-            ' 外部符号只能来自 bcs/symbol_scope；中间结果可创建局部输出 ID。'
-            ' proposals 只是待审建议，不代表绑定、安装或晋升。'
-            ' 若任务已充分指定，不要以询问用户或缺少需求为由停止。')
+    """Concise experiment-only L2 prompt (avoids repeating unused branches)."""
+    del base_prompt
+    return (
+        '你是 Minari L2 行为推理教师。只输出一个 JSON 对象：l2_behavior_plan 或 l2_need_context；'
+        '不要输出 BIR、Python 代码、解释或私有推理。\n'
+        '- target 复制投影 node_id；schema_version、有效目录 revision、待审提案的常规样板字段由 Harness '
+        '确定性填充并记录，不要重复抄写。\n'
+        '- steps 表达行为顺序与依赖；仅投影 primitives 中明确授权且非 reference_only 的候选可写 primitive_ref。'
+        ' reference_candidates 只能作为参考，不得据此绑定、安装、执行或声称已认证；缺失行为用 '
+        'implementation_obligation，并在 proposals 中只写必要契约（名称、输入输出、requires/ensures/effects）。\n'
+        '- 外部符号只能来自 bcs/symbol_scope；中间结果可创建局部输出 ID；return 只能是一个引用。\n'
+        '- 省略空可选字段；不要重复描述同一约束。若任务已充分指定，不要以询问用户或缺少需求为由停止。'
+    )
 
 
 def nl_l2_prompt(base_prompt):
-    return (base_prompt.rstrip() + '\n\n'
-            '这是自然语言规划对照组：只允许输出 l2_natural_plan 或 l2_need_context。'
-            ' l2_natural_plan 的 plan_text 用自然语言写出实现步骤、关键边界条件、可参考的平台/已有能力'
-            '（仅作参考，不得声称已绑定）、需要 L3 局部实现的行为和验证要点。'
-            ' 不要输出 BIR、l2_behavior_plan、Python 代码或工具调用。'
-            ' 若任务已充分指定，不要以询问用户或缺少需求为由停止。')
+    """Concise natural-language control prompt with the same context policy."""
+    del base_prompt
+    return (
+        '你是 Minari L2 自然语言规划对照教师。只输出 l2_natural_plan 或 l2_need_context JSON 对象。'
+        ' l2_natural_plan 的 plan_text 写出实现步骤、边界条件、可参考的平台能力和 L3 需局部实现的行为；'
+        '参考能力仅作参考，不得声称已绑定或已认证。不要输出 BIR、l2_behavior_plan、Python 代码或工具调用。'
+        ' target 复制投影 node_id，schema_version 可由 Harness 补齐。若任务已充分指定，不要以询问用户为由停止。'
+    )
 
 
 def l3_prompt_for_group(base_prompt, group):
-    if group in ('C1', 'C2'):
-        extra = ('\n\n本次 L3 会收到结构化 plan_handoff：L1 目标/契约、L2 轻量行为计划、'
-                 '所选 Primitive 精确版本/契约、待实现行为、编辑区域/基线哈希和真实源码上下文。'
-                 ' 输出编辑时必须包含 plan_fidelity：把 plan_handoff.accountability 中每个 id 逐项列到'
-                 ' adopted / adapted / not_adopted 之一并给出理由；合理适配记为 implementation_adaptation，'
-                 '不含契约变化的计划修正记为 plan_correction；不得遗漏步骤或静默忽略。'
-                 ' 如需改变 L1/L2 契约，必须返回 l3_need_context 上行，不能在编辑中静默改需求。')
-    else:
-        extra = ('\n\n本次 L3 会收到结构化 plan_handoff（包含 L1 目标/契约与自然语言计划）。'
-                 ' 请依据计划提出有界编辑；若无法实现，返回 l3_need_context。')
-    return base_prompt.rstrip() + extra
+    """Unified L3 prompt for every group: shared obligations, no forced self-proof."""
+    del base_prompt, group
+    return (
+        '你是 Minari L3 局部实现教师。只输出一个 l3_local_edit 或 l3_need_context JSON 对象，'
+        '无 Markdown、解释或私有推理。\n'
+        '- target/path/base_hash 由上下文唯一确定；省略或抄错这些回显字段时由 Harness 填充并记录，'
+        '行为选择、行范围与代码仍由你负责。\n'
+        '- 依据 plan_handoff 中的 L1 契约、L2 计划和同一任务级义务清单提出有界编辑。'
+        ' selected_primitives 只是精确契约参考（binding_authorized=false、executable=false）；'
+        'reference_only 候选只能参考，不得声称调用了已认证 Primitive，可局部实现或适配。\n'
+        '- plan_fidelity 是可选诊断记录，不是额外语义证明；若提供，不得声明 contract_change 或 '
+        'error_ignoring；需要改变契约时返回 l3_need_context 上行。\n'
+        '- 编辑必须位于 region 内并精确匹配 original/prefix/suffix；无法形成合法编辑时返回 l3_need_context。'
+    )
 
 
 def _source_instruction(task):
@@ -445,29 +603,28 @@ def _prepare_l2_projection(task, group, l1_content, ctx):
             '用 implementation_obligation 与 proposals 表达待实现行为，交给 L3 局部实现。'
         )
     elif group == 'C2':
+        # Retrieval candidates are visible observations only.  Do not copy them
+        # into projection.primitives: that would silently authorize reference
+        # candidates merely because they appeared in the candidate list.
         pp = projection.get('primitive_projection') or {}
-        candidate_ids = []
-        for row in list(pp.get('formal_candidates') or []) + list(pp.get('reference_candidates') or []):
-            if not isinstance(row, dict) or not isinstance(row.get('id'), str):
-                continue
-            compatibility = row.get('compatibility') if isinstance(row.get('compatibility'), dict) else {}
-            if compatibility.get('status') == 'FAIL' or compatibility.get('hard_blockers'):
-                continue
-            if row['id'] not in candidate_ids:
-                candidate_ids.append(row['id'])
-        projection['primitives'] = candidate_ids
+        reference_ids = [row.get('id') for row in (pp.get('reference_candidates') or [])
+                         if isinstance(row, dict) and isinstance(row.get('id'), str)]
+        formal_ids = [row.get('id') for row in (pp.get('formal_candidates') or [])
+                      if isinstance(row, dict) and isinstance(row.get('id'), str)]
         projection['task'] = projection['task'] + (
-            '\n\n[实验 C2] 真实 Top-N 检索：primitive_projection 列出了目录候选（reference_candidate，'
-            'binding_authorized=false，不可执行）。可在 l2_behavior_plan 的 primitive_ref 中引用 '
-            'primitives 列表内的精确 ID/revision；这些只是计划参考，不会绑定、安装或执行。'
-            '只采用输入/输出/前置条件/效果确实匹配的候选；其余行为用 implementation_obligation 与 proposals。'
+            '\n\n[实验 C2] 真实 Top-N 检索：primitive_projection 列出目录候选；'
+            'reference_candidates 仅为参考（reference_only=true，binding_authorized=false，executable=false），'
+            '未在 primitives 明确授权的参考候选不得写 primitive_ref，不得声称绑定/执行已认证 Primitive。'
+            ' formal_candidates 也只有同时列在 primitives 时才可按精确 ID/revision 计划引用。'
+            '其余行为用 implementation_obligation，交给 L3 按契约局部实现或适配。'
+            ' 当前 formal=' + str(len(formal_ids)) + '，reference_only=' + str(len(reference_ids)) + '。'
         )
     else:
         projection['primitives'] = []
         projection['task'] = projection['task'] + (
             '\n\n[实验 NL 对照组] 不提供结构化行为计划，请输出 l2_natural_plan 自然语言计划。'
         )
-    return projection
+    return bp.apply_candidate_permissions(projection)
 
 
 def _build_handoff_and_l3_projection(task, group, l1_content, l2_content, l2_projection):
@@ -477,22 +634,21 @@ def _build_handoff_and_l3_projection(task, group, l1_content, l2_content, l2_pro
         task=task, constraints=task.get('constraints'),
         path=task['path'], region=task['region'], base_hash=task['base_hash'],
         source=task['source'], repo_files={task['path']: task['source']},
-        require_fidelity=(group in ('C1', 'C2')),
+        require_fidelity=False,
     )
-    constraints = list(task.get('constraints') or [])
-    for text in handoff.get('non_droppable_constraints') or []:
-        if len(constraints) >= 48:
-            break
-        constraints.append(text)
+    constraints = []
+    for item in task.get('constraints') or []:
+        if isinstance(item, str) and item.strip() and item not in constraints:
+            constraints.append(item)
     task_text = task['task'] + '\n\n' + _source_instruction(task)
-    if group in ('C1', 'C2'):
-        task_text += ('\n\n[交接] 先阅读 plan_handoff：L1 目标/契约、L2 行为计划、selected_primitives 的精确'
-                      '版本/契约、pending_behaviors、edit_boundary/base_hash 与 verification_mapping。'
-                      '在 plan_fidelity 中逐项记录 accountability 的采用/改造/未采用及理由；'
-                      '需要改契约时返回 l3_need_context 上行。')
-    else:
-        task_text += ('\n\n[对照] 先阅读 plan_handoff 中的 L1 目标/契约和自然语言计划，'
-                      '提出有界局部编辑；如无法实现，返回 l3_need_context。')
+    task_text += (
+        '\n\n[交接] 先阅读 plan_handoff：L1 目标/契约、L2 计划、selected_primitives 的精确版本/契约、'
+        'pending_behaviors、edit_boundary/base_hash 与 verification_mapping。'
+        ' selected_primitives 仅为契约参考（binding_authorized=false、executable=false），'
+        '不得声称调用了已认证 Primitive；reference_only 候选只能参考，可局部实现或适配。'
+        ' 语义正确性按同一任务级义务清单与隐藏验证判断；plan_fidelity 是可选诊断记录，'
+        '不是额外语义证明。需要修改契约时返回 l3_need_context 上行。'
+    )
     return handoff, dict(
         node_id=task['id'], task=task_text, constraints=constraints,
         path=task['path'], region=dict(task['region']), base_hash=task['base_hash'],
@@ -552,7 +708,23 @@ def _new_first_pass(task):
                 cases_passed=0, cases_total=len(task['hidden_cases']),
                 business_pass=False, compensation_used=False,
                 unknown_gap=False, environment_error=False, l2_to_l3_arrived=False,
-                plan_faithful=False, interface_verified=False)
+                plan_faithful=False, plan_fidelity_observed=False,
+                interface_verified=False, frozen=False)
+
+
+def _task_reuse_value_assessment(task, group):
+    """Conservative assessment for whole-task ablation fixtures."""
+    return {
+        'assessed': True,
+        'has_reuse_value': False,
+        'scope': 'task_local_only',
+        'generic_candidate': False,
+        'rationale': (
+            f'Group {group} task {task["id"]} has only whole-task fixture verification; '
+            'no independent per-behavior or reusable CP evidence is established.'
+        ),
+        'training_eligible': False,
+    }
 
 
 def _new_post_repair(task):
@@ -668,6 +840,7 @@ def _attach_cost_metrics(result, ledger, producer, run_id, *, l1_reuse=None, sha
             virtual_total_original=len(original) + 1,
         )
     result['ledger_duration_ms'] = sum(int(row.get('duration_ms') or 0) for row in rows)
+    result['infrastructure'] = _infra_breakdown(rows, retries)
     result['training_eligible'] = False
     return result
 
@@ -699,22 +872,40 @@ def _finish_infra_or_error(task, group, role_id, invoked, *, first_pass, post_re
                            compensation_summary=None, controller=None):
     error = invoked['error']
     detail = ablation.classify_failure(error)
+    diagnostics = _error_diagnostics(error)
+
+    def decorate(result, *, infrastructure=False):
+        if diagnostics.get('error_code'):
+            result['failure_error_code'] = diagnostics['error_code']
+        if diagnostics.get('error_field'):
+            result['failure_field'] = diagnostics['error_field']
+        if diagnostics.get('error_class'):
+            result['failure_error_class'] = diagnostics['error_class']
+        if infrastructure:
+            result['infrastructure_kind'] = classify_infrastructure_error(error)
+            result['infrastructure'] = {
+                'kind': result['infrastructure_kind'],
+                'counts_as_reasoning_error': False,
+                'training_eligible': False,
+            }
+        return result
+
     if type(error).__name__ == 'CallCapReached':
-        return _base_terminal(
+        return decorate(_base_terminal(
             task, group, 'BLOCKED', f'{role_id} 前达到真实调用上限',
             first_pass=first_pass, post_repair=post_repair, repair_events=repair_events,
             l2_summary=l2_summary, l3_summary=l3_summary, compensation_summary=compensation_summary,
             counts_as_reasoning_error=False,
-        )
+        ))
     if isinstance(error, base.SCHEMA_GATE_ERRORS) or detail['category'] == FAILURE_SCHEMA_FORMAT:
-        return _base_terminal(
+        return decorate(_base_terminal(
             task, group, 'SCHEMA_REJECTED',
             f'{role_id} SchemaError（每题每组至多一次修复，修复未形成可执行输出）',
             first_pass=first_pass, post_repair=post_repair, repair_events=repair_events,
             l2_summary=l2_summary, l3_summary=l3_summary, compensation_summary=compensation_summary,
             failure_category=FAILURE_SCHEMA_FORMAT, failure_route=detail['route'],
             counts_as_reasoning_error=False,
-        )
+        ))
     decision = None
     if controller is not None:
         retry_events = getattr(getattr(controller, '_retry_source', None), 'events', [])
@@ -727,7 +918,7 @@ def _finish_infra_or_error(task, group, role_id, invoked, *, first_pass, post_re
         state = ('STOPPED_INFRA_FAILURE'
                  if decision.get('terminal_state') == gaps.TERMINAL_STOPPED_INFRA_FAILURE
                  else 'RETRY_INFRA_FAILURE')
-        return _base_terminal(
+        return decorate(_base_terminal(
             task, group, state,
             f'{role_id} 基础设施故障（有界重试后仍失败，不计入推理错误）',
             first_pass=first_pass, post_repair=post_repair, repair_events=repair_events,
@@ -735,15 +926,15 @@ def _finish_infra_or_error(task, group, role_id, invoked, *, first_pass, post_re
             failure_category=FAILURE_ENVIRONMENT_INFRASTRUCTURE,
             failure_route=ROUTE_ENVIRONMENT_REPORT_ONLY,
             counts_as_reasoning_error=False,
-        )
-    return _base_terminal(
+        ), infrastructure=True)
+    return decorate(_base_terminal(
         task, group, 'PROVIDER_ERROR',
         f'{role_id} 非预期失败：' + type(error).__name__,
         first_pass=first_pass, post_repair=post_repair, repair_events=repair_events,
         l2_summary=l2_summary, l3_summary=l3_summary, compensation_summary=compensation_summary,
         failure_category=detail['category'], failure_route=detail['route'],
         counts_as_reasoning_error=False,
-    )
+    ), infrastructure=detail['category'] == FAILURE_ENVIRONMENT_INFRASTRUCTURE)
 
 
 def _record_gap_decision(controller, gap_message, *, role_id, projection, l1_content, task,
@@ -874,6 +1065,22 @@ def _run_group_task(ctx, task, l1_outcome):
             copy.deepcopy(controller.summary()),
             decisions=copy.deepcopy(controller.decisions),
         )
+        result['first_pass']['frozen'] = True
+        result['diagnostic_repair'] = {
+            'policy': {
+                'optional': True,
+                'max_per_task_group': 1,
+                'excluded_from_first_pass': True,
+                'diagnostic_only': True,
+            },
+            'triggered': bool(repair_events),
+            'events': copy.deepcopy(repair_events),
+            'verified': any(event.get('passed') is True for event in repair_events),
+            'post_repair_business_pass': bool(
+                (result.get('post_repair') or {}).get('business_pass')),
+            'training_eligible': False,
+        }
+        result['evaluation_policy'] = copy.deepcopy(EVALUATION_POLICY)
         result['training_eligible'] = False
         return result
 
@@ -942,6 +1149,18 @@ def _run_group_task(ctx, task, l1_outcome):
         .get('injection', {}) if isinstance(l2_local.get('primitive_projection'), dict) else {}
     )
     l2_summary['primitives_listed'] = list(l2_local.get('primitives') or [])
+    pp_l2 = l2_local.get('primitive_projection')
+    if isinstance(pp_l2, dict):
+        l2_summary['formal_candidates_listed'] = [
+            row.get('id') for row in (pp_l2.get('formal_candidates') or [])
+            if isinstance(row, dict) and isinstance(row.get('id'), str)
+        ]
+        l2_summary['reference_candidates_listed'] = [
+            row.get('id') for row in (pp_l2.get('reference_candidates') or [])
+            if isinstance(row, dict) and isinstance(row.get('id'), str)
+        ]
+    l2_summary['primitive_permissions'] = copy.deepcopy(
+        l2_local.get('primitive_permissions') or {})
     if l2['schema_failed']:
         repair_used = True
         repair_events.append(dict(
@@ -1044,6 +1263,9 @@ def _run_group_task(ctx, task, l1_outcome):
                 counts_as_reasoning_error=bool(decision.get('counts_as_reasoning_error')),
             ))
 
+    l2_first_pass_clean = not (l2['schema_failed'] or l2['repair_attempted'])
+    l2_summary['first_pass_clean'] = l2_first_pass_clean
+    l2_summary['repaired'] = not l2_first_pass_clean
     l2_summary['status'] = 'PLAN'
     l2_summary['kind'] = l2_content.get('kind')
     l2_summary['plan_digest'] = digest(l2_content)
@@ -1109,7 +1331,6 @@ def _run_group_task(ctx, task, l1_outcome):
             controller=controller,
         ))
     l3_content = l3['message']['content']
-    first_pass['l2_to_l3_arrived'] = True
 
     if layered.is_gap_output('L3', l3_content):
         decision = _record_gap_decision(
@@ -1194,18 +1415,29 @@ def _run_group_task(ctx, task, l1_outcome):
 
     # L3 edit: validate role output, audit plan fidelity, verify independently,
     # and allow at most one DeepSeek repair.
+    l3_first_pass_clean = bool(
+        l2_first_pass_clean and not (l3['schema_failed'] or l3['repair_attempted']))
     try:
         layered.validate_role_output('L3', l3_content, projection=l3_projection,
                                      limits=ctx['limits'])
     except Exception as error:
-        return finish(_base_terminal(
+        result = _base_terminal(
             task, group, 'PLAN_FIDELITY_REJECTED',
             'L3 计划保真/契约校验失败：' + type(error).__name__,
             first_pass=first_pass, post_repair=post_repair,
             repair_events=repair_events, l2_summary=l2_summary, l3_summary=l3_summary,
             failure_category=FAILURE_SCHEMA_FORMAT,
             counts_as_reasoning_error=True,
-        ))
+        )
+        diagnostics = _error_diagnostics(error)
+        if diagnostics.get('error_code'):
+            result['failure_error_code'] = diagnostics['error_code']
+        if diagnostics.get('error_field'):
+            result['failure_field'] = diagnostics['error_field']
+        if diagnostics.get('error_class'):
+            result['failure_error_class'] = diagnostics['error_class']
+        return finish(result)
+    first_pass['l2_to_l3_arrived'] = bool(l3_first_pass_clean)
     preliminary_consumption = handoff_mod.audit_l3_plan_fidelity(
         handoff, l3_content, verification=None, trajectory_id=trajectory_id,
         invocation_id=l3_invocation,
@@ -1235,58 +1467,88 @@ def _run_group_task(ctx, task, l1_outcome):
         limits=ctx['limits'],
     )
     counts = _verification_counts(verification)
-    repair_free = (not repair_used) and (not first_pass['schema_error_task'])
-    first_pass['cases_passed'] = counts['passed'] if repair_free else 0
-    first_pass['business_pass'] = bool(repair_free and verification.get('status') == 'PASS')
+    first_pass_clean = bool(
+        l2_first_pass_clean and l3_first_pass_clean
+        and (not repair_used) and (not first_pass['schema_error_task']))
+    repair_free = first_pass_clean
+    first_pass['cases_passed'] = counts['passed'] if first_pass_clean else 0
+    first_pass['business_pass'] = bool(first_pass_clean and verification.get('status') == 'PASS')
     post_repair['cases_passed'] = counts['passed']
     post_repair['business_pass'] = verification.get('status') == 'PASS'
+    post_repair['l2_to_l3_arrived'] = True
     consumption = runtime.record_l3_plan_consumption(
         l3['message'], handoff=handoff, verification=verification,
         trajectory_id=trajectory_id, invocation_id=l3_invocation,
     )
     status_report = handoff_mod.plan_handoff_report(handoff, consumption)
+    reuse_summary = copy.deepcopy(consumption.get('reuse_summary') or {})
     l3_summary.update(
         status=verification.get('status'),
         verification=verification,
         verification_counts=counts,
         plan_fidelity=status_report,
+        reuse_summary=reuse_summary,
         consumption_excerpt=dict(
             consumption_classification=consumption.get('consumption_classification'),
             faithful=consumption.get('faithful'),
+            plan_fidelity_observed=consumption.get('plan_fidelity_observed'),
+            plan_consumption_verified=consumption.get('plan_consumption_verified'),
             interface_verified=consumption.get('interface_verified'),
             requires_upward=consumption.get('requires_upward'),
             adopted=len(consumption.get('adopted') or []),
             adapted=len(consumption.get('adapted') or []),
             not_adopted=len(consumption.get('not_adopted') or []),
+            declared_adopted=(reuse_summary.get('declared_adopted') or 0),
+            reuse_summary=reuse_summary,
             deviation_classification=copy.deepcopy(consumption.get('deviation_classification')),
             training_eligible=False,
         ),
     )
-    first_pass['plan_faithful'] = bool(consumption.get('faithful'))
-    first_pass['interface_verified'] = bool(status_report.get('interface_verified'))
+    first_pass['plan_faithful'] = (consumption.get('faithful')
+                                   if first_pass_clean else False)
+    first_pass['plan_fidelity_observed'] = (
+        bool(consumption.get('plan_fidelity_observed')) if first_pass_clean else False)
+    first_pass['interface_verified'] = (
+        bool(status_report.get('interface_verified')) if first_pass_clean else False)
+    post_repair['plan_faithful'] = consumption.get('faithful')
+    post_repair['plan_fidelity_observed'] = consumption.get('plan_fidelity_observed')
+    post_repair['interface_verified'] = status_report.get('interface_verified')
+    post_repair['reuse_summary'] = reuse_summary
 
     if verification.get('status') == 'PASS':
         if group in ('C1', 'C2') and l2_content.get('kind') == 'l2_behavior_plan':
             try:
+                reuse_assessment = _task_reuse_value_assessment(task, group)
+                synthetic_source = {
+                    'path': task['path'],
+                    'base_hash': task['base_hash'],
+                    'source_refs': [{
+                        'repo': 'l2-ablation-task-fixture',
+                        'path': task['path'],
+                        'sha256': digest(task['source']),
+                        'line': 1,
+                        'end_line': len(task['source'].splitlines()),
+                        'source_kind': 'synthetic_experiment',
+                        'experiment_source': True,
+                        'fixture_id': task['id'],
+                    }],
+                }
                 recorded = bp.record_verified_local_implementation(
                     ctx['store'], l2_content, l3_message=l3['message'],
                     verification=verification,
                     suggestion_outcomes=l2_summary.get('staged_outcomes'),
-                    source={'path': task['path'], 'base_hash': task['base_hash'],
-                            'source_refs': [{
-                                'repo': 'l2-ablation-task-fixture',
-                                'path': task['path'],
-                                'sha256': digest(task['source']),
-                                'line': 1,
-                                'end_line': len(task['source'].splitlines()),
-                            }]},
+                    source=synthetic_source,
                     task_id=task['id'], trajectory_id=trajectory_id,
+                    reuse_value=reuse_assessment,
                     projection=l2_local,
                 )
                 l3_summary['local_candidate_feedback'] = dict(
                     recorded=recorded.get('recorded'),
                     reason=recorded.get('reason'),
                     candidates=len(recorded.get('candidate_records') or []),
+                    reuse_value_assessment=copy.deepcopy(
+                        recorded.get('reuse_value_assessment') or reuse_assessment),
+                    source_provenance=copy.deepcopy(recorded.get('source_provenance') or {}),
                     promoted=recorded.get('promoted', False),
                     installed=recorded.get('installed', False),
                     training_eligible=False,
@@ -1552,6 +1814,8 @@ def _group_metrics(group, task_results, ledger, budget, run_id):
     post_cases = sum(row['post_repair']['cases_passed'] for row in task_results)
     arrived = sum(1 for row in task_results if row['first_pass'].get('l2_to_l3_arrived'))
     plan_faithful = sum(1 for row in task_results if row['first_pass'].get('plan_faithful'))
+    plan_fidelity_observed = sum(
+        1 for row in task_results if row['first_pass'].get('plan_fidelity_observed'))
     interface_verified = sum(1 for row in task_results if row['first_pass'].get('interface_verified'))
     l2_plans = sum(1 for row in task_results if row.get('l2', {}).get('status') == 'PLAN')
     compensation_calls = sum(
@@ -1582,6 +1846,19 @@ def _group_metrics(group, task_results, ledger, budget, run_id):
     repair_events = [event for row in task_results for event in row.get('repair_events', [])]
     repair_attempted = sum(1 for event in repair_events if event.get('attempted'))
     repair_passed = sum(1 for event in repair_events if event.get('passed'))
+    diagnostic_triggered = sum(
+        1 for row in task_results if (row.get('diagnostic_repair') or {}).get('triggered'))
+    reuse_totals = Counter()
+    for row in task_results:
+        summary = ((row.get('l3') or {}).get('reuse_summary') or {})
+        for key in ('declared_adopted', 'static_call_evidence', 'local_implementation',
+                    'unknown', 'verified_reuse', 'execution_verified'):
+            reuse_totals[key] += int(summary.get(key) or 0)
+    infra_by_kind = Counter()
+    for row in task_results:
+        infra = row.get('infrastructure') or {}
+        for kind, count in (infra.get('by_kind') or {}).items():
+            infra_by_kind[kind] += int(count or 0)
     return dict(
         first_pass=dict(
             tasks_total=len(task_results),
@@ -1602,7 +1879,9 @@ def _group_metrics(group, task_results, ledger, budget, run_id):
             l2_to_l3_arrival_rate=ablation._ratio(arrived, len(task_results)),
             l2_to_l3_arrival_rate_among_plans=ablation._ratio(arrived, l2_plans),
             plan_faithful=plan_faithful,
+            plan_fidelity_observed=plan_fidelity_observed,
             interface_verified=interface_verified,
+            frozen=True,
         ),
         post_repair=dict(
             business_passed=post_business,
@@ -1616,11 +1895,28 @@ def _group_metrics(group, task_results, ledger, budget, run_id):
             attempted=repair_attempted,
             passed=repair_passed,
             revalidation_rate=ablation._ratio(repair_passed, repair_attempted),
+            policy='optional_one_diagnostic_repair_excluded_from_first_pass',
+        ),
+        diagnostic_repair=dict(
+            triggered_tasks=diagnostic_triggered,
+            max_per_task_group=1,
+            excluded_from_first_pass=True,
+            diagnostic_only=True,
+            verified=repair_passed,
+            attempted=repair_attempted,
         ),
         plan_consumption=dict(
             adopted=adopted, adapted=adapted, not_adopted=not_adopted,
+            declared_adopted=reuse_totals.get('declared_adopted', 0),
+            reuse_evidence=dict(sorted(reuse_totals.items())),
             deviations=dict(sorted(deviation_counts.items())),
         ),
+        infrastructure=dict(
+            total=sum(infra_by_kind.values()),
+            by_kind=dict(sorted(infra_by_kind.items())),
+            counts_as_reasoning_error=False,
+        ),
+        evaluation_policy=copy.deepcopy(EVALUATION_POLICY),
         compensation=dict(
             compensation_calls=compensation_calls,
             gap_categories=dict(sorted((k, v) for k, v in gap_categories.items() if k)),
@@ -1750,6 +2046,14 @@ def run_experiment(*, environ=None, transport=None, store_root=None, config_path
             for index, task in enumerate(task_list)
         ],
         historical_c0=_historical_c0_reference(),
+        evaluation_policy=copy.deepcopy(EVALUATION_POLICY),
+        repair_policy=dict(
+            optional_diagnostic_repair=True,
+            max_per_task_group=1,
+            excluded_from_first_pass=True,
+            paid_model_switch_allowed=False,
+            same_model_route_fallback_only=True,
+        ),
     )
 
     if preflight_only:
@@ -2088,6 +2392,10 @@ def run_experiment(*, environ=None, transport=None, store_root=None, config_path
                 switched=getattr(ctx['producer'], 'route_switched', False),
                 prefer_fallback_initial=bool(prior_infra),
                 fallback_calls=getattr(ctx['producer'], 'fallback_calls', 0),
+                blocked_model_mismatch=getattr(
+                    ctx['producer'], 'fallback_blocked_model_mismatch', 0),
+                same_model_only=bool(getattr(ctx['producer'], 'fallback_same_model', False)),
+                paid_fallback_allowed=False,
                 events=copy.deepcopy(getattr(ctx['producer'], 'route_events', [])),
                 training_eligible=False,
             ),
@@ -2106,6 +2414,8 @@ def run_experiment(*, environ=None, transport=None, store_root=None, config_path
             ledger_calls=ledger_rows,
             token_ledger=ctx['ledger'].aggregate(run_id),
             failure_routing=ctx['ledger'].route_summary(run_id),
+            infrastructure=copy.deepcopy(metrics.get('infrastructure') or {}),
+            evaluation_policy=copy.deepcopy(EVALUATION_POLICY),
             training_eligible=False,
         )
 
@@ -2123,9 +2433,15 @@ def run_experiment(*, environ=None, transport=None, store_root=None, config_path
             switched=getattr(shared_ctx['producer'], 'route_switched', False),
             prefer_fallback_initial=bool(prior_infra),
             fallback_calls=getattr(shared_ctx['producer'], 'fallback_calls', 0),
+            blocked_model_mismatch=getattr(
+                shared_ctx['producer'], 'fallback_blocked_model_mismatch', 0),
+            same_model_only=bool(getattr(shared_ctx['producer'], 'fallback_same_model', False)),
+            paid_fallback_allowed=False,
             events=copy.deepcopy(getattr(shared_ctx['producer'], 'route_events', [])),
             training_eligible=False,
         ),
+        infrastructure=_infra_breakdown(
+            shared_ledger_rows, shared_ctx['retry_tracker'].events),
         tasks={task_id: dict(
             status=(outcome['ledger_row'] or {}).get('status'),
             ledger_key=(outcome['ledger_row'] or {}).get('idempotency_key'),
@@ -2154,6 +2470,8 @@ def run_experiment(*, environ=None, transport=None, store_root=None, config_path
                 virtual_tokens=copy.deepcopy(result.get('virtual_tokens', {})),
                 compensation=copy.deepcopy((result.get('compensation') or {}).get('by_category', {})),
                 plan_fidelity=copy.deepcopy((result.get('l3') or {}).get('plan_fidelity', {})),
+                reuse_summary=copy.deepcopy((result.get('l3') or {}).get('reuse_summary', {})),
+                diagnostic_repair=copy.deepcopy(result.get('diagnostic_repair') or {}),
                 training_eligible=False,
             )
         paired.append(row)
@@ -2171,6 +2489,7 @@ def run_experiment(*, environ=None, transport=None, store_root=None, config_path
             planned_actual_first_pass=precomputed['per_group'][group]['first_pass_by_layer_actual'],
             planned_compensation_cap=precomputed['per_group'][group]['compensation_by_layer'],
             planned_repair_cap=precomputed['per_group'][group]['repair_cap'],
+            infrastructure=copy.deepcopy(groups_summary[group]['infrastructure']),
         )
 
     base_summary.update(
@@ -2193,6 +2512,13 @@ def run_experiment(*, environ=None, transport=None, store_root=None, config_path
         task_results=[task_map[(task['id'], group)] for task in task_list for group in GROUPS],
         paired=paired,
         stop_reason=stop_reason,
+        infrastructure=dict(
+            shared_l1=copy.deepcopy(shared_summary.get('infrastructure') or {}),
+            groups={group: copy.deepcopy(groups_summary[group].get('infrastructure') or {})
+                    for group in GROUPS},
+            counts_as_reasoning_error=False,
+            training_eligible=False,
+        ),
     )
     return base_summary
 
@@ -2428,6 +2754,17 @@ def render_report(summary, *, date='2026-12-21'):
            '待实现行为与 proposals、CP 编辑区域/base_hash、真实源码上下文、约束到验证项映射。')
     append('- 无 L3 到达记录时 `plan_handoff_report` 返回 `l3_arrived=false`、`interface_verified=false`，'
            '不宣称 L2→L3 接口已验证；需要改契约时 L3 必须上行，运行时拒绝静默改需求。')
+    append('- P0-3 统一政策：`plan_fidelity` 是可选的模型自报，不再是 BIR 组额外承担的逐项自证；'
+           '未自报时 `faithful=未观测`（不计为已核实），语义正确性统一按同一任务级隐藏义务清单。'
+           ' L3 自报 `adopted` 也不等同于已验证复用；证据核查结果单独列出：')
+    for group in GROUPS:
+        row = (summary.get('groups') or {}).get(group) or {}
+        reuse = ((row.get('metrics') or {}).get('plan_consumption') or {}).get('reuse_evidence') or {}
+        append(f"- `{group}` 复用证据：声明 adopted={reuse.get('declared_adopted', 0)}，"
+               f"静态代码调用={reuse.get('static_call_evidence', 0)}，"
+               f"本地实现/适配={reuse.get('local_implementation', 0)}，"
+               f"unknown={reuse.get('unknown', 0)}，已执行验证={reuse.get('execution_verified', 0)}，"
+               f"verified_reuse={reuse.get('verified_reuse', 0)}。")
     append('')
 
     append('## 6. 失败路由与修复')
@@ -2442,6 +2779,18 @@ def render_report(summary, *, date='2026-12-21'):
         append(f"| `{group}` | {routing.get('total', 0)} | {rep.get('attempted', 0)} | "
                f"{rep.get('passed', 0)} | {_fmt_rate(rep.get('revalidation_rate'))} | "
                f"category={routing.get('by_category', {})}, route={routing.get('by_route', {})} |")
+    append('')
+    append('- 修复政策：每题每组最多 1 次可选诊断性修复；首过结果在修复前独立冻结，'
+           '诊断性修复及其复验结果单独统计，不并入首过。')
+    for group in GROUPS:
+        row = (summary.get('groups') or {}).get(group) or {}
+        m = row.get('metrics') or {}
+        diag = m.get('diagnostic_repair') or {}
+        infra = row.get('infrastructure') or {}
+        append(f"- `{group}`：诊断性修复触发任务 {diag.get('triggered_tasks', 0)}，"
+               f"尝试 {diag.get('attempted', 0)}，复验通过 {diag.get('verified', 0)}；"
+               f"基础设施分类={infra.get('by_kind', {})}（不计入推理错误）。")
+    append('- 路由回退仅允许同一模型；模型不一致时拒绝回退并记录，不静默升级或切换付费模型。')
     append('')
 
     append('## 7. 结论与限制')

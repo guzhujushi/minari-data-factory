@@ -19,7 +19,12 @@ exists; without it the report explicitly says ``l3_arrived=False``.
 """
 from __future__ import annotations
 
+import ast
 import copy
+import re
+import textwrap
+from collections import Counter
+from collections.abc import Mapping
 
 from jsonschema import Draft202012Validator
 
@@ -160,6 +165,21 @@ def _selected_primitive(step, candidate):
             obligations=copy.deepcopy(candidate.get('obligations') or []),
         )
     contract_digest = digest(contract) if contract else None
+    candidate_class = candidate.get('candidate_class') if isinstance(candidate, dict) else None
+    permission = candidate.get('permission') if isinstance(candidate, dict) else None
+    if not isinstance(permission, Mapping):
+        permission = {
+            'formal_candidate': candidate_class == 'formal_candidate',
+            'reference_only': candidate_class != 'formal_candidate',
+            'plan_reference_allowed': False,
+            'binding_authorized': False,
+            'executable': False,
+            'mutually_exclusive': True,
+        }
+    environment = candidate.get('environment') if isinstance(candidate, dict) else None
+    implementation = environment.get('implementation') if isinstance(environment, Mapping) else None
+    if implementation is None and isinstance(candidate, dict):
+        implementation = candidate.get('implementation')
     return dict(
         id=step['id'],
         primitive_id=step['primitive_id'],
@@ -173,7 +193,11 @@ def _selected_primitive(step, candidate):
         contract=contract,
         contract_digest=contract_digest,
         contract_source=('primitive_projection' if isinstance(candidate, dict) else 'unavailable'),
-        candidate_class=(candidate.get('candidate_class') if isinstance(candidate, dict) else None),
+        candidate_class=candidate_class,
+        permission=copy.deepcopy(permission),
+        implementation=implementation,
+        reference_only=bool(permission.get('reference_only')),
+        plan_reference_allowed=bool(permission.get('plan_reference_allowed')),
         compatibility=copy.deepcopy(candidate.get('compatibility') if isinstance(candidate, dict) else None),
         binding_authorized=False,
         executable=False,
@@ -188,6 +212,59 @@ def _resolved_proposal(step, proposals_by_name):
     return name, proposal
 
 
+def _unique_strings(items):
+    result, seen = [], set()
+    for item in items or []:
+        if not isinstance(item, str):
+            continue
+        value = item.strip()
+        if value and value not in seen:
+            seen.add(value)
+            result.append(value)
+    return result
+
+
+def _obligation_key(text):
+    value = re.sub(r'\s+', ' ', str(text)).strip().lower()
+    value = re.sub(
+        r'^(?:l1\.(?:contract|goal)[^:]*|task\.constraints\[\d+\]|plan\.[^:]+):\s*',
+        '', value)
+    return value
+
+
+def _compact_pending_proposal(proposal):
+    if not isinstance(proposal, Mapping):
+        return None
+    keys = ('name', 'needed_function', 'inputs', 'output', 'requires', 'ensures',
+            'effects', 'validation_plan')
+    return {key: copy.deepcopy(proposal[key]) for key in keys if key in proposal}
+
+
+def _compact_step(step):
+    if not isinstance(step, Mapping):
+        return {}
+    keys = ['id', 'kind', 'primitive_id', 'proposal_ref', 'inputs', 'output',
+            'depends_on', 'control', 'state', 'variant']
+    if step.get('kind') == 'primitive_ref':
+        # Pending obligations carry these for implementation steps; primitive
+        # steps keep their own compact contract here.
+        keys += ['revision', 'constraints', 'verification_obligations']
+    return {key: copy.deepcopy(step[key]) for key in keys if key in step}
+
+
+def _compact_l2_plan(l2_content, plan_steps):
+    compact = {}
+    for key in ('kind', 'schema_version', 'target', 'goal_ref', 'contract_ref', 'return'):
+        if key in l2_content:
+            compact[key] = copy.deepcopy(l2_content[key])
+    compact['steps'] = [_compact_step(step) for step in plan_steps]
+    if l2_content.get('gaps'):
+        compact['gaps'] = copy.deepcopy(l2_content['gaps'])
+    if l2_content.get('assumptions'):
+        compact['assumptions'] = copy.deepcopy(l2_content['assumptions'])
+    return compact
+
+
 def build_l3_plan_handoff(*, node_id, l1_content=None, l2_content=None,
                           l2_projection=None, task=None, constraints=None,
                           path=None, region=None, base_hash=None, source=None,
@@ -197,8 +274,10 @@ def build_l3_plan_handoff(*, node_id, l1_content=None, l2_content=None,
     task = task if isinstance(task, dict) else {}
     l1_content = l1_content if isinstance(l1_content, dict) else None
     l2_content = l2_content if isinstance(l2_content, dict) else None
-    constraints = [str(item) for item in (constraints or task.get('constraints') or [])
-                   if isinstance(item, str) and item.strip()]
+    raw_constraints = [str(item) for item in (constraints or task.get('constraints') or [])
+                       if isinstance(item, str) and item.strip()]
+    constraints = _unique_strings(raw_constraints)
+    constraint_duplicates = len(raw_constraints) - len(constraints)
 
     l1_block = None
     if l1_content is not None:
@@ -247,7 +326,7 @@ def build_l3_plan_handoff(*, node_id, l1_content=None, l2_content=None,
                         proposal_ref=step.get('proposal_ref'),
                         proposal_name=proposal_name,
                         proposal_digest=(digest(proposal) if isinstance(proposal, dict) else None),
-                        proposal=copy.deepcopy(proposal),
+                        proposal=_compact_pending_proposal(proposal),
                         inputs=copy.deepcopy(step.get('inputs') or []),
                         output=step.get('output'),
                         constraints=copy.deepcopy(step.get('constraints') or []),
@@ -271,7 +350,7 @@ def build_l3_plan_handoff(*, node_id, l1_content=None, l2_content=None,
                 plan_digest=digest(l2_content),
                 goal_ref=l2_content.get('goal_ref'),
                 contract_ref=l2_content.get('contract_ref'),
-                plan=copy.deepcopy(l2_content),
+                plan=_compact_l2_plan(l2_content, plan_steps),
                 step_count=len(plan_steps),
                 proposal_count=len(l2_content.get('proposals') or []),
             )
@@ -331,62 +410,47 @@ def build_l3_plan_handoff(*, node_id, l1_content=None, l2_content=None,
 
     verification_mapping = []
     non_droppable = []
+    seen_obligations = set()
+    duplicate_obligations = 0
+
+    def add_obligation(obligation_id, source, text):
+        nonlocal duplicate_obligations
+        value = _obligation_text(text)
+        if not value:
+            return
+        key = _obligation_key(value)
+        if key in seen_obligations:
+            duplicate_obligations += 1
+            return
+        seen_obligations.add(key)
+        verification_mapping.append(dict(
+            id=obligation_id, source=source,
+            obligation=_clip_text(value, resolved['max_text_chars']),
+            mapped_to='independent_fixture_verification',
+        ))
+        non_droppable.append(f'{obligation_id}: {_clip_text(value, 512)}')
+
     if isinstance(l1_content, dict):
         contract = l1_content.get('contract') if isinstance(l1_content.get('contract'), dict) else {}
         for field in ('requires', 'ensures', 'effects'):
             items = contract.get(field) if isinstance(contract.get(field), list) else []
             for index, item in enumerate(items):
-                text = _obligation_text(item)
-                if not text:
-                    continue
-                obligation_id = f'L1.contract.{field}[{index}]'
-                verification_mapping.append(dict(
-                    id=obligation_id, source='L1.contract',
-                    obligation=_clip_text(text, resolved['max_text_chars']),
-                    mapped_to='independent_fixture_verification',
-                ))
-                non_droppable.append(f'{obligation_id}: {_clip_text(text, 512)}')
+                add_obligation(f'L1.contract.{field}[{index}]', 'L1.contract', item)
         goal = l1_content.get('goal') if isinstance(l1_content.get('goal'), dict) else {}
         for index, item in enumerate(goal.get('obligations') or []):
-            text = _obligation_text(item)
-            if not text:
-                continue
-            obligation_id = f'L1.goal.obligations[{index}]'
-            verification_mapping.append(dict(
-                id=obligation_id, source='L1.goal',
-                obligation=_clip_text(text, resolved['max_text_chars']),
-                mapped_to='independent_fixture_verification',
-            ))
-            non_droppable.append(f'{obligation_id}: {_clip_text(text, 512)}')
-    for index, text in enumerate(constraints):
-        obligation_id = f'task.constraints[{index}]'
-        verification_mapping.append(dict(
-            id=obligation_id, source='task.constraints',
-            obligation=_clip_text(text, resolved['max_text_chars']),
-            mapped_to='independent_fixture_verification',
-        ))
-        non_droppable.append(f'{obligation_id}: {_clip_text(text, 512)}')
+            add_obligation(f'L1.goal.obligations[{index}]', 'L1.goal', item)
+    for index, text_item in enumerate(constraints):
+        add_obligation(f'task.constraints[{index}]', 'task.constraints', text_item)
     for step in pending_behaviors:
-        for index, text in enumerate(step.get('verification_obligations') or []):
-            obligation_id = f'plan.{step["id"]}.verification_obligations[{index}]'
-            verification_mapping.append(dict(
-                id=obligation_id, source='l2_behavior_plan',
-                obligation=_clip_text(_obligation_text(text), resolved['max_text_chars']),
-                mapped_to='independent_fixture_verification',
-            ))
-            non_droppable.append(f'{obligation_id}: {_clip_text(_obligation_text(text), 512)}')
+        for index, text_item in enumerate(step.get('verification_obligations') or []):
+            add_obligation(
+                f'plan.{step["id"]}.verification_obligations[{index}]',
+                'l2_behavior_plan', text_item)
         proposal = step.get('proposal') if isinstance(step.get('proposal'), dict) else {}
         for index, item in enumerate(proposal.get('ensures') or []):
-            text = _obligation_text(item)
-            if not text:
-                continue
-            obligation_id = f'plan.{step["id"]}.proposal.ensures[{index}]'
-            verification_mapping.append(dict(
-                id=obligation_id, source='l2_behavior_plan.proposal',
-                obligation=_clip_text(text, resolved['max_text_chars']),
-                mapped_to='independent_fixture_verification',
-            ))
-            non_droppable.append(f'{obligation_id}: {_clip_text(text, 512)}')
+            add_obligation(
+                f'plan.{step["id"]}.proposal.ensures[{index}]',
+                'l2_behavior_plan.proposal', item)
 
     handoff = dict(
         schema=HANDOFF_SCHEMA,
@@ -413,6 +477,12 @@ def build_l3_plan_handoff(*, node_id, l1_content=None, l2_content=None,
         ),
         verification_mapping=verification_mapping[:resolved['max_array_items']],
         non_droppable_constraints=non_droppable[:resolved['max_array_items']],
+        deduplication=dict(
+            duplicate_constraints_removed=constraint_duplicates,
+            duplicate_obligations_removed=duplicate_obligations,
+            plan_compacted=bool(l2_kind == 'l2_behavior_plan'),
+            proposal_descriptions_compacted=bool(l2_kind == 'l2_behavior_plan'),
+        ),
         contract_policy=dict(
             contract_change_requires_upward=True,
             silent_change_allowed=False,
@@ -453,6 +523,10 @@ def l3_plan_handoff_schema(limits=None):
         'contract_digest': _nullable({'type': 'string', 'pattern': '^[a-f0-9]{64}$'}),
         'contract_source': text,
         'candidate_class': _nullable_text(resolved),
+        'permission': _any_object(resolved),
+        'implementation': _nullable_text(resolved),
+        'reference_only': {'type': 'boolean'},
+        'plan_reference_allowed': {'type': 'boolean'},
         'compatibility': {'type': ['object', 'null'], 'additionalProperties': True},
         'binding_authorized': {'const': False},
         'executable': {'const': False},
@@ -530,6 +604,13 @@ def l3_plan_handoff_schema(limits=None):
             'mapped_to': text,
         }, ['id', 'source', 'obligation', 'mapped_to']), n),
         'non_droppable_constraints': _arr(text, n),
+        'deduplication': _obj({
+            'duplicate_constraints_removed': {'type': 'integer', 'minimum': 0},
+            'duplicate_obligations_removed': {'type': 'integer', 'minimum': 0},
+            'plan_compacted': {'type': 'boolean'},
+            'proposal_descriptions_compacted': {'type': 'boolean'},
+        }, ['duplicate_constraints_removed', 'duplicate_obligations_removed',
+            'plan_compacted', 'proposal_descriptions_compacted']),
         'contract_policy': _obj({
             'contract_change_requires_upward': {'const': True},
             'silent_change_allowed': {'const': False},
@@ -762,9 +843,204 @@ def validate_plan_fidelity(value, *, handoff=None, limits=None, enforce=True):
     )
 
 
+def _declared_consumption_status(fidelity):
+    statuses = {}
+    if not isinstance(fidelity, Mapping):
+        return statuses
+    for field in ('not_adopted', 'adapted', 'adopted'):
+        for row in fidelity.get(field) or []:
+            if not isinstance(row, Mapping):
+                continue
+            for key in ('id', 'primitive_id'):
+                value = row.get(key)
+                if isinstance(value, str) and value:
+                    statuses[value] = field
+    return statuses
+
+
+def _code_call_evidence(code, names):
+    names = {name for name in names if isinstance(name, str) and name}
+    if not isinstance(code, str) or not code.strip() or not names:
+        return set(), set(), 'none'
+    try:
+        tree = ast.parse(textwrap.dedent(code).strip())
+    except SyntaxError:
+        calls = set(re.findall(r'\b([A-Za-z_][A-Za-z0-9_]*)\s*\(', code))
+        defs = set(re.findall(r'\bdef\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(', code))
+        return calls, defs, 'regex'
+    calls, defs = set(), set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            function = node.func
+            if isinstance(function, ast.Name):
+                calls.add(function.id)
+            elif isinstance(function, ast.Attribute):
+                calls.add(function.attr)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            defs.add(node.name)
+    return calls, defs, 'ast'
+
+
+def _candidate_call_names(row):
+    names = set()
+    implementation = row.get('implementation')
+    if isinstance(implementation, str) and implementation:
+        names.add(implementation)
+        names.add(implementation.rsplit('.', 1)[-1])
+    primitive_id = row.get('primitive_id')
+    if isinstance(primitive_id, str) and primitive_id:
+        names.add(primitive_id.rsplit('.', 1)[-1])
+        names.add(primitive_id.replace('.', '_'))
+    return {name for name in names if name}
+
+
+def audit_l3_reuse_evidence(handoff, l3_content, *, verification=None):
+    """Deterministically audit call/edit evidence without trusting self-report.
+
+    L3 self-reported ``adopted`` is recorded as declared intent.  A static call
+    site may be identified deterministically, but primitive binding/execution
+    is never claimed; unconfirmed reuse is marked ``unknown``.
+    """
+    if not isinstance(handoff, dict) or handoff.get('schema') != HANDOFF_SCHEMA:
+        raise ValueError('requires an l3_plan_handoff_v1 object')
+    if not isinstance(l3_content, dict):
+        raise ValueError('requires L3 output content')
+    is_gap = l3_content.get('kind') == 'l3_need_context'
+    fidelity = None if is_gap else l3_content.get('plan_fidelity')
+    declared = _declared_consumption_status(fidelity)
+    replacement = l3_content.get('replacement') if isinstance(l3_content.get('replacement'), str) else ''
+    original = l3_content.get('original') if isinstance(l3_content.get('original'), str) else ''
+    mode = l3_content.get('mode')
+    if mode == 'patch':
+        code_changed = replacement != original
+    elif mode == 'fim':
+        code_changed = bool(replacement)
+    else:
+        code_changed = False
+    code_change = dict(
+        mode=mode,
+        changed=bool(code_changed),
+        path=l3_content.get('path'),
+        start_line=l3_content.get('start_line'),
+        end_line=l3_content.get('end_line'),
+        original_digest=(digest(original) if original else None),
+        replacement_digest=digest(replacement) if isinstance(replacement, str) else None,
+    )
+    rows = []
+    for selected in handoff.get('selected_primitives') or []:
+        if not isinstance(selected, Mapping):
+            continue
+        names = _candidate_call_names(selected)
+        calls, defs, parse_mode = _code_call_evidence(replacement, names)
+        matched_calls = sorted(names & calls)
+        local_defs = sorted(names & defs)
+        declared_status = (declared.get(selected.get('primitive_id'))
+                           or declared.get(selected.get('id')))
+        if is_gap:
+            reuse_status = 'not_applicable_gap'
+        elif matched_calls and not local_defs:
+            reuse_status = 'static_call_evidence'
+        elif local_defs:
+            reuse_status = 'local_implementation_shadow'
+        elif declared_status == 'adopted':
+            reuse_status = 'unknown'
+        elif declared_status == 'adapted':
+            reuse_status = 'local_adaptation'
+        elif declared_status == 'not_adopted':
+            reuse_status = 'not_adopted'
+        else:
+            reuse_status = 'unknown'
+        rows.append(dict(
+            id=selected.get('id'),
+            kind='primitive_ref',
+            primitive_id=selected.get('primitive_id'),
+            implementation=selected.get('implementation'),
+            declared_status=declared_status,
+            self_reported_adopted=declared_status == 'adopted',
+            reuse_status=reuse_status,
+            code_call_evidence=bool(matched_calls and not local_defs),
+            matched_calls=matched_calls,
+            local_definitions=local_defs,
+            parse_mode=parse_mode,
+            code_changed=bool(code_changed),
+            reuse_verified=False,
+            execution_verified=False,
+            binding_authorized=False,
+            executable=False,
+        ))
+    for pending in handoff.get('pending_behaviors') or []:
+        if not isinstance(pending, Mapping):
+            continue
+        declared_status = (declared.get(pending.get('id'))
+                           or declared.get(pending.get('proposal_name'))
+                           or declared.get(pending.get('proposal_ref')))
+        if is_gap:
+            reuse_status = 'not_applicable_gap'
+        elif declared_status == 'not_adopted':
+            reuse_status = 'not_adopted'
+        elif replacement.strip():
+            reuse_status = 'local_implementation'
+        else:
+            reuse_status = 'unknown'
+        rows.append(dict(
+            id=pending.get('id'),
+            kind='implementation_obligation',
+            proposal_name=pending.get('proposal_name'),
+            declared_status=declared_status,
+            self_reported_adopted=declared_status == 'adopted',
+            reuse_status=reuse_status,
+            code_changed=bool(code_changed),
+            reuse_verified=False,
+            execution_verified=False,
+            binding_authorized=False,
+            executable=False,
+        ))
+    status_counts = Counter(row['reuse_status'] for row in rows)
+    verification_status = verification.get('status') if isinstance(verification, Mapping) else None
+    cases = ((verification.get('test_result') or {}).get('cases')
+             if isinstance(verification, Mapping) else None)
+    if isinstance(cases, list):
+        cases_total = len(cases)
+        cases_passed = sum(1 for row in cases
+                           if isinstance(row, Mapping) and row.get('status') == 'PASS')
+    else:
+        cases_total = verification.get('total_count') if isinstance(verification, Mapping) else None
+        cases_passed = verification.get('passed_count') if isinstance(verification, Mapping) else None
+    summary = dict(
+        selected_primitives_total=sum(1 for row in rows if row['kind'] == 'primitive_ref'),
+        pending_behaviors_total=sum(1 for row in rows if row['kind'] == 'implementation_obligation'),
+        declared_adopted=sum(1 for row in rows if row['self_reported_adopted']),
+        static_call_evidence=status_counts.get('static_call_evidence', 0),
+        local_implementation=(status_counts.get('local_implementation', 0)
+                              + status_counts.get('local_adaptation', 0)),
+        unknown=status_counts.get('unknown', 0),
+        verified_reuse=0,
+        execution_verified=0,
+        status_counts=dict(sorted(status_counts.items())),
+        whole_task_verification_is_independent=False,
+        training_eligible=False,
+    )
+    return dict(
+        code_change=code_change,
+        rows=rows,
+        summary=summary,
+        behavior_contract=dict(
+            verification_status=verification_status,
+            cases_passed=cases_passed,
+            cases_total=cases_total,
+            independent_behavior_evidence=False,
+            note='task-level hidden verification; not per-primitive execution evidence',
+        ),
+        state_evidence='plan_declared_only_not_execution_verified',
+        binding_authorized=False,
+        executable=False,
+        training_eligible=False,
+    )
+
+
 def audit_l3_plan_fidelity(handoff, l3_content, *, verification=None,
                            trajectory_id=None, invocation_id=None):
-    """Classify actual L3 consumption and deviation for one L3 arrival."""
+    """Classify L3 plan consumption, deviations and evidence-backed reuse."""
     if not isinstance(handoff, dict) or handoff.get('schema') != HANDOFF_SCHEMA:
         raise ValueError('requires an l3_plan_handoff_v1 object')
     if not isinstance(l3_content, dict):
@@ -774,24 +1050,35 @@ def audit_l3_plan_fidelity(handoff, l3_content, *, verification=None,
     audit = validate_plan_fidelity(fidelity, handoff=handoff, enforce=False)
     verification_status = verification.get('status') if isinstance(verification, dict) else None
     error_code = verification.get('error_code') if isinstance(verification, dict) else None
-    requires_upward = bool(audit.get('requires_upward')) or audit.get('contract_change')
+    requires_upward = bool(audit.get('requires_upward')) or bool(audit.get('contract_change'))
     fidelity_required = bool(handoff.get('require_fidelity'))
-    faithful = bool(
-        audit.get('valid') and not is_gap
-        and (audit.get('present') or not fidelity_required)
-        and not requires_upward
-        and not audit['deviation_classification'][DEVIATION_ERROR_IGNORING]
-    )
+    plan_fidelity_observed = bool(audit.get('present'))
+    error_ignoring = bool(audit['deviation_classification'][DEVIATION_ERROR_IGNORING])
     if is_gap:
         faithful = False
+    elif requires_upward or error_ignoring or not audit.get('valid'):
+        faithful = False
+    elif plan_fidelity_observed:
+        faithful = True
+    elif fidelity_required:
+        faithful = False
+    else:
+        # No self-report was required.  Do not call plan adherence verified;
+        # task-level correctness is judged by the shared hidden verification.
+        faithful = None
+    if is_gap:
         classification = 'upward_gap'
         reason = 'L3 returned l3_need_context instead of an executable edit'
     elif requires_upward:
         classification = 'contract_change_requires_upward'
         reason = 'L3 requested a contract change; it must travel upward'
-    elif audit['deviation_classification'][DEVIATION_ERROR_IGNORING]:
+    elif error_ignoring:
         classification = 'error_ignoring'
         reason = 'L3 ignored or failed to account for part of the plan'
+    elif not plan_fidelity_observed:
+        classification = 'not_observed'
+        reason = ('plan_fidelity was optional and not supplied; '
+                  'task-level verification is evaluated independently')
     elif audit.get('deviation_classification', {}).get(DEVIATION_PLAN_CORRECTION):
         classification = 'plan_correction_recorded'
         reason = 'L3 recorded a bounded plan correction without changing the contract'
@@ -801,6 +1088,12 @@ def audit_l3_plan_fidelity(handoff, l3_content, *, verification=None,
     else:
         classification = 'faithful_adoption'
         reason = 'L3 accounted for the plan with no plan-changing deviation'
+    interface_verified = bool(
+        not is_gap and not requires_upward and not error_ignoring
+        and verification_status != 'SCHEMA_ERROR'
+    )
+    reuse_evidence = audit_l3_reuse_evidence(
+        handoff, l3_content, verification=verification)
     consumption = dict(
         version='l3-plan-handoff-v1',
         kind=CONSUMPTION_KIND,
@@ -814,7 +1107,8 @@ def audit_l3_plan_fidelity(handoff, l3_content, *, verification=None,
         l3_arrived=True,
         l3_output_kind=l3_content.get('kind'),
         l3_message_digest=digest(l3_content),
-        plan_fidelity_present=bool(audit.get('present')),
+        plan_fidelity_present=plan_fidelity_observed,
+        plan_fidelity_observed=plan_fidelity_observed,
         fidelity_required=fidelity_required,
         adopted=copy.deepcopy(audit.get('adopted') or []),
         adapted=copy.deepcopy(audit.get('adapted') or []),
@@ -826,13 +1120,18 @@ def audit_l3_plan_fidelity(handoff, l3_content, *, verification=None,
         consumption_classification=classification,
         reason=reason,
         faithful=faithful,
-        interface_verified=bool(faithful and not is_gap and verification_status != 'SCHEMA_ERROR'),
+        plan_consumption_verified=bool(plan_fidelity_observed and faithful is True),
+        interface_verified=interface_verified,
+        reuse_evidence=reuse_evidence,
+        reuse_summary=copy.deepcopy(reuse_evidence['summary']),
         verification_status=verification_status,
         verification_error_code=error_code,
         support=dict(
             binding_authorized=False,
             installed=False,
             formal_pass=False,
+            execution_verified=False,
+            reuse_verified=False,
             training_eligible=False,
         ),
         binding_authorized=False,
@@ -863,9 +1162,12 @@ def plan_handoff_report(handoff, consumption=None):
         handoff_digest=handoff.get('handoff_digest'),
         l3_arrived=True,
         interface_verified=bool(consumption.get('interface_verified')),
-        faithful=bool(consumption.get('faithful')),
+        faithful=consumption.get('faithful'),
+        plan_fidelity_observed=bool(consumption.get('plan_fidelity_observed')),
+        plan_consumption_verified=bool(consumption.get('plan_consumption_verified')),
         requires_upward=bool(consumption.get('requires_upward')),
         consumption_classification=consumption.get('consumption_classification'),
+        reuse_summary=copy.deepcopy(consumption.get('reuse_summary')),
         reason=consumption.get('reason'),
         training_eligible=False,
     )
@@ -878,5 +1180,5 @@ __all__ = [
     'DEVIATION_ERROR_IGNORING', 'DEVIATION_KINDS',
     'PlanFidelityError', 'build_l3_plan_handoff', 'l3_plan_handoff_schema',
     'plan_fidelity_schema', 'validate_plan_fidelity',
-    'audit_l3_plan_fidelity', 'plan_handoff_report',
+    'audit_l3_reuse_evidence', 'audit_l3_plan_fidelity', 'plan_handoff_report',
 ]

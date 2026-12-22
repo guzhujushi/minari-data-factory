@@ -713,6 +713,50 @@ class L3PlanHandoffTests(unittest.TestCase):
         self.assertFalse(result['accepted'])
 
 
+    def test_l3_reuse_evidence_does_not_trust_self_report(self):
+        handoff = self._handoff()
+        # Self-reported adoption without a concrete call is unknown, not verified reuse.
+        no_call = _l3_patch(plan_fidelity=self._fidelity(handoff),
+                            replacement='    return filtered')
+        c = handoff_mod.audit_l3_plan_fidelity(
+            handoff, no_call, verification={'status': 'PASS'})
+        summary = c['reuse_summary']
+        self.assertGreaterEqual(summary['declared_adopted'], 1)
+        self.assertEqual(summary['execution_verified'], 0)
+        self.assertEqual(summary['verified_reuse'], 0)
+        primitive_row = next(row for row in c['reuse_evidence']['rows']
+                             if row['kind'] == 'primitive_ref')
+        self.assertIs(primitive_row['self_reported_adopted'], True)
+        self.assertEqual(primitive_row['reuse_status'], 'unknown')
+        self.assertIs(primitive_row['reuse_verified'], False)
+
+        # A concrete static call site is identifiable, but execution is still not claimed.
+        with_call = _l3_patch(plan_fidelity=self._fidelity(handoff),
+                              replacement='    demo.clean(filtered)')
+        c2 = handoff_mod.audit_l3_plan_fidelity(
+            handoff, with_call, verification={'status': 'PASS'})
+        primitive_row = next(row for row in c2['reuse_evidence']['rows']
+                             if row['kind'] == 'primitive_ref')
+        self.assertEqual(primitive_row['reuse_status'], 'static_call_evidence')
+        self.assertIs(primitive_row['code_call_evidence'], True)
+        self.assertIs(primitive_row['reuse_verified'], False)
+        self.assertIs(primitive_row['execution_verified'], False)
+        self.assertIs(c2['reuse_evidence']['code_change']['changed'], True)
+
+    def test_optional_plan_fidelity_is_not_required_and_not_faked(self):
+        handoff = self._handoff()
+        handoff['require_fidelity'] = False
+        content = _l3_patch(replacement='    return filtered')
+        c = handoff_mod.audit_l3_plan_fidelity(
+            handoff, content, verification={'status': 'PASS'})
+        self.assertIsNone(c['faithful'])
+        self.assertIs(c['plan_fidelity_observed'], False)
+        self.assertIs(c['plan_consumption_verified'], False)
+        self.assertIs(c['interface_verified'], True)
+        self.assertEqual(c['consumption_classification'], 'not_observed')
+        self.assertEqual(c['reuse_summary']['execution_verified'], 0)
+
+
 def _tiny_task():
     return ablation._task_record(
         task_id='test:tiny_inc', function='tiny_inc', path='src/tiny.py',
@@ -858,7 +902,10 @@ def _make_handler(*, gap_first_for_empty=True, rate_limit_times=0, always_429=Fa
                         'plan_text': 'Compute x + 1 and return the exact integer result.',
                     }
             else:
-                if gap_first_for_empty and not proj.get('feedback') and not proj.get('primitives'):
+                retrieval_refs = ((proj.get('primitive_projection') or {})
+                                  .get('reference_candidates') or [])
+                if (gap_first_for_empty and not proj.get('feedback')
+                        and not proj.get('primitives') and not retrieval_refs):
                     content = {
                         'kind': 'l2_need_context', 'target': proj['node_id'],
                         'status': 'NEED_CONTEXT',
@@ -916,7 +963,10 @@ class GapExperimentOfflineTests(unittest.TestCase):
                    retrieval_executor=ablation._retrieval_executor(),
                    retrieval_top_n=10, retrieval_max_chars=32000)
         projection = exp._prepare_l2_projection(task, 'C2', _tiny_l1(task['id']), ctx)
-        self.assertTrue(projection['primitives'])
+        # Retrieval candidates are reference-only unless explicitly authorized;
+        # the tiny task has no explicit primitives, so none are bindable.
+        self.assertEqual(projection['primitives'], [])
+        self.assertEqual(projection['primitive_permissions']['authorized_plan_refs'], [])
         pp = projection['primitive_projection']
         self.assertGreater(pp['evidence']['injection']['returned_count'], 0)
         self.assertTrue(pp['evidence']['injection']['abstained'] is False)
@@ -924,26 +974,26 @@ class GapExperimentOfflineTests(unittest.TestCase):
                             pp['reference_candidates'] + pp['formal_candidates']))
         self.assertTrue(all(row['executable'] is False for row in
                             pp['reference_candidates'] + pp['formal_candidates']))
+        for row in pp['reference_candidates']:
+            self.assertIs(row['permission']['reference_only'], True)
+            self.assertIs(row['permission']['plan_reference_allowed'], False)
         plan = _structured_plan_for(projection)
+        self.assertEqual(plan['steps'][0]['kind'], 'implementation_obligation')
         validator = exp.lightweight_l2_validator(projection)
         self.assertEqual(validator(plan), plan)
-        step = plan['steps'][0]
         handoff = handoff_mod.build_l3_plan_handoff(
             node_id=task['id'], l1_content=_tiny_l1(task['id']), l2_content=plan,
             l2_projection=projection, task=task, path=task['path'],
             region=task['region'], base_hash=task['base_hash'], source=task['source'],
-            require_fidelity=True,
+            require_fidelity=False,
         )
-        self.assertEqual(len(handoff['selected_primitives']), 1)
-        selected = handoff['selected_primitives'][0]
-        self.assertEqual(selected['primitive_id'], step['primitive_id'])
-        self.assertEqual(selected['revision'], step['revision'])
-        self.assertIsNotNone(selected['contract_digest'])
-        self.assertIs(selected['binding_authorized'], False)
-        self.assertIs(selected['executable'], False)
-        self.assertIs(selected['revalidation_required'], True)
-        self.assertTrue(handoff['require_fidelity'])
-        self.assertEqual(handoff['pending_behaviors'], [])
+        self.assertEqual(handoff['selected_primitives'], [])
+        self.assertEqual(len(handoff['pending_behaviors']), 1)
+        pending = handoff['pending_behaviors'][0]
+        self.assertEqual(pending['status'], 'PENDING_L3_LOCAL_IMPLEMENTATION')
+        self.assertIs(pending['binding_authorized'], False)
+        self.assertIs(pending['formal_verification'], False)
+        self.assertFalse(handoff['require_fidelity'])
 
     def test_c1_c2_nl_run_shared_l1_compensation_handoff_and_ledgers(self):
         handler, state = _make_handler(gap_first_for_empty=True)
@@ -968,7 +1018,8 @@ class GapExperimentOfflineTests(unittest.TestCase):
                 self.assertEqual(row['metrics']['first_pass']['business_passed'], 1)
                 self.assertEqual(row['metrics']['first_pass']['assertions_passed'], 2)
                 self.assertEqual(row['metrics']['first_pass']['l2_to_l3_arrived'], 1)
-                self.assertTrue(row['metrics']['first_pass']['plan_faithful'])
+                self.assertEqual(row['metrics']['first_pass']['plan_fidelity_observed'], 0)
+                self.assertIs(row['tasks'][0]['first_pass']['plan_faithful'], None)
                 self.assertTrue(row['metrics']['first_pass']['interface_verified'])
                 self.assertIs(row['training_eligible'], False)
                 self.assertTrue(row['ledger_calls'])
@@ -995,11 +1046,17 @@ class GapExperimentOfflineTests(unittest.TestCase):
                 self.assertEqual(decisions[0]['action'], gaps.ACTION_RETURN_ORIGINAL_NODE)
                 self.assertEqual(decisions[0]['terminal_state'], gaps.TERMINAL_CONTINUE)
                 self.assertFalse(decisions[0]['training_eligible'])
-            # C2 actually retrieved real catalog Top-N and listed them as plan references.
+            # C2 retrieved real catalog Top-N, but reference candidates are listed
+            # as reference-only and were not copied into the authorized primitives list.
             c2_task = summary['groups']['C2']['tasks'][0]
-            self.assertTrue(c2_task['l2']['primitives_listed'])
+            self.assertEqual(c2_task['l2']['primitives_listed'], [])
+            self.assertTrue(c2_task['l2']['reference_candidates_listed'])
+            self.assertEqual(c2_task['l2']['primitive_permissions']['authorized_plan_refs'], [])
             self.assertGreater(c2_task['l2']['retrieval']['returned_count'], 0)
             self.assertFalse(c2_task['l2']['retrieval']['abstained'])
+            self.assertEqual(c2_task['l3']['local_candidate_feedback']['recorded'], False)
+            self.assertEqual(c2_task['l3']['local_candidate_feedback']['reason'], 'no_reuse_value')
+            self.assertEqual(summary['evaluation_policy']['plan_fidelity_required'], False)
             # No binding/installation/promotion or catalog mutation.
             self.assertEqual(digest(CATALOG), catalog_before)
             self.assertEqual(digest(PROVIDERS), providers_before)
@@ -1015,6 +1072,140 @@ class GapExperimentOfflineTests(unittest.TestCase):
             self.assertIn('NL', report)
             self.assertNotIn('sk-GAP', report)
             self.assertNotIn('sk-GAP', canonical(summary))
+
+    def test_first_pass_frozen_when_l2_repair_succeeds_and_diagnostic_reported(self):
+        calls = []
+
+        def handler(request):
+            body = json.loads(request.content)
+            system = body['messages'][0]['content']
+            user = json.loads(body['messages'][1]['content'])
+            role = user['role']['id'] if isinstance(user.get('role'), dict) else user['role']
+            proj = user['projection']
+            call_kind = user.get('call_kind')
+            calls.append((role, proj.get('node_id'), call_kind))
+            if role == 'L1':
+                content = _tiny_l1(proj['node_id'])
+            elif role == 'L2':
+                if 'l2_natural_plan' in system:
+                    content = {
+                        'kind': 'l2_natural_plan', 'schema_version': 'l2_natural_plan_v1',
+                        'target': proj['node_id'], 'plan_text': 'return x + 1',
+                    }
+                elif call_kind == 'repair':
+                    content = _structured_plan_for(proj)
+                else:
+                    content = copy.deepcopy(_structured_plan_for(proj))
+                    content['return'] = 'one,two'
+            elif role == 'L3':
+                content = _l3_edit_for(proj)
+            else:
+                raise AssertionError(role)
+            return httpx.Response(200, json={
+                'choices': [{'message': {'content': json.dumps(content, ensure_ascii=False)}}],
+                'usage': {'prompt_tokens': 100, 'completion_tokens': 50, 'total_tokens': 150},
+            })
+
+        with TemporaryDirectory() as tmp:
+            summary = exp.run_experiment(
+                environ=TEST_ENV, transport=httpx.MockTransport(handler),
+                store_root=Path(tmp), tasks_override=[_tiny_task()],
+                min_interval_seconds=0, sleep=lambda _: None,
+                transport_backoff_seconds=0, rate_limit_backoff_seconds=0,
+                max_transport_retries=0, allow_synthetic_repair=True,
+            )
+            self.assertEqual(summary['status'], 'COMPLETED')
+            for group in ('C1', 'C2'):
+                task = summary['groups'][group]['tasks'][0]
+                self.assertEqual(task['state'], 'COMPLETED')
+                self.assertIn('修复后复验通过', task['detail'])
+                self.assertIs(task['first_pass']['business_pass'], False)
+                self.assertEqual(task['first_pass']['cases_passed'], 0)
+                self.assertIs(task['first_pass']['l2_to_l3_arrived'], False)
+                self.assertIs(task['first_pass']['frozen'], True)
+                self.assertIs(task['post_repair']['business_pass'], True)
+                self.assertIs(task['diagnostic_repair']['triggered'], True)
+                self.assertIs(task['diagnostic_repair']['policy']['excluded_from_first_pass'], True)
+                self.assertEqual(
+                    summary['groups'][group]['metrics']['first_pass']['business_passed'], 0)
+                self.assertEqual(
+                    summary['groups'][group]['metrics']['post_repair']['business_passed'], 1)
+            nl_task = summary['groups']['NL']['tasks'][0]
+            self.assertIs(nl_task['first_pass']['business_pass'], True)
+            self.assertIs(nl_task['diagnostic_repair']['triggered'], False)
+
+    def test_infrastructure_errors_are_separated_and_model_mismatch_fallback_is_refused(self):
+        self.assertEqual(
+            exp.classify_infrastructure_error(
+                base.ProviderCallError('provider HTTP 402', status_code=402,
+                                       kind='payment_required')),
+            'insufficient_balance_402')
+        self.assertEqual(
+            exp.classify_infrastructure_error(
+                base.ProviderCallError('provider HTTP 429', status_code=429,
+                                       kind='rate_limit')),
+            'rate_limit_429')
+        self.assertEqual(
+            exp.classify_infrastructure_error(
+                base.ProviderCallError('provider transport failed', kind='transport')),
+            'transport')
+        self.assertEqual(
+            exp.classify_infrastructure_error(
+                base.ProviderCallError('provider HTTP 503', status_code=503)),
+            'provider_5xx')
+        breakdown = exp._infra_breakdown(
+            [{'status': 'INFRASTRUCTURE_ERROR',
+              'error': {'reason': 'provider HTTP 429'}},
+             {'status': 'PROVIDER_ERROR',
+              'error': {'reason': 'provider HTTP 402'}}],
+            [{'retry_reason': 'rate_limit'}, {'retry_reason': 'transport'}],
+        )
+        self.assertEqual(breakdown['by_kind'],
+                         {'insufficient_balance_402': 1, 'rate_limit_429': 1})
+        self.assertEqual(breakdown['retries_by_reason'],
+                         {'rate_limit': 1, 'transport': 1})
+
+        class Primary:
+            provider = 'university'
+            model = 'qwen3.8-27b'
+            mode = 'real'
+            configured = True
+            env_status = {'status': 'READY'}
+            budget = None
+            retry_tracker = None
+            retry_events = []
+            provider_retries = 0
+            rate_limit_retries = 0
+            transport_retries = 0
+
+            def propose(self, request):
+                raise base.ProviderCallError('provider transport failed', kind='transport')
+
+        class Fallback:
+            provider = 'free-router'
+            model = 'another-model'
+            configured = True
+
+            def __init__(self):
+                self.calls = 0
+
+            def propose(self, request):
+                self.calls += 1
+                return {'data': '{}'}
+
+        with TemporaryDirectory() as tmp:
+            store = Store(Path(tmp))
+            fallback = Fallback()
+            wrapper = exp.RouteFallbackProducer(
+                Primary(), fallback, store=store, run_id='run-mismatch')
+            with self.assertRaises(base.ProviderCallError):
+                wrapper.propose({'role': {'id': 'L2'},
+                                 'projection': {'node_id': NODE}})
+            self.assertEqual(fallback.calls, 0)
+            self.assertEqual(wrapper.fallback_blocked_model_mismatch, 1)
+            self.assertIs(wrapper.route_switched, False)
+            self.assertTrue(any(row.get('kind') == 'l2-gap-route-fallback-blocked'
+                                for row in store.records('raw')))
 
     def test_resume_replays_completed_calls_with_zero_new_http(self):
         handler, state = _make_handler(gap_first_for_empty=True)
@@ -1111,6 +1302,8 @@ class GapExperimentOfflineTests(unittest.TestCase):
             self.assertEqual(c1['state'], 'STOPPED_INFRA_FAILURE')
             self.assertIs(c1['counts_as_reasoning_error'], False)
             self.assertEqual(c1['failure_category'], 'ENVIRONMENT_INFRASTRUCTURE')
+            self.assertEqual(
+                summary2['groups']['C1']['infrastructure']['by_kind'].get('rate_limit_429'), 1)
             self.assertTrue(any(
                 r.get('status') == 'INFRASTRUCTURE_ERROR'
                 for r in summary2['groups']['C1']['ledger_calls']))

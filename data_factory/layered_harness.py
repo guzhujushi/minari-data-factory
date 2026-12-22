@@ -43,6 +43,7 @@ from .teacher_schema import bir_body, core_defs
 from .l2_behavior_plan import (
     BEHAVIOR_PLAN_KIND,
     behavior_plan_branch,
+    fill_behavior_plan_context,
     stage_plan_proposals,
     validate_behavior_plan,
 )
@@ -141,10 +142,17 @@ _IDENTIFIER_RE = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*$')
 
 
 class LayeredSchemaError(ValueError):
-    """Layer-specific structural constraint failure beyond JSON Schema."""
+    """Layer-specific structural or referential constraint failure."""
 
-    def __init__(self, role_id, reason, **details):
-        self.details = dict(role=role_id, reason=reason, **details)
+    def __init__(self, role_id, reason, *, code=None, field=None, error_class=None, **details):
+        self.code = code or 'LAYERED_SCHEMA'
+        self.field = field
+        self.error_class = error_class or 'FORMAT'
+        payload = dict(details, role=role_id, reason=reason,
+                       code=self.code, error_class=self.error_class)
+        if field is not None:
+            payload['field'] = field
+        self.details = payload
         super().__init__(f'{role_id}: {reason}')
 
 
@@ -232,8 +240,38 @@ def _jsonschema_error(schema_name, error):
     return SchemaError(schema_name, error)
 
 
+def _selected_kind_branch(document, value):
+    """Select one oneOf branch by its kind const for concrete diagnostics."""
+    if not isinstance(document, Mapping) or not isinstance(value, Mapping):
+        return document
+    branches = document.get('oneOf')
+    if not isinstance(branches, list):
+        return document
+    kind = value.get('kind')
+    if not isinstance(kind, str):
+        return document
+    matched = []
+    for branch in branches:
+        if not isinstance(branch, Mapping):
+            continue
+        kind_schema = ((branch.get('properties') or {}).get('kind') or {})
+        if kind_schema.get('const') == kind or (
+                isinstance(kind_schema.get('enum'), list) and kind in kind_schema['enum']):
+            matched.append(branch)
+    if len(matched) != 1:
+        return document
+    selected = copy.deepcopy(matched[0])
+    if '$defs' in document:
+        selected.setdefault('$defs', copy.deepcopy(document['$defs']))
+    return selected
+
+
 def _validate_against(schema_name, document, value):
-    errors = sorted(Draft202012Validator(document).iter_errors(value), key=lambda e: str(e.path))
+    selected = _selected_kind_branch(document, value)
+    errors = sorted(
+        Draft202012Validator(selected).iter_errors(value),
+        key=lambda e: (-len(list(e.absolute_path)), str(e.path), e.message),
+    )
     if errors:
         raise _jsonschema_error(schema_name, errors[0])
 
@@ -245,6 +283,78 @@ def _digest_or_none(value):
         return digest(value)
     except (TypeError, ValueError):
         return None
+
+
+def _context_fill_record(field, action, value, previous=None):
+    row = {'field': field, 'action': action, 'value_digest': digest(value)}
+    if previous is not None:
+        row['previous_digest'] = digest(previous)
+    return row
+
+
+def _set_echo_field(container, key, value, field, fills, *, replace_conflict=True):
+    present = key in container
+    current = container.get(key)
+    if present and current == value:
+        return False
+    if present and not replace_conflict:
+        return False
+    action = 'replaced_context_owned_conflict' if present else 'filled_missing'
+    container[key] = copy.deepcopy(value)
+    fills.append(_context_fill_record(field, action, value,
+                                     current if present else None))
+    return True
+
+
+def fill_role_context_defaults(role_id, value, projection=None, limits=None):
+    """Fill deterministic, context-owned echo fields before validation.
+
+    Returns ``(filled_value, fills)``.  Semantic choices are never repaired.
+    """
+    projection = projection if isinstance(projection, Mapping) else {}
+    if not isinstance(value, Mapping):
+        return copy.deepcopy(value), []
+    kind = value.get('kind')
+    if role_id == 'L2' and kind == BEHAVIOR_PLAN_KIND:
+        return fill_behavior_plan_context(value, projection=projection, limits=limits)
+    filled = copy.deepcopy(dict(value))
+    fills = []
+    node_id = (projection.get('node_id')
+               if isinstance(projection.get('node_id'), str) else None)
+    if role_id in ('L2', 'L3') and node_id and kind in {
+            'l2_natural_plan', 'l2_need_context', 'l3_local_edit', 'l3_need_context'}:
+        _set_echo_field(filled, 'target', node_id, '$.target', fills,
+                        replace_conflict=True)
+    if role_id == 'L2' and kind == 'l2_natural_plan':
+        _set_echo_field(filled, 'schema_version', 'l2_natural_plan_v1',
+                        '$.schema_version', fills, replace_conflict=True)
+    if role_id == 'L3' and kind == 'l3_local_edit':
+        path = projection.get('path') if isinstance(projection.get('path'), str) else None
+        base_hash = (projection.get('base_hash')
+                     if isinstance(projection.get('base_hash'), str) else None)
+        if base_hash is None:
+            handoff = projection.get('plan_handoff')
+            boundary = handoff.get('edit_boundary') if isinstance(handoff, Mapping) else None
+            if isinstance(boundary, Mapping) and isinstance(boundary.get('base_hash'), str):
+                base_hash = boundary['base_hash']
+        if path:
+            _set_echo_field(filled, 'path', path, '$.path', fills,
+                            replace_conflict=True)
+        if base_hash:
+            _set_echo_field(filled, 'base_hash', base_hash, '$.base_hash', fills,
+                            replace_conflict=True)
+    return filled, fills
+
+
+def _context_fill_summary(fills):
+    if not fills:
+        return None
+    return {
+        'applied': copy.deepcopy(list(fills)),
+        'count': len(fills),
+        'traceable': True,
+        'training_eligible': False,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -588,6 +698,15 @@ def _primitive_candidate_schema(limits):
         'state': copy.deepcopy(object_any),
         'variant': copy.deepcopy(object_any),
         'candidate_class': {'enum': ['formal_candidate', 'reference_candidate', 'suggestion']},
+        'permission': _obj({
+            'formal_candidate': {'type': 'boolean'},
+            'reference_only': {'type': 'boolean'},
+            'plan_reference_allowed': {'type': 'boolean'},
+            'binding_authorized': {'const': False},
+            'executable': {'const': False},
+            'mutually_exclusive': {'const': True},
+        }, ['formal_candidate', 'reference_only', 'plan_reference_allowed',
+            'binding_authorized', 'executable', 'mutually_exclusive']),
         'binding_authorized': {'const': False},
         'executable': {'const': False},
         'runtime_revalidation_required': {'const': True},
@@ -784,6 +903,18 @@ def _projection_schema(role_id, limits):
             'function': {'type': 'string', 'minLength': 1, 'maxLength': 256},
             'symbols': _arr({'type': 'string', 'minLength': 1, 'maxLength': 256}, limits['max_array_items']),
         }, [])
+        primitive_permissions = _obj({
+            'authorized_plan_refs': _arr({'type': 'string', 'minLength': 1, 'maxLength': 256}, limits['max_array_items']),
+            'formal_candidate_ids': _arr({'type': 'string', 'minLength': 1, 'maxLength': 256}, limits['max_array_items']),
+            'reference_only_ids': _arr({'type': 'string', 'minLength': 1, 'maxLength': 256}, limits['max_array_items']),
+            'plan_reference_allowed_ids': _arr({'type': 'string', 'minLength': 1, 'maxLength': 256}, limits['max_array_items']),
+            'binding_authorized': {'const': False},
+            'executable': {'const': False},
+            'mutually_exclusive': {'const': True},
+            'training_eligible': {'const': False},
+        }, ['authorized_plan_refs', 'formal_candidate_ids', 'reference_only_ids',
+            'plan_reference_allowed_ids', 'binding_authorized', 'executable',
+            'mutually_exclusive', 'training_eligible'])
         return _schema_document({
             'type': 'object', 'additionalProperties': False,
             'required': ['node_id', 'task'],
@@ -792,6 +923,7 @@ def _projection_schema(role_id, limits):
                 'upstream': _upstream_schema(('L1', 'L3'), limits), 'bcs': bcs,
                 'primitives': _arr({'type': 'string', 'minLength': 1, 'maxLength': 256}, limits['max_array_items']),
                 'primitive_projection': _primitive_projection_schema(limits),
+                'primitive_permissions': primitive_permissions,
                 'symbol_scope': _symbol_scope_schema(limits),
                 'feedback': _feedback_schema(limits),
             },
@@ -939,7 +1071,11 @@ def validate_role_output(role_id, value, *, projection=None, limits=None):
         validate_role_projection(role_id, projection, limits=resolved)
     public(value)
     document = _role_output_schema(role_id, projection, resolved)
-    _validate_against(profile['output_schema'], document, value)
+    # Behavior plans have a richer deterministic validator below that preserves
+    # concrete field/error codes; do not collapse that into a generic oneOf.
+    if not (role_id == 'L2' and isinstance(value, Mapping)
+            and value.get('kind') == BEHAVIOR_PLAN_KIND):
+        _validate_against(profile['output_schema'], document, value)
     if projection is not None and value.get('kind') != 'l0_tool_call':
         if value.get('target') != projection['node_id']:
             raise LayeredSchemaError(role_id, 'output target differs from projected node_id')
@@ -963,7 +1099,15 @@ def validate_role_output(role_id, value, *, projection=None, limits=None):
             except ValueError as error:
                 if isinstance(error, LayeredSchemaError):
                     raise
-                raise LayeredSchemaError('L2', str(error)) from error
+                details = copy.deepcopy(getattr(error, 'details', {}) or {})
+                code = details.pop('code', None) or getattr(error, 'code', 'BEHAVIOR_PLAN_INVALID')
+                field = details.pop('field', None) or getattr(error, 'field', None)
+                error_class = details.pop('error_class', None) or getattr(error, 'error_class', 'FORMAT')
+                details.pop('role', None)
+                details.pop('reason', None)
+                raise LayeredSchemaError(
+                    'L2', str(error), code=code, field=field,
+                    error_class=error_class, **details) from error
     elif role_id == 'L3':
         if value['kind'] == 'l3_need_context':
             return value
@@ -983,7 +1127,14 @@ def validate_role_output(role_id, value, *, projection=None, limits=None):
                                        handoff=plan_handoff,
                                        limits=resolved, enforce=True)
             except PlanFidelityError as error:
-                raise LayeredSchemaError('L3', str(error), **error.details) from error
+                details = copy.deepcopy(error.details or {})
+                details.pop('code', None)
+                details.pop('role', None)
+                details.pop('reason', None)
+                error_class = ('FORMAT' if error.code in {'PLAN_FIDELITY_SCHEMA', 'PLAN_FIDELITY_SHAPE'}
+                               else 'SEMANTIC')
+                raise LayeredSchemaError('L3', str(error), code=error.code,
+                                         error_class=error_class, **details) from error
         if projection is not None:
             if 'path' in projection and value['path'] != projection['path']:
                 raise LayeredSchemaError('L3', 'edit path differs from projected path')
@@ -1473,6 +1624,7 @@ class LayeredTrajectory:
                           projection=None, raw=None, adapted=None, message=None,
                           adaptation=None, transport=None, template_digest=None,
                           schema_digest=None, error=None, repair=None,
+                          harness_context_fill=None,
                           run_id=None, attempt=None, call_kind=None):
         profile = role_definition(role_id)
         entry = dict(
@@ -1499,6 +1651,8 @@ class LayeredTrajectory:
             entry['error'] = _trajectory_error(error)
         if repair is not None:
             entry['repair'] = copy.deepcopy(repair)
+        if harness_context_fill is not None:
+            entry['harness_context_fill'] = copy.deepcopy(harness_context_fill)
         for field, value in (('projection_ref', projection), ('raw_ref', raw),
                              ('adapted_ref', adapted), ('message_ref', message)):
             ref = self._artifact(value)
@@ -1704,6 +1858,8 @@ class StatelessRoleInvoker:
         raw = None
         raw_safe = False
         adapted = None
+        context_fills = []
+        repair_context_fills = []
         transport = 'unspecified'
         usage = None
         recorded = False
@@ -1807,6 +1963,10 @@ class StatelessRoleInvoker:
             public(raw)
             raw_safe = True
             adapted = adapt_role_output(raw)
+            filled_value, context_fills = fill_role_context_defaults(
+                role_id, adapted['value'], request['projection'], self.limits)
+            adapted = copy.deepcopy(adapted)
+            adapted['value'] = filled_value
             public(adapted['value'])
             if validator is not None:
                 message = validator(adapted['value'])
@@ -1854,10 +2014,15 @@ class StatelessRoleInvoker:
                             mode=getattr(self.producer, 'mode', 'unknown'), source_record_id=invocation_id)
 
                         def validate_repaired(value):
-                            public(value)
+                            repaired_filled, fills = fill_role_context_defaults(
+                                role_id, value, request['projection'], self.limits)
+                            repair_context_fills.extend(fills)
+                            public(repaired_filled)
                             if validator is not None:
-                                return validator(value)
-                            return validate_role_output(role_id, value, projection=request['projection'], limits=self.limits)
+                                return validator(repaired_filled)
+                            return validate_role_output(role_id, repaired_filled,
+                                                        projection=request['projection'],
+                                                        limits=self.limits)
 
                         ledger_context = None
                         if ledger_active:
@@ -1895,12 +2060,17 @@ class StatelessRoleInvoker:
                                 provider=provider_name, model=model_name,
                             )
                         if outcome.get('verified') and outcome.get('output') is not None:
-                            repaired_value = outcome['output']
+                            repaired_value, extra_fills = fill_role_context_defaults(
+                                role_id, outcome['output'], request['projection'], self.limits)
+                            if extra_fills:
+                                repair_context_fills.extend(extra_fills)
                             if validator is not None:
                                 message = validator(repaired_value)
                             else:
                                 message = validate_role_output(role_id, repaired_value, projection=request['projection'], limits=self.limits)
                             adaptation_report = copy.deepcopy(outcome.get('adaptation') or {'applied': [], 'semantic_repairs': False})
+                            repair_fill_summary = _context_fill_summary(
+                                list(context_fills) + list(repair_context_fills))
                             envelope = dict(
                                 version=LAYERED_VERSION, kind='layered_role_message',
                                 role=role_id, role_name=profile['name'], layer_index=profile['layer_index'],
@@ -1909,6 +2079,8 @@ class StatelessRoleInvoker:
                                 content=copy.deepcopy(message), adaptation=adaptation_report,
                                 transport='repair', repair=copy.deepcopy(repair_summary), training_eligible=False,
                             )
+                            if repair_fill_summary is not None:
+                                envelope['harness_context_fill'] = copy.deepcopy(repair_fill_summary)
                             public(envelope)
                             self._remember(role_id=role_id, trajectory_id=trajectory_id, invocation_id=invocation_id,
                                            node_id=node_id, status='ACCEPTED', projection=request['projection'],
@@ -1916,6 +2088,7 @@ class StatelessRoleInvoker:
                                            adaptation=adaptation_report, transport='repair',
                                            template_digest=template_digest, schema_digest=schema_digest,
                                            repair=copy.deepcopy(repair_summary),
+                                           harness_context_fill=repair_fill_summary,
                                            run_id=effective_run_id, attempt=attempt, call_kind=call_kind)
                             return envelope
                     except Exception as repair_error:
@@ -1956,6 +2129,7 @@ class StatelessRoleInvoker:
                                     raw=raw if raw_safe else None, adapted=(adapted['value'] if adapted else None),
                                     adaptation=(adapted['report'] if adapted else None), transport=transport,
                                     template_digest=template_digest, schema_digest=schema_digest, error=error,
+                                    harness_context_fill=_context_fill_summary(context_fills),
                                     run_id=effective_run_id, attempt=attempt, call_kind=call_kind)
                     if repair_summary is not None:
                         remember['repair'] = copy.deepcopy(repair_summary)
@@ -1994,6 +2168,7 @@ class StatelessRoleInvoker:
             except Exception:
                 pass
 
+        fill_summary = _context_fill_summary(context_fills)
         envelope = dict(
             version=LAYERED_VERSION, kind='layered_role_message',
             role=role_id, role_name=profile['name'], layer_index=profile['layer_index'],
@@ -2002,12 +2177,15 @@ class StatelessRoleInvoker:
             content=copy.deepcopy(message), adaptation=copy.deepcopy(adapted['report']),
             transport=transport, training_eligible=False,
         )
+        if fill_summary is not None:
+            envelope['harness_context_fill'] = copy.deepcopy(fill_summary)
         public(envelope)
         self._remember(role_id=role_id, trajectory_id=trajectory_id, invocation_id=invocation_id,
                        node_id=node_id, status='ACCEPTED', projection=request['projection'],
                        raw=raw if raw_safe else None, adapted=adapted['value'], message=message,
                        adaptation=adapted['report'], transport=transport,
                        template_digest=template_digest, schema_digest=schema_digest,
+                       harness_context_fill=fill_summary,
                        run_id=effective_run_id, attempt=attempt, call_kind=call_kind)
         recorded = True
         return envelope
