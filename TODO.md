@@ -268,7 +268,7 @@ Codex 在已批准工程范围内可自主连续开发/测试/诊断/修复，�
 
 ## Lightweight BIR/BCS v0.1（2026-12-22 提案，待实施）
 提案：~/文档/ChatGPT/Smart Small Language Model/MINARI_BIR_BCS_LIGHTWEIGHT_PYTHON_V0.1_PROPOSAL.md（基线 1031da1）
-- [ ] A 先修 CP 来源错配（_safe_relative/_longest_common_run 哈希错配隔离、verify_source、sidecar）
+- [x] A 先修 CP 来源错配（_safe_relative/_longest_common_run 哈希错配隔离、verify_source、sidecar）
 - [ ] B 证据路由（decide_gap、claimed/confirmed 分离、L1 过度阻塞修复）
 - [ ] C 紧凑视图 lightweight.py（依赖 B）
 - [ ] C.1 最小跨语言验证（依赖 C，离线协议试验）

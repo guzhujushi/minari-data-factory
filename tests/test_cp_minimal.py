@@ -1,4 +1,10 @@
-"""Deterministic offline CP minimal-slice acceptance tests."""
+"""Deterministic offline CP minimal-slice acceptance tests.
+
+New (A 先修 CP): verify_source / hash_policy / sidecar-adjacent source
+verification tests.  They use a minimal constructed Git repo under a temp
+directory and do not depend on the real source commit or untracked runs.
+"""
+import ast
 import hashlib
 import json
 import os
@@ -9,9 +15,11 @@ import unittest
 from pathlib import Path
 
 from data_factory.cp_minimal import (
-    CPReject, VERSION, _environment_failure, _run_runner, answer_body_source,
-    canonical, classify_function, derive, enforce_same_source_split,
-    find_definition, git_show, mask_function, scan_public_files,
+    CPReject, HASH_POLICY, VERSION, _environment_failure, _run_runner,
+    _source_record, answer_body_source, canonical, classify_function, derive,
+    enforce_same_source_split, file_source_check, find_definition, git_show,
+    mask_function, newline_style, scan_public_files, sha256_text,
+    verify_source,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -267,6 +275,19 @@ class CPMinimalTests(unittest.TestCase):
         self.assertIsNone(_environment_failure(
             {"returncode": 1, "stdout": "", "stderr": "AssertionError: expected UNKNOWN\n"}, "synthetic"))
 
+    def test_derived_records_verify_source_under_hash_policy(self):
+        """A 先修 CP：正式派生流程在 _source_record/derive 处走 verify_source。"""
+        manifest = self.read_json("private/PRIVATE_MANIFEST.json")
+        self.assertEqual(manifest["source"]["hash_policy"], HASH_POLICY)
+        self.assertIs(manifest["source"]["source_verified"], True)
+        reproducibility = self.read_json("reproducibility.json")
+        self.assertEqual(reproducibility["source"]["hash_policy"], HASH_POLICY)
+        self.assertIs(reproducibility["source"]["source_verified"], True)
+        self.assertTrue(verify_source(
+            self.source, self.config["source"]["symbol"],
+            (manifest["source"]["start_line"], manifest["source"]["end_line"]),
+            manifest["source"]["function_sha256"]))
+
 
 class CPMinimalMaskingTests(unittest.TestCase):
     def test_mask_preserves_decorators_signature_and_docstring(self):
@@ -297,6 +318,208 @@ class CPMinimalMaskingTests(unittest.TestCase):
         self.assertEqual(classify_function(forward, node_f, path="a.py")[0], "pure_forwarding")
         self.assertEqual(classify_function(constant, node_g, path="b.py")[0], "constant")
         self.assertEqual(classify_function(constant, node_g, path="b.generated.py")[0], "generated")
+
+
+class VerifySourceCPTests(unittest.TestCase):
+    """A 先修 CP：verify_source 按限定名 + 一基闭区间范围唯一匹配。"""
+
+    SOURCE = (
+        "# 中文模块注释：来源验证夹具\n"
+        "import re\n"
+        "\n"
+        "@decorated\n"
+        "def target(a):\n"
+        '    """契约：返回 a + 1（中文 docstring 与中文注释）。"""\n'
+        "    marker = a + 1\n"
+        "    return marker\n"
+        "\n"
+        "class Dup:\n"
+        "    def method(self):\n"
+        "        \"\"\"first\"\"\"\n"
+        "        return 'first'\n"
+        "class Dup:\n"
+        "    def method(self):\n"
+        "        \"\"\"second\"\"\"\n"
+        "        return 'second'\n"
+    )
+
+    def _segment(self, symbol, span):
+        tree = ast.parse(self.SOURCE)
+        node = [item for name, item in cp_walk(tree)
+                if name == symbol and (item.lineno, item.end_lineno) == span][0]
+        return ast.get_source_segment(self.SOURCE, node)
+
+    def test_verify_source_offset_span_and_digest(self):
+        segment = self._segment("target", (5, 8))
+        self.assertTrue(verify_source(self.SOURCE, "target", (5, 8), sha256_text(segment)))
+        self.assertFalse(verify_source(self.SOURCE, "target", (5, 8), "0" * 64))
+
+    def test_verify_source_span_mismatch_false(self):
+        segment = self._segment("target", (5, 8))
+        self.assertFalse(verify_source(self.SOURCE, "target", (5, 7), sha256_text(segment)))
+        self.assertFalse(verify_source(self.SOURCE, "target", (6, 8), sha256_text(segment)))
+
+    def test_verify_source_symbol_not_found_false(self):
+        self.assertFalse(verify_source(self.SOURCE, "nope", (5, 8), "0" * 64))
+
+    def test_verify_source_same_name_method_disambiguated_by_span(self):
+        first = self._segment("Dup.method", (11, 13))
+        second = self._segment("Dup.method", (15, 17))
+        self.assertNotEqual(first, second)
+        self.assertTrue(verify_source(self.SOURCE, "Dup.method", (11, 13), sha256_text(first)))
+        self.assertTrue(verify_source(self.SOURCE, "Dup.method", (15, 17), sha256_text(second)))
+        self.assertFalse(verify_source(self.SOURCE, "Dup.method", (11, 13), sha256_text(second)))
+
+    def test_verify_source_decorators_excluded_from_segment(self):
+        segment = self._segment("target", (5, 8))
+        self.assertTrue(segment.splitlines()[0].startswith("def target"))
+        self.assertNotIn("@decorated", segment)
+
+    def test_verify_source_chinese_utf8_digest(self):
+        segment = self._segment("target", (5, 8))
+        expected = hashlib.sha256(segment.encode("utf-8")).hexdigest()
+        self.assertIn("中文", segment)
+        self.assertTrue(verify_source(self.SOURCE, "target", (5, 8), expected))
+
+    def test_verify_source_crlf_source(self):
+        crlf = self.SOURCE.replace("\n", "\r\n")
+        tree = ast.parse(crlf)
+        node = [item for name, item in cp_walk(tree)
+                if name == "target" and item.lineno == 5][0]
+        segment = ast.get_source_segment(crlf, node)
+        self.assertIn("\r\n", segment)
+        self.assertTrue(verify_source(crlf, "target", (node.lineno, node.end_lineno),
+                                      sha256_text(segment)))
+
+    def test_verify_source_empty_digest_rejects(self):
+        with self.assertRaises(CPReject) as context:
+            verify_source(self.SOURCE, "target", (5, 8), "")
+        self.assertEqual(context.exception.code, "empty_digest")
+        with self.assertRaises(CPReject) as context:
+            verify_source(self.SOURCE, "target", (5, 8), None)
+        self.assertEqual(context.exception.code, "empty_digest")
+
+    def test_verify_source_empty_source_rejects(self):
+        with self.assertRaises(CPReject) as context:
+            verify_source("", "target", (1, 2), "0" * 64)
+        self.assertEqual(context.exception.code, "empty_source")
+
+    def test_verify_source_unparseable_rejects(self):
+        with self.assertRaises(CPReject) as context:
+            verify_source("def broken(:\n", "broken", (1, 2), "0" * 64)
+        self.assertEqual(context.exception.code, "source_syntax_error")
+
+    def test_verify_source_invalid_span_rejects(self):
+        with self.assertRaises(CPReject) as context:
+            verify_source(self.SOURCE, "target", (5,), "0" * 64)
+        self.assertEqual(context.exception.code, "invalid_span")
+
+    def test_verify_source_empty_segment_rejects(self):
+        original = ast.get_source_segment
+        try:
+            ast.get_source_segment = lambda *args, **kwargs: None
+            with self.assertRaises(CPReject) as context:
+                verify_source(self.SOURCE, "target", (5, 8), "0" * 64)
+        finally:
+            ast.get_source_segment = original
+        self.assertEqual(context.exception.code, "empty_source_segment")
+
+    def test_newline_style(self):
+        self.assertEqual(newline_style("a\nb"), "lf")
+        self.assertEqual(newline_style("a\r\nb"), "crlf")
+        self.assertEqual(newline_style("a\nb\r\nc"), "mixed")
+        self.assertEqual(newline_style("ab"), "none")
+
+
+def cp_walk(tree):
+    def visit(node, prefix=()):
+        for child in getattr(node, "body", []):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                yield ".".join((*prefix, child.name)), child
+            elif isinstance(child, ast.ClassDef):
+                yield from visit(child, (*prefix, child.name))
+    yield from visit(tree)
+
+
+class MinimalRepoSourceRecordTests(unittest.TestCase):
+    """A 先修 CP：最小构造 Git 仓库上的 _source_record / file_source_check。
+
+    不依赖真实来源提交与未跟踪 runs 目录。
+    """
+
+    MOD = '"""Module."""\n\n\ndef value(x):\n    """Return x doubled."""\n    return x * 2\n'
+
+    @classmethod
+    def setUpClass(cls):
+        cls.temp = tempfile.TemporaryDirectory()
+        cls.root = Path(cls.temp.name)
+        (cls.root / "pkg").mkdir()
+        (cls.root / "pkg" / "mod.py").write_text(cls.MOD, encoding="utf-8")
+        cls._git("init")
+        cls._git("config", "user.email", "df@example.invalid")
+        cls._git("config", "user.name", "df-test")
+        cls._git("config", "core.autocrlf", "false")
+        cls._git("config", "core.safeguardcrlf", "false")
+        cls._git("add", "pkg/mod.py")
+        cls._git("commit", "-m", "add mod")
+        cls.commit_lf = cls._git("rev-parse", "HEAD").strip()
+        (cls.root / "pkg" / "mod.py").write_bytes(cls.MOD.replace("\n", "\r\n").encode("utf-8"))
+        cls._git("add", "pkg/mod.py")
+        cls._git("commit", "-m", "crlf mod")
+        cls.commit_crlf = cls._git("rev-parse", "HEAD").strip()
+
+    @classmethod
+    def _git(cls, *args):
+        result = subprocess.run(
+            ["git", "-c", "safe.directory=*", *args], cwd=str(cls.root),
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+        if result.returncode != 0:
+            raise AssertionError("git failed: %s\n%s" % (args, result.stderr.decode()))
+        return result.stdout.decode()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.temp.cleanup()
+
+    def _config(self, commit):
+        return {"repo": "minimal-constructed-repo", "commit": commit,
+                "path": "pkg/mod.py", "symbol": "value"}
+
+    def test_source_record_carries_hash_policy_and_verification(self):
+        source = git_show(self.root, self.commit_lf, "pkg/mod.py")
+        _, node = find_definition(source, "value")
+        record = _source_record(self.root, self._config(self.commit_lf), source, node,
+                                "Return x doubled.")
+        self.assertEqual(record["hash_policy"], HASH_POLICY)
+        self.assertIs(record["source_verified"], True)
+        self.assertTrue(verify_source(source, "value",
+                                      (record["start_line"], record["end_line"]),
+                                      record["function_sha256"]))
+
+    def test_file_source_check_lf_raw_bytes_reverify(self):
+        source = git_show(self.root, self.commit_lf, "pkg/mod.py")
+        details = file_source_check(self.root, self.commit_lf, "pkg/mod.py", source)
+        self.assertIs(details["raw_bytes_match_text"], True)
+        self.assertEqual(details["encoding"], "utf-8")
+        self.assertEqual(details["newlines"], "lf")
+        self.assertEqual(details["file_raw_bytes_sha256"], details["file_text_sha256"])
+
+    def test_file_source_check_crlf_raw_bytes_reverify(self):
+        source = git_show(self.root, self.commit_crlf, "pkg/mod.py")
+        details = file_source_check(self.root, self.commit_crlf, "pkg/mod.py", source)
+        self.assertIs(details["raw_bytes_match_text"], True)
+        self.assertEqual(details["newlines"], "crlf")
+        self.assertEqual(details["file_raw_bytes_sha256"], details["file_text_sha256"])
+        self.assertTrue(verify_source(source, "value", (4, 6),
+                                      sha256_text(ast.get_source_segment(
+                                          source, find_definition(source, "value")[1]))))
+
+    def test_file_source_check_tampered_text_flags_mismatch(self):
+        source = git_show(self.root, self.commit_lf, "pkg/mod.py")
+        details = file_source_check(self.root, self.commit_lf, "pkg/mod.py",
+                                    source + "  # tampered\n")
+        self.assertIs(details["raw_bytes_match_text"], False)
+        self.assertNotEqual(details["file_raw_bytes_sha256"], details["file_text_sha256"])
 
 
 if __name__ == "__main__":

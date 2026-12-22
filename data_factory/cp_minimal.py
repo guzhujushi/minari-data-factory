@@ -26,6 +26,7 @@ PUBLIC_MANIFEST_SCHEMA = "df-cp-public-manifest-0.1"
 PRIVATE_MANIFEST_SCHEMA = "df-cp-private-manifest-0.1"
 SOURCE_SCHEMA = "df-cp-source-0.1"
 RESULT_SCHEMA = "df-cp-result-0.1"
+HASH_POLICY = "ast_segment_utf8_v1"
 COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
 GENERATED_MARKERS = (
     "code generated",
@@ -60,6 +61,17 @@ def sha256_bytes(data: bytes) -> str:
 
 def sha256_text(text: str) -> str:
     return sha256_bytes(text.encode("utf-8"))
+
+
+def newline_style(text: str) -> str:
+    """Record the dominant newline style of a decoded source text."""
+    crlf = text.count("\r\n")
+    lone_lf = text.count("\n") - crlf
+    lone_cr = text.count("\r") - crlf
+    styles = [name for name, count in (("crlf", crlf), ("lf", lone_lf), ("cr", lone_cr)) if count]
+    if not styles:
+        return "none"
+    return "mixed" if len(styles) > 1 else styles[0]
 
 
 def write_text(path: Path, text: str) -> None:
@@ -154,6 +166,62 @@ def find_definition(source: str, symbol: str):
         raise CPReject("symbol_not_found" if not matches else "ambiguous_symbol",
                        "expected exactly one function definition", symbol=symbol, count=len(matches))
     return tree, matches[0]
+
+
+def verify_source(full: str, symbol: str, span: tuple[int, int], digest: str) -> bool:
+    """Verify that ``digest`` is the SHA-256 (UTF-8) of the source segment of
+    the unique function whose qualified name is ``symbol`` at the 1-based
+    closed line ``span`` in ``full``.
+
+    Matching is by qualified name plus exact line span, so a raw AST is only
+    ever paired with the raw text it was parsed from; any ambiguity or
+    mismatch returns ``False``.  Structural violations raise ``CPReject``:
+    empty or non-text input, an unparseable source, an invalid span, an empty
+    digest (never an empty-string digest fallback) or an empty segment.
+    """
+    if not isinstance(digest, str) or not digest:
+        raise CPReject("empty_digest", "digest must be a non-empty hex string")
+    if not isinstance(full, str) or not full:
+        raise CPReject("empty_source", "full source text must be non-empty")
+    try:
+        expected = (int(span[0]), int(span[1]))
+    except (TypeError, ValueError, IndexError) as error:
+        raise CPReject("invalid_span", "span must be a (start, end) line pair",
+                       span=span) from error
+    try:
+        tree = ast.parse(full)
+    except SyntaxError as error:
+        raise CPReject("source_syntax_error", str(error), symbol=symbol) from error
+    matched = [node for name, node in _walk_functions(tree)
+               if name == symbol and (node.lineno, node.end_lineno) == expected]
+    if len(matched) != 1:
+        return False
+    segment = ast.get_source_segment(full, matched[0])
+    if not segment or not segment.strip():
+        raise CPReject("empty_source_segment", "recovered source segment is empty",
+                       symbol=symbol, span=list(expected))
+    return sha256_text(segment) == digest
+
+
+def file_source_check(repo_root: Path, commit: str, path: str, source: str) -> dict:
+    """Re-verify a decoded source text on the Git raw blob bytes.
+
+    Under ``hash_policy=ast_segment_utf8_v1`` the function digest hashes the
+    UTF-8 AST segment (decorators excluded); the file digest is additionally
+    re-verified on the raw Git bytes with encoding and newline style recorded.
+    """
+    raw = _git_bytes(repo_root, "show", f"{commit}:{path}")
+    try:
+        decoded = raw.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise CPReject("source_not_utf8", str(error), path=path, commit=commit) from error
+    return {
+        "file_raw_bytes_sha256": sha256_bytes(raw),
+        "file_text_sha256": sha256_text(source),
+        "raw_bytes_match_text": decoded == source,
+        "encoding": "utf-8",
+        "newlines": newline_style(source),
+    }
 
 
 def _docstring_nodes(node):
@@ -419,7 +487,7 @@ def enforce_same_source_split(lineage_group_id: str, requested_split: str, exist
 
 def _source_record(repo_root: Path, source_cfg: dict, source: str, node, doc_text: str | None) -> dict:
     path, symbol, commit = source_cfg["path"], source_cfg["symbol"], source_cfg["commit"]
-    return {
+    record = {
         "repo": source_cfg["repo"],
         "commit": commit,
         "path": path,
@@ -431,8 +499,16 @@ def _source_record(repo_root: Path, source_cfg: dict, source: str, node, doc_tex
         "function_sha256": sha256_text(function_source(source, node)),
         "function_ast_sha256": normalized_ast_digest(node),
         "docstring_sha256": sha256_text(doc_text) if doc_text is not None else None,
+        "hash_policy": HASH_POLICY,
         "fixed_source": True,
     }
+    if not verify_source(source, symbol, (node.lineno, node.end_lineno),
+                         record["function_sha256"]):
+        raise CPReject("source_digest_mismatch",
+                       "recorded function digest does not verify against the pinned source",
+                       path=path, symbol=symbol, commit=commit)
+    record["source_verified"] = True
+    return record
 
 
 def _public_basis(basis_items: list[dict], commit: str) -> list[dict]:
@@ -1350,6 +1426,8 @@ def derive(config_path: Path, output_dir: Path, *, repo_root: Path | None = None
             "path": config["source"]["path"], "symbol": config["source"]["symbol"],
             "git_blob": analysed["source_record"]["git_blob"],
             "file_sha256": analysed["source_record"]["file_sha256"],
+            "hash_policy": analysed["source_record"]["hash_policy"],
+            "source_verified": analysed["source_record"]["source_verified"],
         },
         "target": {"path": config["source"]["path"], "symbol": config["source"]["symbol"]},
         "seed": config["seed"],

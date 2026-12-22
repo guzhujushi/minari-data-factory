@@ -40,6 +40,7 @@ import httpx
 from jsonschema import Draft202012Validator
 
 from . import l2_ablation as ablation
+from . import cp_minimal as cp
 from . import gap_compensation as gaps
 from . import l2_behavior_plan as bp
 from . import l2_gap_experiment as old_exp
@@ -1100,10 +1101,42 @@ def _slice_lines(full_source, spans):
     return '\n\n'.join(chunk.rstrip('\n') for chunk in chunks) + '\n'
 
 
+def _slice_span_map(full_source, spans):
+    """Map each original 1-based closed span to its slice coordinates.
+
+    Rows are [orig_start, orig_end, slice_start, slice_end]; the join blank
+    line between spans carries no original coordinates.  Chunk text is
+    rstripped exactly as in _slice_lines.
+    """
+    lines = full_source.splitlines(keepends=True)
+    span_map = []
+    consumed = 0
+    for index, (start, end) in enumerate(spans):
+        chunk = ''.join(lines[start - 1:end]).rstrip('\n')
+        chunk_lines = 0 if not chunk else chunk.count('\n') + 1
+        if index > 0:
+            consumed += 1  # join blank line: no original coordinates
+        slice_start = consumed + 1
+        slice_end = (slice_start + chunk_lines - 1) if chunk_lines else (slice_start - 1)
+        span_map.append([int(start), int(end), slice_start, slice_end])
+        consumed += chunk_lines
+    return span_map
+
+
 def _source_ref_for_cp(*, repo_root, commit, path, symbol, full_source, orig_node):
-    """Build a complete real CP source_ref; commit is always the real Git SHA."""
+    """Build a complete real CP source_ref; commit is always the real Git SHA.
+
+    ``orig_node`` must come from parsing ``full_source`` itself: the raw AST
+    is only paired with the raw text, and slice ASTs exist for masking only.
+    """
     blob = _git_blob_at(repo_root, commit, path)
-    function_source = ast.get_source_segment(full_source, orig_node) or ''
+    function_source = ast.get_source_segment(full_source, orig_node)
+    if not function_source or not function_source.strip():
+        raise ValueError('empty source segment for ' + symbol)
+    function_sha256 = _sha256_text(function_source)
+    if not cp.verify_source(full_source, symbol,
+                            (orig_node.lineno, orig_node.end_lineno), function_sha256):
+        raise ValueError('source digest verification failed for ' + symbol)
     return {
         'repo': SOURCE_REPO,
         'commit': commit,
@@ -1111,14 +1144,59 @@ def _source_ref_for_cp(*, repo_root, commit, path, symbol, full_source, orig_nod
         'symbol': symbol,
         'git_blob': blob,
         'file_sha256': _sha256_text(full_source),
-        'function_sha256': _sha256_text(function_source),
+        'function_sha256': function_sha256,
         'start_line': orig_node.lineno,
         'end_line': orig_node.end_lineno,
+        'hash_policy': cp.HASH_POLICY,
         'source_kind': 'real_repo_slice_experiment',
         'experiment_source': False,
         'license': 'local_authored_prototype_no_root_license_file',
         'license_status': 'PENDING_REVIEW_NO_ROOT_LICENSE_FILE',
         'training_eligible': False,
+    }
+
+
+def _source_sidecar(*, ref, spans, original_source, masked_info, license_receipt,
+                    repo_root):
+    """Build the new source sidecar for one CP task (training_eligible=false).
+
+    All ranges are 1-based closed intervals; span_map rows are
+    [orig_start, orig_end, slice_start, slice_end] and the join blank line
+    between spans carries no original coordinates.  The recorded git blob and
+    function digest are re-verified against the pinned Git content before the
+    sidecar is accepted.
+    """
+    commit, path = ref['commit'], ref['path']
+    if ref.get('git_blob') != _git_blob_at(repo_root, commit, path):
+        raise ValueError('git_blob mismatch for ' + path + ' at ' + commit)
+    if not cp.verify_source(original_source, ref['symbol'],
+                            (ref['start_line'], ref['end_line']),
+                            ref['function_sha256']):
+        raise ValueError('source digest unverified for ' + str(ref.get('symbol')))
+    slice_text = _slice_lines(original_source, [tuple(span) for span in spans])
+    slice_lines = slice_text.splitlines(keepends=True)
+    source_lines = original_source.splitlines(keepends=True)
+    for orig_start, orig_end, slice_start, slice_end in _slice_span_map(original_source, spans):
+        mapped = ''.join(slice_lines[slice_start - 1:slice_end])
+        original = ''.join(source_lines[orig_start - 1:orig_end])
+        if mapped.rstrip('\n') != original.rstrip('\n'):
+            raise ValueError('span map inconsistent with slice text: ' + str(ref.get('symbol')))
+    return {
+        'schema_version': 'df-cp-source-sidecar-0.1',
+        'training_eligible': False,
+        'source_ref': dict(ref),
+        'original_span': [[int(start), int(end)] for start, end in spans],
+        'slice_span': [1, len(slice_lines)],
+        'masked_span': [int(masked_info['masked_start_line']),
+                        int(masked_info['masked_end_line'])],
+        'span_map': _slice_span_map(original_source, spans),
+        'hash_policy': cp.HASH_POLICY,
+        'hash_policy_details': {
+            'segment_definition': ('sha256 of the UTF-8 AST source segment of the unique '
+                                   'qualified-name node; decorators excluded'),
+            **cp.file_source_check(repo_root, commit, path, original_source),
+        },
+        'license_receipt': dict(license_receipt),
     }
 
 
@@ -1168,11 +1246,22 @@ def _contamination_check(repo_root, task_id, function, path, commit):
 
 def _cp_task_common(*, task_id, function, path, signature, return_type, masked_source,
                     original_source, spans, masked_info, source_refs, cp_match_kind,
+                    repo_root,
                     description, constraints, hidden_cases, obligations, expected_semantics,
                     missing_facts=(), oracle_type='hidden_assertions', extra=None):
     params = layered.signature_parameters(signature)
     snapshot = layered.L3PatchSnapshot({path: masked_source})
     provenance = bp.source_provenance_summary(source_refs)
+    license_check = {
+        'status': 'PENDING_REVIEW_NO_ROOT_LICENSE_FILE',
+        'root_license_file_present': False,
+        'note': 'locally authored prototype; no third-party source copied; no root LICENSE '
+                'file at the pinned commit; experiment only, training_eligible=false',
+        'training_eligible': False,
+    }
+    source_sidecar = _source_sidecar(
+        ref=source_refs[0], spans=list(spans), original_source=original_source,
+        masked_info=masked_info, license_receipt=license_check, repo_root=repo_root)
     task = dict(
         id=task_id,
         category='cp',
@@ -1201,13 +1290,8 @@ def _cp_task_common(*, task_id, function, path, signature, return_type, masked_s
         source_refs=list(source_refs),
         source_provenance=provenance,
         contamination_check=copy.deepcopy((source_refs[0] or {}).get('contamination') or {}),
-        license_check={
-            'status': 'PENDING_REVIEW_NO_ROOT_LICENSE_FILE',
-            'root_license_file_present': False,
-            'note': 'locally authored prototype; no third-party source copied; no root LICENSE '
-                    'file at the pinned commit; experiment only, training_eligible=false',
-            'training_eligible': False,
-        },
+        license_check=license_check,
+        source_sidecar=source_sidecar,
         mask_info=dict(masked_info, slice_spans=list(spans)),
         training_eligible=False,
     )
@@ -1286,15 +1370,12 @@ def _cp_tasks(repo_root, commit):
     safe_masked, safe_info = _mask_function_body(
         safe_slice, '_safe_relative',
         f'df-l2-ndt masked target: {cp_path}::_safe_relative')
-    # Keep masked line numbers relative to the real slice; re-locate after masking.
-    safe_slice_tree = ast.parse(safe_slice)
-    safe_orig_node_in_slice = _find_function_node(safe_slice_tree, '_safe_relative')
+    # The source_ref uses the node from the full-file parse only; the slice
+    # parse exists for masking and its line numbers never enter the ref.
     safe_ref = _source_ref_for_cp(
         repo_root=repo_root, commit=commit, path=cp_path,
         symbol='_safe_relative', full_source=cp_full,
-        orig_node=safe_orig_node_in_slice)
-    # start_line/end_line refer to the real file, not the slice.
-    safe_ref['start_line'], safe_ref['end_line'] = safe_orig_span
+        orig_node=safe_node)
     safe_ref['slice_spans'] = [list(reject_span), list(safe_orig_span)]
     safe_ref['slice_note'] = 'compact two-span real slice: class CPReject + _safe_relative'
     safe_ref['contamination'] = _contamination_check(
@@ -1332,8 +1413,7 @@ def _cp_tasks(repo_root, commit):
     run_ref = _source_ref_for_cp(
         repo_root=repo_root, commit=commit, path=cp_path,
         symbol='_longest_common_run', full_source=cp_full,
-        orig_node=_find_function_node(ast.parse(run_slice), '_longest_common_run'))
-    run_ref['start_line'], run_ref['end_line'] = run_span
+        orig_node=run_node)
     run_ref['slice_spans'] = [list(run_span)]
     run_ref['slice_note'] = 'compact real function slice: _longest_common_run'
     run_ref['contamination'] = _contamination_check(
@@ -1394,6 +1474,7 @@ def _cp_tasks(repo_root, commit):
             masked_source=legacy_masked, original_source=runtime_full,
             spans=[[1, len(runtime_full.splitlines())]], masked_info=legacy_info,
             source_refs=[legacy_ref], cp_match_kind='partial_reusable',
+            repo_root=repo_root,
             description=(
                 '补全 data_factory/runtime_metrics.py 中的 legacy_binding_counts(rows: list) -> dict：'
                 '遍历每条 row 的 run.records，统计 evidence.review.binding_oracle 裁决次数'
@@ -1416,6 +1497,7 @@ def _cp_tasks(repo_root, commit):
             masked_source=safe_masked, original_source=cp_full,
             spans=[list(reject_span), list(safe_orig_span)], masked_info=safe_info,
             source_refs=[safe_ref], cp_match_kind='no_match',
+            repo_root=repo_root,
             description=(
                 '补全 data_factory/cp_minimal.py 中的 _safe_relative(path)：校验仓库相对路径；'
                 '拒绝以斜杠开头、含反斜杠、空段、点号段或双点的路径，非法时抛出 CPReject，'
@@ -1436,6 +1518,7 @@ def _cp_tasks(repo_root, commit):
             masked_source=run_masked, original_source=cp_full,
             spans=[list(run_span)], masked_info=run_info,
             source_refs=[run_ref], cp_match_kind='similar_different_contract',
+            repo_root=repo_root,
             description=(
                 '补全 data_factory/cp_minimal.py 中的 _longest_common_run(left, right) -> int：'
                 '计算两个 token 序列的最长连续公共段长度，任一为空时返回 0；'
@@ -1456,6 +1539,7 @@ def _cp_tasks(repo_root, commit):
             masked_source=matches_masked, original_source=contam_full,
             spans=[[1, len(contam_full.splitlines())]], masked_info=matches_info,
             source_refs=[matches_ref], cp_match_kind='missing_fact',
+            repo_root=repo_root,
             description=(
                 '补全 data_factory/contamination.py 中 ExclusionTable.matches(self, values)：'
                 '依据冻结污染排除表 reports/data_factory/EXCLUSION_v0.1.md 返回与 values 命中的排除项排序列表。'
@@ -4250,6 +4334,7 @@ def run_experiment(*, environ=None, transport=None, store_root=None, config_path
     t_review_inputs = {}
     frozen_projections = {}
     frozen_metadata = {}
+    sidecar_metadata = {}
     shared_repair_events = []
     task_map = {}
     results_by_group = {group: [] for group in GROUPS}
@@ -4349,6 +4434,20 @@ def run_experiment(*, environ=None, transport=None, store_root=None, config_path
             l1_outcomes[task['id']]['projection_error'] = type(error).__name__
             global_stopped = True
             stop_reason = stop_reason or 'projection_error'
+        sidecar = task.get('source_sidecar')
+        if sidecar is not None:
+            sidecar_folder = root / 'source_sidecars'
+            sidecar_folder.mkdir(parents=True, exist_ok=True)
+            sidecar_slug = re.sub(r'[^A-Za-z0-9_.-]+', '_', task['id'])
+            (sidecar_folder / (sidecar_slug + '.json')).write_text(canonical(sidecar) + '\n')
+            sidecar_metadata[task['id']] = dict(
+                source_sidecar_digest=digest(sidecar),
+                hash_policy=sidecar['hash_policy'],
+                original_span=sidecar['original_span'],
+                slice_span=sidecar['slice_span'],
+                masked_span=sidecar['masked_span'],
+                span_map=sidecar['span_map'],
+                training_eligible=False)
         task_copy = copy.deepcopy(task)
         if frozen is not None:
             task_copy['_frozen_projection'] = frozen
@@ -4598,6 +4697,7 @@ def run_experiment(*, environ=None, transport=None, store_root=None, config_path
         token_budget=global_token.snapshot(),
         actual_budget=actual_budget,
         frozen_projections=frozen_metadata,
+        source_sidecars=sidecar_metadata,
         conversion_summary=conversion_summary,
         review_summary=review_summary,
         data_pairing=data_pairing,

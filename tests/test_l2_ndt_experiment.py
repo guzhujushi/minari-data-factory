@@ -6,14 +6,19 @@ retrieval projection, the 48-attempt/token budget hard caps, probe-gate halt,
 independent conversion-equivalence checks, missing-fact handling, provenance,
 resume replay, and report rendering.  Every record stays training_eligible=False.
 """
+import ast
 import copy
+import hashlib
 import json
+import re
+import subprocess
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import httpx
 
+from data_factory import cp_minimal as cp
 from data_factory import l2_ablation as ablation
 from data_factory import l2_behavior_plan as bp
 from data_factory import l2_ndt_experiment as ndt
@@ -580,6 +585,322 @@ class NDTExperimentOfflineTests(unittest.TestCase):
             self.assertNotIn('sk-', report)
             self.assertNotIn('test-university-key', canonical(summary))
             self.assertNotIn('test-deepseek-key', canonical(summary))
+
+
+# ---------------------------------------------------------------------------
+# 工单 A 先修 CP：来源错配隔离 / verify_source / source sidecar 回归
+#
+# 以下夹具构造一个最小本地 git 仓库（3 个文件、1 个提交），只用于离线复核
+# _cp_tasks 的 source_ref 门禁与 source sidecar；不是正式训练来源
+# （所有记录 training_eligible=false）。
+# ---------------------------------------------------------------------------
+
+MINI_RUNTIME_SOURCE = '''\
+"""Minimal runtime_metrics fixture for offline sidecar regression (not production).
+
+本夹具文件仅用于离线回归测试，不得作为正式训练来源。
+"""
+
+
+def legacy_binding_counts(rows):
+    """统计 binding_oracle 裁决次数与唯一被接受绑定引用。"""
+    verdicts = {}
+    unique_refs = set()
+    for row in rows:
+        unit = row.get('unit')
+        verify = row.get('verify') or {}
+        for ref in verify.get('bindings') or []:
+            unique_refs.add((unit, ref))
+        for record in (row.get('run') or {}).get('records') or []:
+            review = (record.get('evidence') or {}).get('review') or {}
+            verdict = review.get('binding_oracle', 'UNKNOWN')
+            verdicts[verdict] = verdicts.get(verdict, 0) + 1
+    return {'oracle_verdict_steps': verdicts,
+            'unique_accepted_binding_refs': len(unique_refs)}
+'''
+
+MINI_CP_SOURCE = '''\
+"""Minimal cp_minimal fixture for offline sidecar regression (not production).
+
+本夹具文件仅用于离线回归测试，不得作为正式训练来源。
+"""
+
+
+class CPReject(Exception):
+    """夹具拒绝异常（非生产标记）。"""
+
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+def _safe_relative(path):
+    if not isinstance(path, str) or not path:
+        raise CPReject('bad_path', 'path is empty or not a string (secret_marker_canary_a)')
+    if path.startswith('/') or path.endswith('/'):
+        raise CPReject('bad_path', 'absolute or trailing slash in ' + path)
+    if any(part in ('.', '..') or not part for part in path.split('/')):
+        raise CPReject('bad_segment', 'invalid segment in ' + path)
+    return path
+
+
+def _longest_common_run(left, right):
+    """返回两个 token 序列的最长连续公共段长度。"""
+    if not left or not right:
+        return 0
+    best = 0
+    for start_left in range(len(left)):
+        for start_right in range(len(right)):
+            length = 0
+            while (start_left + length < len(left)
+                   and start_right + length < len(right)
+                   and left[start_left + length] == right[start_right + length]):
+                length += 1
+            best = max(best, length)
+    # canary: secret_marker_canary_b
+    return best
+'''
+
+MINI_CONTAM_SOURCE = '''\
+"""Minimal contamination exclusion fixture for offline sidecar regression (not production).
+
+本夹具文件仅用于离线回归测试，不得作为正式训练来源。
+"""
+
+
+class ExclusionTable:
+    """Content-addressed exclusion table (fixture, not the frozen v0.1 table)."""
+
+    def __init__(self, entries):
+        self.entries = entries
+
+    def matches(self, values):
+        """返回与 values 命中的排除项排序列表。"""
+        hits = set()
+        for entry in self.entries:
+            for value in values:
+                if value in entry['terms']:
+                    hits.add(entry['term'])
+        # canary: secret_marker_canary_c
+        return sorted(hits)
+'''
+
+
+def _build_minimal_cp_repo(root, *, crlf=False):
+    """创建最小离线 git 仓库（3 个夹具文件、1 个提交），返回 HEAD commit。
+
+    CRLF 模式下以 CRLF 原字节写入并禁用 autocrlf，使 git 原样保留 CRLF
+    字节（用于原字节复核路径）。
+    """
+    root = Path(root)
+    fixtures = (
+        ('data_factory/runtime_metrics.py', MINI_RUNTIME_SOURCE),
+        ('data_factory/cp_minimal.py', MINI_CP_SOURCE),
+        ('data_factory/contamination.py', MINI_CONTAM_SOURCE),
+    )
+    for rel_path, text in fixtures:
+        target = root / rel_path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if crlf:
+            target.write_bytes(text.replace('\n', '\r\n').encode('utf-8'))
+        else:
+            target.write_text(text, encoding='utf-8')
+
+    def git(*args):
+        subprocess.run(
+            ['git', '-c', 'safe.directory=*', '-c', 'commit.gpgsign=false'] + list(args),
+            cwd=str(root), check=True,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    git('init', '-q')
+    git('config', 'user.email', 'ndt-fixture@example.invalid')
+    git('config', 'user.name', 'ndt-fixture')
+    git('config', 'core.autocrlf', 'false')
+    git('config', 'core.safeguardcrlf', 'false')
+    git('add', 'data_factory')
+    git('commit', '-q', '-m', 'minimal cp source fixture (offline regression only)')
+    commit = subprocess.run(
+        ['git', '-c', 'safe.directory=*', 'rev-parse', 'HEAD'],
+        cwd=str(root), check=True, capture_output=True, text=True).stdout.strip()
+    assert re.fullmatch(r'[0-9a-f]{40}', commit)
+    return commit
+
+
+class NDTSourceSidecarCPTests(unittest.TestCase):
+    """工单 A 先修 CP 回归：来源错配隔离、verify_source、source sidecar。
+
+    全程离线（本地 git 仓库 + 无模型调用）；所有记录 training_eligible=false。
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = TemporaryDirectory()
+        root = Path(cls._tmp.name)
+        cls.repo_root = root / 'repo'
+        cls.commit = _build_minimal_cp_repo(cls.repo_root)
+        cls.crlf_root = root / 'repo-crlf'
+        cls.crlf_commit = _build_minimal_cp_repo(cls.crlf_root, crlf=True)
+        cls.tasks = {task['id']: task for task in ndt._cp_tasks(cls.repo_root, cls.commit)}
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._tmp.cleanup()
+
+    def _full_source(self, ref):
+        return ndt._git_show_at(self.repo_root, self.commit, ref['path'])
+
+    def test_cp_task_ids_and_sidecar_presence(self):
+        self.assertEqual(sorted(self.tasks), sorted(ndt.CP_TASK_IDS))
+        for task in self.tasks.values():
+            self.assertIn('source_sidecar', task)
+            self.assertFalse(task['training_eligible'])
+
+    def test_all_four_source_refs_verify_under_hash_policy(self):
+        for task in self.tasks.values():
+            ref = task['source_refs'][0]
+            full = self._full_source(ref)
+            self.assertEqual(ref['hash_policy'], cp.HASH_POLICY)
+            self.assertTrue(cp.verify_source(full, ref['symbol'],
+                                             (ref['start_line'], ref['end_line']),
+                                             ref['function_sha256']))
+            node = ndt._find_function_node(ast.parse(full), ref['symbol'])
+            recomputed = hashlib.sha256(
+                ast.get_source_segment(full, node).encode('utf-8')).hexdigest()
+            self.assertEqual(recomputed, ref['function_sha256'])
+            self.assertEqual((node.lineno, node.end_lineno),
+                             (ref['start_line'], ref['end_line']))
+
+    def test_old_slice_node_digest_reproduces_mismatch(self):
+        """旧实现用切片 parse 出的节点对全文取段，产生错配哈希。
+
+        两 span 切片（safe）与单 span 偏移切片（run）的旧式 digest 与
+        修正后 digest 不一致；整文件切片（legacy、matches）行号不偏移，
+        新旧 digest 相同（对照组）。
+        """
+        for task_id in ('cp:safe_relative', 'cp:longest_common_run'):
+            task = self.tasks[task_id]
+            ref = task['source_refs'][0]
+            full = self._full_source(ref)
+            slice_text = ndt._slice_lines(full, [tuple(s) for s in ref['slice_spans']])
+            slice_node = ndt._find_function_node(ast.parse(slice_text), ref['symbol'])
+            old_segment = ast.get_source_segment(full, slice_node) or ''
+            old_digest = hashlib.sha256(old_segment.encode('utf-8')).hexdigest()
+            self.assertNotEqual(old_digest, ref['function_sha256'], task_id)
+        for task_id in ('cp:legacy_binding_counts', 'cp:exclusion_table_missing_fact'):
+            task = self.tasks[task_id]
+            ref = task['source_refs'][0]
+            full = self._full_source(ref)
+            slice_text = ndt._slice_lines(full, [tuple(s) for s in ref['slice_spans']])
+            slice_node = ndt._find_function_node(ast.parse(slice_text), ref['symbol'])
+            old_segment = ast.get_source_segment(full, slice_node) or ''
+            old_digest = hashlib.sha256(old_segment.encode('utf-8')).hexdigest()
+            self.assertEqual(old_digest, ref['function_sha256'], task_id)
+
+    def test_source_sidecar_structure_and_span_map(self):
+        for task in self.tasks.values():
+            sidecar = task['source_sidecar']
+            self.assertEqual(sidecar['schema_version'], 'df-cp-source-sidecar-0.1')
+            self.assertFalse(sidecar['training_eligible'])
+            for key in ('source_ref', 'original_span', 'slice_span', 'masked_span',
+                        'span_map', 'hash_policy', 'hash_policy_details', 'license_receipt'):
+                self.assertIn(key, sidecar)
+            ref = task['source_refs'][0]
+            full = self._full_source(ref)
+            spans = [tuple(span) for span in task['mask_info']['slice_spans']]
+            self.assertEqual(sidecar['original_span'],
+                             [[int(a), int(b)] for a, b in spans])
+            slice_lines = ndt._slice_lines(full, spans).splitlines(keepends=True)
+            self.assertEqual(sidecar['slice_span'], [1, len(slice_lines)])
+            self.assertEqual(sidecar['hash_policy'], cp.HASH_POLICY)
+            self.assertEqual(sidecar['source_ref']['function_sha256'], ref['function_sha256'])
+            source_lines = full.splitlines(keepends=True)
+            for orig_start, orig_end, slice_start, slice_end in sidecar['span_map']:
+                mapped = ''.join(slice_lines[slice_start - 1:slice_end]).rstrip('\n')
+                original = ''.join(source_lines[orig_start - 1:orig_end]).rstrip('\n')
+                self.assertEqual(mapped, original)
+            if len(sidecar['span_map']) > 1:
+                covered = set()
+                for row in sidecar['span_map']:
+                    covered.update(range(row[0], row[1] + 1))
+                gap = range(sidecar['span_map'][0][1] + 1, sidecar['span_map'][1][0])
+                self.assertTrue(gap)
+                for line_no in gap:
+                    self.assertNotIn(line_no, covered)
+                    self.assertEqual(source_lines[line_no - 1].strip(), '')
+                join_line = sidecar['span_map'][0][3] + 1
+                self.assertEqual(slice_lines[join_line - 1].strip(), '')
+
+    def test_masked_span_and_canary_isolation(self):
+        canaries = {'cp:safe_relative': 'secret_marker_canary_a',
+                    'cp:longest_common_run': 'secret_marker_canary_b',
+                    'cp:exclusion_table_missing_fact': 'secret_marker_canary_c'}
+        for task_id, task in self.tasks.items():
+            masked = task['source']
+            self.assertEqual(masked.count('raise NotImplementedError'), 1, task_id)
+            if task_id in canaries:
+                self.assertNotIn(canaries[task_id], masked, task_id)
+            mstart, mend = task['source_sidecar']['masked_span']
+            masked_lines = masked.splitlines(keepends=True)
+            region = ''.join(masked_lines[mstart - 1:mend])
+            self.assertIn('def ', region, task_id)
+            self.assertIn('raise NotImplementedError', region, task_id)
+        safe_ref = self.tasks['cp:safe_relative']['source_refs'][0]
+        full_cp = self._full_source(safe_ref)
+        reject_span = safe_ref['slice_spans'][0]
+        original_block = ''.join(
+            full_cp.splitlines(keepends=True)[reject_span[0] - 1:reject_span[1]])
+        self.assertIn(original_block.rstrip('\n'),
+                      self.tasks['cp:safe_relative']['source'])
+
+    def test_sidecar_rejects_unverified_source(self):
+        task = self.tasks['cp:longest_common_run']
+        ref = task['source_refs'][0]
+        full = self._full_source(ref)
+
+        def build(bad_ref):
+            return ndt._source_sidecar(
+                ref=bad_ref, spans=ref['slice_spans'], original_source=full,
+                masked_info=task['mask_info'], license_receipt=task['license_check'],
+                repo_root=self.repo_root)
+
+        with self.assertRaises(ValueError):
+            build(dict(ref, git_blob='0' * 40))
+        with self.assertRaises(ValueError):
+            build(dict(ref, function_sha256='f' * 64))
+        with self.assertRaises(ValueError):
+            build(dict(ref, start_line=ref['start_line'] + 1))
+
+    def test_source_ref_rejects_empty_or_blank_segment(self):
+        full = self._full_source(self.tasks['cp:safe_relative']['source_refs'][0])
+        node = ndt._find_function_node(ast.parse(full), '_safe_relative')
+        original = ast.get_source_segment
+        try:
+            for fake in (None, '   \n'):
+                ast.get_source_segment = lambda *args, **kwargs: fake
+                with self.assertRaises(ValueError):
+                    ndt._source_ref_for_cp(
+                        repo_root=self.repo_root, commit=self.commit,
+                        path='data_factory/cp_minimal.py', symbol='_safe_relative',
+                        full_source=full, orig_node=node)
+        finally:
+            ast.get_source_segment = original
+
+    def test_crlf_repo_records_original_byte_style(self):
+        tasks = {task['id']: task for task in ndt._cp_tasks(self.crlf_root, self.crlf_commit)}
+        self.assertEqual(sorted(tasks), sorted(ndt.CP_TASK_IDS))
+        for task in tasks.values():
+            ref = task['source_refs'][0]
+            full = ndt._git_show_at(self.crlf_root, self.crlf_commit, ref['path'])
+            self.assertIn('\r\n', full)
+            self.assertTrue(cp.verify_source(full, ref['symbol'],
+                                             (ref['start_line'], ref['end_line']),
+                                             ref['function_sha256']))
+        details = tasks['cp:safe_relative']['source_sidecar']['hash_policy_details']
+        self.assertEqual(details['newlines'], 'crlf')
+        self.assertTrue(details['raw_bytes_match_text'])
+        self.assertEqual(details['encoding'], 'utf-8')
+        self.assertRegex(details['file_raw_bytes_sha256'], r'^[0-9a-f]{64}$')
 
 
 if __name__ == '__main__':
