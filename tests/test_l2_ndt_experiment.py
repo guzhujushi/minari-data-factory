@@ -17,14 +17,20 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import httpx
+from jsonschema import Draft202012Validator
 
 from data_factory import cp_minimal as cp
 from data_factory import gap_compensation as gaps
 from data_factory import l2_ablation as ablation
 from data_factory import l2_behavior_plan as bp
 from data_factory import l2_ndt_experiment as ndt
+from data_factory import layered_harness as layered
+from data_factory import retrieval_v012 as retrieval
 from data_factory.common.schema import canonical, digest
 from data_factory.common.storage import Store
+from data_factory.retrieval_v012 import PrimitiveCandidateProjector
+from data_factory.retriever import DEFAULT_QUERY_EXPANSIONS
+from data_factory.runtime_metrics import legacy_binding_counts
 
 TEST_ENV = {
     'UNIVERSITY_API_KEY': 'test-university-key',
@@ -230,10 +236,13 @@ def _make_handler(options=None):
                             'needed_from': 'L2'},
                 }
             else:
-                replacement = ('    return x + 1'
-                               if not (node in set(opts.get('wrong_l3_nodes') or [])
-                                       and call_kind != 'repair')
-                               else '    return x + 2')
+                fail_original = (node in set(opts.get('wrong_l3_nodes') or [])
+                                 and call_kind != 'repair')
+                fail_repair = (node in set(opts.get('repair_wrong_nodes') or [])
+                               and call_kind == 'repair')
+                replacement = ('    return x + 2'
+                               if (fail_original or fail_repair)
+                               else '    return x + 1')
                 content = {
                     'kind': 'l3_local_edit', 'target': node,
                     'path': projection.get('path') or 'src/tiny.py',
@@ -642,6 +651,122 @@ class NDTExperimentOfflineTests(unittest.TestCase):
                     self.assertNotIn(case['name'], dumped)
             self.assertNotIn('expected_return', dumped)
 
+    def test_frozen_projection_uses_core_v1_and_records_freeze_metadata(self):
+        task = _tiny_task('probe-a')
+        frozen = ndt._build_frozen_l2_projection(task, l1_content=None)
+        pp = frozen['primitive_projection']
+        evidence = pp['evidence']
+        self.assertEqual(evidence['query']['policy'], 'core_v1')
+        self.assertIn('raw_count', evidence['ranking'])
+        self.assertIn('filtered_reasons', evidence['ranking'])
+        self.assertIn('reference_count', evidence['injection'])
+        self.assertIn('plan_ref_count', evidence['injection'])
+        limits = layered.resolve_limits()
+        validator = Draft202012Validator(layered._primitive_projection_schema(limits))
+        self.assertEqual(list(validator.iter_errors(pp)), [])
+
+        legacy = PrimitiveCandidateProjector(
+            ablation._retrieval_executor(), top_k=5).project(
+                task_node=task['id'], task={'description': task['task']},
+                symbols=list(task['symbols']), policy='legacy')
+        self.assertEqual(list(validator.iter_errors(legacy)), [])
+        self.assertNotIn('policy', legacy['evidence']['query'])
+        self.assertNotIn('raw_count', legacy['evidence']['ranking'])
+        for row in legacy['formal_candidates'] + legacy['reference_candidates']:
+            self.assertNotIn('cache_identity', row)
+        for row in pp['formal_candidates'] + pp['reference_candidates']:
+            self.assertRegex(row['cache_identity'], r'^[0-9a-f]{64}$')
+            self.assertIs(row['binding_authorized'], False)
+            self.assertIs(row['executable'], False)
+
+        record = ndt._freeze_projection_record(task, frozen, l1_digest='a' * 64)
+        self.assertEqual(record['retrieval_policy'], 'core_v1')
+        self.assertTrue(record['l1_completed'])
+        self.assertEqual(record['l1_content_digest'], 'a' * 64)
+        self.assertEqual(record['tokenization']['version'], ndt.RETRIEVAL_TOKENIZATION_VERSION)
+        self.assertEqual(record['tokenization']['expansion_table_digest'],
+                         digest(DEFAULT_QUERY_EXPANSIONS))
+        self.assertEqual(record['catalog_digest'], evidence['catalog']['digest'])
+        self.assertEqual(record['primitive_permissions'], frozen['primitive_permissions'])
+        self.assertIs(record['primitive_permissions']['binding_authorized'], False)
+        self.assertIs(record['primitive_permissions']['executable'], False)
+
+        tasks = [_tiny_task('probe-a'), _tiny_task('probe-b')]
+        with TemporaryDirectory() as tmp:
+            summary, _ = _run(tasks, tmp=tmp)
+            self.assertEqual(summary['frozen_projections']['probe-a']['retrieval_policy'],
+                             'core_v1')
+            raw = Store(Path(tmp) / 'shared-L1').records('raw')
+            frozen_rows = [row for row in raw if row.get('kind') == ndt.FROZEN_PROJECTION_KIND]
+            self.assertEqual(len(frozen_rows), 2)
+            for row in frozen_rows:
+                self.assertTrue(row['l1_completed'])
+                self.assertIsNotNone(row['l1_content_digest'])
+                self.assertEqual(row['retrieval_policy'], 'core_v1')
+                self.assertEqual(row['tokenization']['version'],
+                                 ndt.RETRIEVAL_TOKENIZATION_VERSION)
+                self.assertTrue(row['catalog_digest'])
+                self.assertIs(row['primitive_permissions']['binding_authorized'], False)
+                self.assertIs(row['primitive_permissions']['executable'], False)
+
+    def test_l3_stage_receives_checks_and_sanitized_counterexamples_and_stops_after_failed_repair(self):
+        tasks = [_tiny_task('probe-a'), _tiny_task('probe-b')]
+        with TemporaryDirectory() as tmp:
+            summary, _ = _run(tasks, tmp=tmp)
+            results = [row for row in summary['task_results']
+                       if row['task_id'] == 'probe-a']
+            self.assertEqual({row['group'] for row in results}, {'N', 'D', 'T'})
+            fidelity_statuses = {}
+            for result in results:
+                l3 = result.get('l3') or {}
+                scopes = {row['scope']: row['status'] for row in l3.get('checks') or []}
+                self.assertEqual(scopes.get('business:case_1'), 'PASS')
+                self.assertEqual(scopes.get('business:case_2'), 'PASS')
+                if 'fidelity:inc' in scopes:
+                    fidelity_statuses[result['group']] = scopes['fidelity:inc']
+                dumped = canonical(l3)
+                self.assertNotIn('"name": "one"', dumped)
+                self.assertNotIn('"name": "two"', dumped)
+                separation = l3.get('evidence_separation') or {}
+                for key in ('static_calls', 'declared_adoption',
+                            'execution_receipts', 'business_assertions'):
+                    self.assertIn(key, separation)
+                self.assertEqual(separation['execution_receipts'], [])
+                self.assertIs(separation['execution_verified'], False)
+                self.assertIs(separation['reuse_verified'], False)
+                self.assertIs(separation['business_assertions'][0]
+                              ['independent_behavior_evidence'], False)
+                self.assertEqual(l3.get('counterexample_categories'), [])
+                self.assertEqual(l3.get('deviations'), [])
+            # Optional plan_fidelity was not declared in these runs; the
+            # per-step Check must stay UNKNOWN and never be promoted to PASS.
+            self.assertEqual(fidelity_statuses, {'D': 'UNKNOWN', 'T': 'UNKNOWN'})
+
+        with TemporaryDirectory() as tmp:
+            summary, state = _run(
+                tasks, tmp=tmp,
+                handler_options={'wrong_l3_nodes': ['probe-a'],
+                                 'repair_wrong_nodes': ['probe-a']})
+            failed = [row for row in summary['task_results']
+                      if row['task_id'] == 'probe-a']
+            self.assertEqual(len(failed), 3)
+            for result in failed:
+                self.assertIn(result['state'], {'REPAIR_FAILED', 'BUSINESS_FAILED'})
+                self.assertFalse(result['post_repair']['business_pass'])
+                diagnostic = result.get('diagnostic_repair') or {}
+                self.assertTrue(diagnostic.get('triggered'))
+                self.assertFalse(diagnostic.get('verified'))
+                self.assertEqual(len(diagnostic.get('events') or []), 1)
+                l3 = result.get('l3') or {}
+                self.assertIn('ASSERTION_FAILED', l3.get('counterexample_categories') or [])
+                dumped = canonical(l3)
+                self.assertNotIn('"name": "one"', dumped)
+                self.assertNotIn('"name": "two"', dumped)
+            l3_repairs = [call for call in state['calls']
+                          if call['node'] == 'probe-a' and call['role'] == 'L3'
+                          and call.get('call_kind') == 'repair']
+            self.assertEqual(len(l3_repairs), 3)  # at most one per N/D/T group
+
 
 # ---------------------------------------------------------------------------
 # 工单 A 先修 CP：来源错配隔离 / verify_source / source sidecar 回归
@@ -959,6 +1084,130 @@ class NDTSourceSidecarCPTests(unittest.TestCase):
         self.assertTrue(details['raw_bytes_match_text'])
         self.assertEqual(details['encoding'], 'utf-8')
         self.assertRegex(details['file_raw_bytes_sha256'], r'^[0-9a-f]{64}$')
+
+
+class NDTCPSemanticRegressionTests(unittest.TestCase):
+    """Work-order E path/contiguous/statistics semantic regression checks."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = TemporaryDirectory()
+        root = Path(cls._tmp.name) / 'repo'
+        cls.commit = _build_minimal_cp_repo(root)
+        cls.tasks = {task['id']: task for task in ndt._cp_tasks(root, cls.commit)}
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._tmp.cleanup()
+
+    def test_safe_relative_covers_ndt_eleven_plus_dotted_repeated_and_verbatim_return(self):
+        task = self.tasks['cp:safe_relative']
+        cases = task['hidden_cases']
+        self.assertEqual(len(cases), 11)
+        for case in cases:
+            args = copy.deepcopy(case['args'])
+            if case.get('raises'):
+                exception = getattr(cp, case['raises'])
+                with self.subTest(case=case['name']):
+                    with self.assertRaises(exception):
+                        cp._safe_relative(*args)
+            else:
+                with self.subTest(case=case['name']):
+                    result = cp._safe_relative(*args)
+                    self.assertEqual(result, case['expected_return'])
+                    self.assertIs(result, args[0])
+        # Additional valid names containing dots, repeated separators, and
+        # verbatim return (no normalization).
+        for path in ('pkg/mod.v1.py', 'src/foo.bar.py', 'a/.hidden', 'a/b.py'):
+            with self.subTest(path=path):
+                result = cp._safe_relative(path)
+                self.assertEqual(result, path)
+                self.assertIs(result, path)
+                self.assertEqual(result.split('/'), path.split('/'))
+        with self.assertRaises(cp.CPReject):
+            cp._safe_relative('a//b')
+        with self.assertRaises(cp.CPReject):
+            cp._safe_relative('a///b')
+        with self.assertRaises(cp.CPReject):
+            cp._safe_relative('a/./b')
+
+    def test_longest_common_run_empty_duplicates_broken_subsequence_and_exhaustive_small_domain(self):
+        self.assertEqual(cp._longest_common_run([], []), 0)
+        self.assertEqual(cp._longest_common_run(['a'], []), 0)
+        self.assertEqual(cp._longest_common_run([], ['a']), 0)
+        self.assertEqual(cp._longest_common_run(['a', 'a', 'a'], ['a', 'a']), 2)
+        self.assertEqual(cp._longest_common_run(['x', 'y', 'z'], ['x', 'y', 'q', 'z']), 2)
+        self.assertEqual(cp._longest_common_run(['a', 'b', 'a', 'b'], ['b', 'a', 'b']), 3)
+        task = self.tasks['cp:longest_common_run']
+        for case in task['hidden_cases']:
+            args = copy.deepcopy(case['args'])
+            self.assertEqual(cp._longest_common_run(*args), case['expected_return'],
+                             case['name'])
+
+        def brute(left, right):
+            best = 0
+            for start_left in range(len(left)):
+                for start_right in range(len(right)):
+                    length = 0
+                    while (start_left + length < len(left)
+                           and start_right + length < len(right)
+                           and left[start_left + length] == right[start_right + length]):
+                        length += 1
+                    best = max(best, length)
+            return best
+
+        alphabet = ('a', 'b', 'c')
+        def sequences(max_length):
+            rows = [[]]
+            frontier = [[]]
+            for _ in range(max_length):
+                next_frontier = []
+                for prefix in frontier:
+                    for symbol in alphabet:
+                        row = prefix + [symbol]
+                        rows.append(row)
+                        next_frontier.append(row)
+                frontier = next_frontier
+            return rows
+
+        rows = sequences(3)
+        for left in rows:
+            for right in rows:
+                left_before, right_before = copy.deepcopy(left), copy.deepcopy(right)
+                self.assertEqual(cp._longest_common_run(left, right),
+                                 brute(left, right))
+                # Pure function: inputs are never mutated.
+                self.assertEqual(left, left_before)
+                self.assertEqual(right, right_before)
+
+    def test_legacy_binding_counts_repeated_cross_unit_missing_verdict_long_rationale_no_mutation(self):
+        rows = [
+            {'unit': 'u1', 'run': {'records': [
+                {'evidence': {'review': {'binding_oracle': 'PASS'}},
+                 'rationale': ['step'] * 500},
+                {'evidence': {'review': {'binding_oracle': 'PASS'}},
+                 'rationale': ['step'] * 300},
+                {'evidence': {'review': {}}, 'rationale': ['step'] * 10},
+                {},
+            ]}, 'verify': {'bindings': ['r1', 'r1', 'r2']}},
+            {'unit': 'u2', 'run': {'records': [
+                {'evidence': {'review': {'binding_oracle': 'FAIL'}}},
+            ]}, 'verify': {'bindings': ['r2', 'r3']}},
+        ]
+        before = copy.deepcopy(rows)
+        result = legacy_binding_counts(rows)
+        self.assertEqual(result['oracle_verdict_steps'],
+                         {'PASS': 2, 'UNKNOWN': 2, 'FAIL': 1})
+        # (u1,r1), (u1,r2), (u2,r2), (u2,r3): same ref in two units counts twice.
+        self.assertEqual(result['unique_accepted_binding_refs'], 4)
+        self.assertEqual(rows, before)
+        # NDT's own statistics hidden cases also remain satisfied.
+        task = self.tasks['cp:legacy_binding_counts']
+        for case in task['hidden_cases']:
+            args = copy.deepcopy(case['args'])
+            results = legacy_binding_counts(*args)
+            if case.get('has_return'):
+                self.assertEqual(results, case['expected_return'], case['name'])
 
 
 if __name__ == '__main__':

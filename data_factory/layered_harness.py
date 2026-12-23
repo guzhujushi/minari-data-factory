@@ -50,12 +50,16 @@ from .l2_behavior_plan import (
 )
 from .l3_plan_handoff import (
     HANDOFF_SCHEMA as L3_PLAN_HANDOFF_SCHEMA,
+    VIEW_HANDOFF_SCHEMA as LW_HANDOFF_SCHEMA,
     PlanFidelityError,
+    accountability as handoff_accountability,
     audit_l3_plan_fidelity,
+    build_view_handoff,
     l3_plan_handoff_schema,
     plan_fidelity_schema,
     plan_handoff_report,
     validate_plan_fidelity,
+    view_handoff_schema,
 )
 from . import gap_compensation as gaps
 from .teacher_tools import public
@@ -792,13 +796,16 @@ def _primitive_compat_entry_schema(limits, *, sub_behavior=False):
 
 def _primitive_candidate_schema(limits):
     text = _text(limits)
+    hash_text = {'type': 'string', 'pattern': '^[a-f0-9]{64}$'}
     object_any = {'type': 'object', 'additionalProperties': True}
-    return _obj({
+    schema = _obj({
         'id': text,
         'rank': {'type': 'integer', 'minimum': 1},
         'retriever': text,
         'score': {'type': 'number'},
         'matched_terms': _arr(text, limits['max_array_items']),
+        # Optional core_v1 cache identity; absent on legacy projections.
+        'cache_identity': hash_text,
         'revision': {'type': ['integer', 'string']},
         'description': _text(limits, min_length=0),
         'description_truncated': {'type': 'boolean'},
@@ -835,6 +842,9 @@ def _primitive_candidate_schema(limits):
             'hard_blockers': _arr(_obj({'code': _text(limits, max_chars=128), 'detail': text}), limits['max_array_items']),
         }),
     })
+    # core_v1 adds this optional identity; legacy projections omit it.
+    schema['required'] = [key for key in schema['required'] if key != 'cache_identity']
+    return schema
 
 
 def _retrieval_snapshot_schema(limits):
@@ -857,6 +867,9 @@ def _primitive_retrieval_evidence_schema(limits):
         'length': {'type': 'integer', 'minimum': 0},
         'truncated': {'type': 'boolean'},
         'expanded_digest': hash_text,
+        # D core_v1 query metadata; absent on legacy evidence blobs.
+        'policy': {'enum': ['legacy', 'core_v1']},
+        'core_terms': string_list,
         'expansions': _arr(_obj({'phrase': text, 'terms': _arr(text, limits['max_array_items'])}),
                            limits['max_array_items']),
         'sources': _arr(_obj({
@@ -866,8 +879,11 @@ def _primitive_retrieval_evidence_schema(limits):
             'truncated': {'type': 'boolean'},
         }), limits['max_array_items']),
     })
+    query['required'] = [key for key in query['required']
+                         if key not in {'policy', 'core_terms'}]
     ranking = _obj({
         'lexical_matches': {'type': 'integer', 'minimum': 0},
+        'raw_count': {'type': 'integer', 'minimum': 0},
         'ranked_ids': string_list,
         'filtered': _arr(_obj({
             'id': text,
@@ -875,13 +891,23 @@ def _primitive_retrieval_evidence_schema(limits):
             'revision': _nullable({'type': ['integer', 'string']}),
             'reasons': _arr(_text(limits, max_chars=128), limits['max_array_items']),
         }), limits['max_array_items']),
+        'filtered_reasons': {
+            'type': 'object',
+            'propertyNames': _text(limits, max_chars=128),
+            'additionalProperties': {'type': 'integer', 'minimum': 0},
+            'maxProperties': limits['max_array_items'],
+        },
         'kept_count': {'type': 'integer', 'minimum': 0},
     })
+    ranking['required'] = [key for key in ranking['required']
+                           if key not in {'raw_count', 'filtered_reasons'}]
     injection = _obj({
         'requested_top_n': {'type': 'integer', 'minimum': 1, 'maximum': 64},
         'injected_ids': string_list,
         'formal_ids': string_list,
         'reference_ids': string_list,
+        'reference_count': {'type': 'integer', 'minimum': 0},
+        'plan_ref_count': {'type': 'integer', 'minimum': 0},
         'suggestions': {'type': 'integer', 'minimum': 0},
         'returned_count': {'type': 'integer', 'minimum': 0},
         'truncated': {'type': 'boolean'},
@@ -894,6 +920,8 @@ def _primitive_retrieval_evidence_schema(limits):
         'abstain_reason_code': _nullable({'type': 'string'}),
         'abstain_reason': _nullable({'type': 'string'}),
     })
+    injection['required'] = [key for key in injection['required']
+                             if key not in {'reference_count', 'plan_ref_count'}]
     return _obj({
         'schema': text,
         'retriever': text,
@@ -1045,6 +1073,10 @@ def _projection_schema(role_id, limits, view='legacy'):
                 'region': _lightweight_region_schema(),
                 'base_hash': {'type': 'string', 'pattern': '^[a-f0-9]{64}$'},
                 'require_fidelity': {'type': 'boolean'},
+                'plan_handoff': {'oneOf': [
+                    l3_plan_handoff_schema(limits),
+                    view_handoff_schema(limits),
+                ]},
             },
             '$defs': lw.schema_defs(limits),
         })
@@ -1222,6 +1254,20 @@ def validate_role_projection(role_id, projection, *, limits=None, view='legacy')
         lw.validate_links(projection['bcs'], snapshot)
         if role_id == 'L3' and 'plan' in projection:
             lw.validate_links(projection['plan'], snapshot)
+        if role_id == 'L3' and projection.get('plan_handoff') is not None:
+            try:
+                report = handoff_accountability(
+                    projection['plan_handoff'], plan=projection.get('plan'),
+                    bcs=projection.get('bcs'))
+            except PlanFidelityError as error:
+                raise LayeredSchemaError(
+                    'L3', str(error), code=error.code, error_class='SEMANTIC') from error
+            if not report.get('valid'):
+                first = (report.get('violations') or [{}])[0]
+                raise LayeredSchemaError(
+                    'L3', 'plan_handoff accountability failed: ' + str(first.get('code') or 'INVALID'),
+                    code=first.get('code') or 'HANDOFF_ACCOUNTABILITY_INVALID',
+                    error_class='SEMANTIC', details=report)
     if role_id == 'L0':
         for path in (projection.get('repo') or {}).get('files', []):
             _safe_path(path, resolved, 'L0')
@@ -1320,7 +1366,15 @@ def validate_role_output(role_id, value, *, projection=None, limits=None, view='
                 and projection.get('require_fidelity') is True)
         )
         if view == LIGHTWEIGHT_VIEW and require_fidelity and plan_handoff is None:
-            plan_handoff = {'require_fidelity': True}
+            if (isinstance(projection, dict) and isinstance(projection.get('plan'), dict)
+                    and isinstance(projection.get('bcs'), dict)):
+                try:
+                    plan_handoff = build_view_handoff(projection['plan'], projection['bcs'])
+                except PlanFidelityError as error:
+                    raise LayeredSchemaError(
+                        'L3', str(error), code=error.code, error_class='SEMANTIC') from error
+            else:
+                plan_handoff = {'require_fidelity': True}
         if require_fidelity and 'plan_fidelity' not in value:
             raise LayeredSchemaError('L3', 'plan_fidelity is required by plan_handoff')
         if 'plan_fidelity' in value:
@@ -2818,6 +2872,60 @@ def _normalize_runner_result(value, limits):
     return dict(status=status, cases=cases, reason=reason or None)
 
 
+def _counterexample_categories(test_result=None, *, status=None, error_code=None):
+    """Return only sanitized failure categories; never case names or payloads."""
+    categories = []
+
+    def add(value):
+        text = str(value).strip()
+        if text and text not in categories:
+            categories.append(text)
+
+    if isinstance(error_code, str) and error_code:
+        add(error_code)
+    if isinstance(test_result, Mapping):
+        for case in test_result.get('cases') or []:
+            if not isinstance(case, Mapping):
+                continue
+            case_status = str(case.get('status') or 'UNKNOWN').upper()
+            if case_status == 'FAIL':
+                add('ASSERTION_FAILED')
+            elif case_status == 'UNKNOWN':
+                add('ASSERTION_UNKNOWN')
+            if case.get('error_type'):
+                add('CASE_EXCEPTION')
+        runner_status = str(test_result.get('status') or status or '').upper()
+        if runner_status == 'FAIL' and 'ASSERTION_FAILED' not in categories:
+            add('ASSERTION_FAILED')
+        elif runner_status == 'UNKNOWN' and not categories:
+            add('INCONCLUSIVE')
+    elif status is not None and str(status).upper() != 'PASS':
+        add(str(status).upper())
+    return categories
+
+
+def _sanitized_test_result(value):
+    """Strip hidden case names, input payloads and reasons before returning."""
+    if not isinstance(value, Mapping):
+        return value
+    cases = []
+    for position, row in enumerate(value.get('cases') or [], 1):
+        if not isinstance(row, Mapping):
+            continue
+        case = {
+            'name': 'case_' + str(position),
+            'status': row.get('status') if row.get('status') in {'PASS', 'FAIL', 'UNKNOWN'} else 'UNKNOWN',
+        }
+        if row.get('error_type'):
+            case['error_type'] = str(row.get('error_type'))[:64]
+        cases.append(case)
+    return {
+        'status': value.get('status') if value.get('status') in {'PASS', 'FAIL', 'UNKNOWN'} else 'UNKNOWN',
+        'cases': cases,
+        'reason': None,
+    }
+
+
 class L3PatchVerifier:
     """Match, atomically apply and independently fixture-test an L3 edit.
 
@@ -2865,6 +2973,8 @@ class L3PatchVerifier:
                 test_result=None, upward_message=None, trajectory_id=None, attempt_id=None):
         accepted = status == 'PASS'
         reason = _sanitized_reason(reason, self.limits)
+        categories = _counterexample_categories(
+            test_result, status=status, error_code=error_code)
         result = dict(
             version=LAYERED_VERSION, kind='layered-verification-result',
             trajectory_id=trajectory_id, attempt_id=attempt_id,
@@ -2878,6 +2988,7 @@ class L3PatchVerifier:
                 network_enabled=False, os_sandbox=False, formal_evidence=False,
             ),
             test_result=copy.deepcopy(test_result),
+            counterexample_categories=categories,
             feedback=([] if accepted else [dict(code=error_code or 'VERIFICATION_FAILED', message=reason)]),
             upward_message=copy.deepcopy(upward_message), training_eligible=False,
         )
@@ -3007,16 +3118,23 @@ class L3PatchVerifier:
                 error_code='TEMP_APPLY_FAILED', upward_message=upward,
                 trajectory_id=trajectory_id, attempt_id=attempt_id)
 
-        test_result = _normalize_runner_result(raw_test_result, self.limits)
+        raw_test_result = _normalize_runner_result(raw_test_result, self.limits)
+        test_result = (_sanitized_test_result(raw_test_result)
+                       if view == LIGHTWEIGHT_VIEW else raw_test_result)
         if test_result['status'] == 'PASS':
             return self._result(
                 target=target, edit=edit, status='PASS', stage='test',
                 reason='patch matched, applied atomically to a temporary copy, and passed independent fixture tests',
                 test_result=test_result, trajectory_id=trajectory_id, attempt_id=attempt_id)
-        failed_cases = [row['name'] for row in test_result['cases'] if row['status'] != 'PASS']
+        failed_cases = [row['name'] for row in raw_test_result['cases'] if row['status'] != 'PASS']
         if test_result['status'] == 'FAIL':
             reason = 'independent fixture tests failed'
-            if failed_cases:
+            if view == LIGHTWEIGHT_VIEW:
+                categories = _counterexample_categories(
+                    raw_test_result, status='FAIL', error_code='TEST_FAILED')
+                if categories:
+                    reason += ': ' + ', '.join(categories)
+            elif failed_cases:
                 reason += ': ' + ', '.join(failed_cases)
             error_code = 'TEST_FAILED'
             upward = self._upward_gap(
@@ -3028,7 +3146,13 @@ class L3PatchVerifier:
                 target=target, edit=edit, status='FAIL', stage='test', reason=reason,
                 error_code=error_code, test_result=test_result, upward_message=upward,
                 trajectory_id=trajectory_id, attempt_id=attempt_id)
-        reason = test_result.get('reason') or 'independent fixture tests reported UNKNOWN'
+        reason = raw_test_result.get('reason') or 'independent fixture tests reported UNKNOWN'
+        if view == LIGHTWEIGHT_VIEW:
+            categories = _counterexample_categories(
+                raw_test_result, status='UNKNOWN', error_code='TEST_UNKNOWN')
+            reason = 'independent fixture tests reported UNKNOWN'
+            if categories:
+                reason += ': ' + ', '.join(categories)
         upward = self._upward_gap(
             target=target, status='UNKNOWN', category='VERIFICATION',
             description=reason, missing=['conclusive independent fixture test result'],
@@ -3409,6 +3533,24 @@ class LayeredRuntime:
                     projection['plan'] = copy.deepcopy(content)
                 elif existing != content:
                     raise ValueError('L3 projection plan differs from the L2 compact Plan')
+                plan = projection.get('plan')
+                bcs = projection.get('bcs')
+                if isinstance(plan, dict) and isinstance(bcs, dict):
+                    handoff = projection.get('plan_handoff')
+                    if handoff is None:
+                        try:
+                            projection['plan_handoff'] = build_view_handoff(plan, bcs)
+                        except PlanFidelityError as error:
+                            raise ValueError(str(error)) from error
+                    else:
+                        try:
+                            report = handoff_accountability(handoff, plan=plan, bcs=bcs)
+                        except PlanFidelityError as error:
+                            raise ValueError(str(error)) from error
+                        if not report.get('valid'):
+                            first = (report.get('violations') or [{}])[0]
+                            raise ValueError('L3 plan_handoff is invalid: ' + str(first.get('code')))
+                    projection.setdefault('require_fidelity', True)
         else:
             projection['upstream'] = dict(from_role=origin, message=copy.deepcopy(content))
         validate_role_projection(to_role, projection, limits=self.limits, view=self.view)
@@ -3593,12 +3735,16 @@ class LayeredRuntime:
             trajectory_id=effective_trajectory, invocation_id=effective_invocation,
         )
         if self.store is not None:
+            handoff_schema = handoff.get('schema')
+            handoff_digest = (handoff.get('handoff_digest')
+                              if handoff_schema == L3_PLAN_HANDOFF_SCHEMA
+                              else digest(handoff))
             arrival = dict(
                 version=LAYERED_VERSION, kind='l3-plan-arrival',
-                schema=L3_PLAN_HANDOFF_SCHEMA,
+                schema=handoff_schema,
                 trajectory_id=effective_trajectory,
                 invocation_id=effective_invocation,
-                handoff_digest=handoff.get('handoff_digest'),
+                handoff_digest=handoff_digest,
                 l3_message_digest=consumption['l3_message_digest'],
                 l3_arrived=True, training_eligible=False,
             )
@@ -3606,14 +3752,14 @@ class LayeredRuntime:
             try:
                 arrival_id = 'l3-plan-arrival:' + digest([
                     effective_trajectory, effective_invocation,
-                    handoff.get('handoff_digest'), consumption['l3_message_digest']])
+                    handoff_digest, consumption['l3_message_digest']])
                 self.store.append('raw', arrival_id, arrival)
             except Exception:
                 pass
             try:
                 record_id = 'l3-plan-consumption:' + digest([
                     effective_trajectory, effective_invocation,
-                    handoff.get('handoff_digest'), consumption['l3_message_digest']])
+                    handoff_digest, consumption['l3_message_digest']])
                 self.store.append('raw', record_id, consumption)
             except Exception:
                 pass
@@ -3621,11 +3767,14 @@ class LayeredRuntime:
 
     def plan_handoff_status(self, handoff, *, trajectory_id=None):
         """Report whether an L3 arrival/consumption record exists for this handoff."""
-        if not isinstance(handoff, dict) or handoff.get('schema') != L3_PLAN_HANDOFF_SCHEMA:
+        if (not isinstance(handoff, dict)
+                or handoff.get('schema') not in (L3_PLAN_HANDOFF_SCHEMA, LW_HANDOFF_SCHEMA)):
             return plan_handoff_report(handoff, None)
         consumption = None
         if self.store is not None:
-            digest_value = handoff.get('handoff_digest')
+            digest_value = (handoff.get('handoff_digest')
+                            if handoff.get('schema') == L3_PLAN_HANDOFF_SCHEMA
+                            else digest(handoff))
             for row in self.store.records('raw'):
                 if row.get('kind') != 'l3-plan-consumption':
                     continue

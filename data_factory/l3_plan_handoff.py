@@ -28,14 +28,20 @@ from collections.abc import Mapping
 
 from jsonschema import Draft202012Validator
 
+from . import lightweight as lw
 from .common.schema import digest
 from .teacher_tools import public
 
 HANDOFF_SCHEMA = 'l3_plan_handoff_v1'
+VIEW_HANDOFF_SCHEMA = 'lw_handoff_01'
 CONSUMPTION_SCHEMA = 'l3_plan_consumption_v1'
 PLAN_FIDELITY_SCHEMA = 'l3_plan_fidelity_v1'
 CONSUMPTION_KIND = 'l3-plan-consumption'
 ARRIVAL_KIND = 'l3-plan-arrival'
+SUPPORTED_HANDOFF_SCHEMAS = (HANDOFF_SCHEMA, VIEW_HANDOFF_SCHEMA)
+EVIDENCE_BUCKETS = ('static_calls', 'declared_adoption', 'execution_receipts',
+                    'business_assertions')
+_BARE_HASH_RE = re.compile(r'^[0-9a-f]{64}$')
 
 DEVIATION_IMPLEMENTATION_ADAPTATION = 'implementation_adaptation'
 DEVIATION_PLAN_CORRECTION = 'plan_correction'
@@ -629,6 +635,505 @@ def l3_plan_handoff_schema(limits=None):
         'executable', 'training_eligible'])
 
 
+def view_handoff_schema(limits=None):
+    """Closed schema for the lw/0.1 L3 handoff (``lw_handoff_01``).
+
+    The handoff carries the Plan steps verbatim, the reachable clause terms,
+    the return symbol and a fixed fidelity requirement.  It never carries a
+    v1 header or v1 accountability fields; those are rejected by the closed
+    shape so a v2 handoff cannot masquerade as v1 (or the converse).
+    """
+    resolved = _limits(limits)
+    definitions = lw.schema_defs({'max_array_items': resolved['max_array_items']})
+    document = _obj({
+        'schema': {'const': VIEW_HANDOFF_SCHEMA},
+        'steps': {
+            'type': 'array', 'items': {'$ref': '#/$defs/Step'}, 'minItems': 1,
+            'maxItems': min(32, resolved['max_array_items']),
+        },
+        'terms': {
+            'type': 'object', 'propertyNames': {'$ref': '#/$defs/Id'},
+            'additionalProperties': {'$ref': '#/$defs/Text'},
+            'minProperties': 1, 'maxProperties': 64,
+        },
+        'return': {'$ref': '#/$defs/Id'},
+        'require_fidelity': {'const': True},
+    }, ['schema', 'steps', 'terms', 'return', 'require_fidelity'])
+    document['$schema'] = 'https://json-schema.org/draft/2020-12/schema'
+    document['$defs'] = definitions
+    return document
+
+
+def _view_step_term_refs(steps):
+    refs = []
+    seen = set()
+    for step in steps or []:
+        if not isinstance(step, Mapping):
+            continue
+        for field in ('checks', 'rules', 'effects'):
+            for ref in step.get(field) or []:
+                if isinstance(ref, str) and ref not in seen:
+                    seen.add(ref)
+                    refs.append(ref)
+    return refs
+
+
+def _view_reachable_terms(plan, bcs):
+    terms = bcs.get('terms') if isinstance(bcs, Mapping) else None
+    if not isinstance(terms, Mapping):
+        raise PlanFidelityError('BCS terms must be an object', code='VIEW_HANDOFF_TERMS')
+    ordered = []
+    seen = set()
+
+    def add(ref, field):
+        if not isinstance(ref, str) or not ref:
+            raise PlanFidelityError('handoff term reference must be a nonempty string',
+                                    code='VIEW_HANDOFF_TERM_REF', field=field)
+        if ref not in terms:
+            raise PlanFidelityError(
+                'reachable clause is missing from BCS terms: ' + ref,
+                code='VIEW_HANDOFF_CLAUSE_MISSING', field=field, missing=[ref])
+        if ref not in seen:
+            seen.add(ref)
+            ordered.append(ref)
+
+    groups = {}
+    for group in ('requires', 'ensures', 'effects'):
+        refs = bcs.get(group) or []
+        if not isinstance(refs, list):
+            raise PlanFidelityError('BCS ' + group + ' must be a list',
+                                    code='VIEW_HANDOFF_BCS_GROUP', field=group)
+        if len(refs) != len(set(refs)):
+            raise PlanFidelityError('BCS ' + group + ' contains duplicate term refs',
+                                    code='VIEW_HANDOFF_BCS_DUPLICATE', field=group)
+        groups[group] = set(refs)
+        for ref in refs:
+            add(ref, group)
+    for left, right in (('requires', 'ensures'), ('requires', 'effects'),
+                        ('ensures', 'effects')):
+        overlap = groups[left] & groups[right]
+        if overlap:
+            raise PlanFidelityError(
+                'BCS term groups are not mutually exclusive: ' + ', '.join(sorted(overlap)),
+                code='VIEW_HANDOFF_BCS_GROUP_OVERLAP')
+    steps = plan.get('steps') if isinstance(plan, Mapping) else None
+    if not isinstance(steps, list) or not steps:
+        raise PlanFidelityError('Plan must contain steps', code='VIEW_HANDOFF_PLAN')
+    for index, step in enumerate(steps, 1):
+        if not isinstance(step, Mapping):
+            raise PlanFidelityError('Plan step must be an object',
+                                    code='VIEW_HANDOFF_PLAN', field=f'$.steps[{index - 1}]')
+        for field in ('checks', 'rules', 'effects'):
+            for ref in step.get(field) or []:
+                add(ref, f'steps[{index - 1}].{field}')
+    reachable = {}
+    for ref in ordered:
+        text = terms[ref]
+        if not isinstance(text, str) or not text.strip():
+            raise PlanFidelityError('BCS term text must be nonempty',
+                                    code='VIEW_HANDOFF_TERM_TEXT', field=ref)
+        if _BARE_HASH_RE.fullmatch(text.strip()):
+            raise PlanFidelityError('BCS term must preserve clause text, not a bare hash',
+                                    code='VIEW_HANDOFF_TERM_HASH', field=ref)
+        reachable[ref] = copy.deepcopy(text)
+    return reachable
+
+
+def build_view_handoff(plan, bcs):
+    """Build the closed ``lw_handoff_01`` L3 handoff from a compact Plan/BCS.
+
+    ``steps`` is a verbatim copy of ``plan['steps']`` (including ordered
+    ``in`` lists), ``terms`` contains only clauses reachable from the public
+    requires/ensures/effects or referenced by a step, and fidelity is always
+    required.  A missing reachable term or mismatched input order rejects the
+    handoff instead of silently dropping information.
+    """
+    if not isinstance(plan, Mapping) or not isinstance(bcs, Mapping):
+        raise PlanFidelityError('build_view_handoff requires plan and bcs objects',
+                                code='VIEW_HANDOFF_INPUT')
+    for root, value in (('BCS', bcs), ('Plan', plan)):
+        errors = _jsonschema_errors(lw.schema_for_view(root), value)
+        if errors:
+            first = errors[0]
+            raise PlanFidelityError(
+                f'lw_handoff_01 {root} schema: {first.json_path}: {first.message}',
+                code='VIEW_HANDOFF_SCHEMA', field=first.json_path)
+    if plan.get('kind') != lw.PLAN_KIND:
+        raise PlanFidelityError('plan must be ' + lw.PLAN_KIND,
+                                code='VIEW_HANDOFF_PLAN_VERSION')
+    terms = _view_reachable_terms(plan, bcs)
+    handoff = {
+        'schema': VIEW_HANDOFF_SCHEMA,
+        'steps': copy.deepcopy(plan['steps']),
+        'terms': terms,
+        'return': plan['return'],
+        'require_fidelity': True,
+    }
+    report = accountability(handoff, plan=plan, bcs=bcs)
+    if not report.get('valid'):
+        raise PlanFidelityError('lw_handoff_01 failed accountability checks',
+                                code='VIEW_HANDOFF_INVALID', details=report)
+    public(handoff)
+    return handoff
+
+
+def _evidence_buckets():
+    return {key: [] for key in EVIDENCE_BUCKETS}
+
+
+def _accountability_schema_errors(document, value):
+    try:
+        return _jsonschema_errors(document, value)
+    except Exception as error:
+        return [type('SchemaFailure', (), {'json_path': '$', 'message': str(error)})()]
+
+
+def _v1_handoff_index_rows(handoff):
+    rows = []
+    if not isinstance(handoff, Mapping):
+        return rows
+    for row in handoff.get('selected_primitives') or []:
+        if isinstance(row, Mapping) and isinstance(row.get('id'), str):
+            rows.append(dict(
+                id=row['id'], kind='primitive_ref',
+                primitive_id=row.get('primitive_id'),
+                inputs=copy.deepcopy(row.get('inputs') or []),
+            ))
+    for row in handoff.get('pending_behaviors') or []:
+        if isinstance(row, Mapping) and isinstance(row.get('id'), str):
+            rows.append(dict(
+                id=row['id'], kind='implementation_obligation',
+                primitive_id=None,
+                inputs=copy.deepcopy(row.get('inputs') or []),
+            ))
+    return rows
+
+
+def _v1_expected_obligations(handoff):
+    texts = []
+    l1 = handoff.get('l1') if isinstance(handoff.get('l1'), Mapping) else {}
+    contract = l1.get('contract') if isinstance(l1.get('contract'), Mapping) else {}
+    for field in ('requires', 'ensures', 'effects'):
+        for item in contract.get(field) or []:
+            text = _obligation_text(item)
+            if text:
+                texts.append(text)
+    goal = l1.get('goal') if isinstance(l1.get('goal'), Mapping) else {}
+    for item in goal.get('obligations') or []:
+        text = _obligation_text(item)
+        if text:
+            texts.append(text)
+    for item in l1.get('constraints') or []:
+        if isinstance(item, str) and item.strip():
+            texts.append(item)
+    for pending in handoff.get('pending_behaviors') or []:
+        if not isinstance(pending, Mapping):
+            continue
+        for item in pending.get('verification_obligations') or []:
+            text = _obligation_text(item)
+            if text:
+                texts.append(text)
+        proposal = pending.get('proposal') if isinstance(pending.get('proposal'), Mapping) else {}
+        for item in proposal.get('ensures') or []:
+            text = _obligation_text(item)
+            if text:
+                texts.append(text)
+    return texts
+
+
+def _accountability_v1(handoff, *, plan=None, bcs=None):
+    del bcs
+    violations = []
+    for error in _accountability_schema_errors(l3_plan_handoff_schema(), handoff):
+        violations.append(dict(code='HANDOFF_SCHEMA', field=error.json_path,
+                               detail=error.message))
+    # Reject a v2-shaped object wearing the v1 schema label.
+    if any(key in handoff for key in ('steps', 'terms', 'require_fidelity')) and (
+            'l2_plan' not in handoff or 'selected_primitives' not in handoff):
+        violations.append(dict(
+            code='HANDOFF_VERSION_MISMATCH',
+            detail='v2 view-handoff fields are not allowed under l3_plan_handoff_v1'))
+
+    rows = _v1_handoff_index_rows(handoff)
+    index = {}
+    index_order = []
+    for row in rows:
+        if row['id'] in index:
+            violations.append(dict(code='ACCOUNTABILITY_DUPLICATE_ID', id=row['id']))
+            continue
+        index[row['id']] = copy.deepcopy(row)
+        index_order.append(row['id'])
+    declared_accountability = [row.get('id') for row in handoff.get('accountability') or []
+                               if isinstance(row, Mapping) and isinstance(row.get('id'), str)]
+    if declared_accountability and set(declared_accountability) != set(index_order):
+        violations.append(dict(
+            code='ACCOUNTABILITY_INDEX_MISMATCH',
+            expected=sorted(index_order), actual=sorted(declared_accountability)))
+
+    plan_block = handoff.get('l2_plan') if isinstance(handoff.get('l2_plan'), Mapping) else {}
+    plan_steps = plan_block.get('plan') if isinstance(plan_block.get('plan'), Mapping) else {}
+    plan_steps = plan_steps.get('steps') if isinstance(plan_steps, Mapping) else None
+    plan_steps = plan_steps if isinstance(plan_steps, list) else []
+    plan_by_id = {row.get('id'): row for row in plan_steps
+                  if isinstance(row, Mapping) and isinstance(row.get('id'), str)}
+    missing_steps = [step_id for step_id in plan_by_id if step_id not in index]
+    if missing_steps:
+        violations.append(dict(code='RESPONSIBILITY_INDEX_MISSING', missing=missing_steps))
+
+    input_mismatches = []
+    for step_id, step in plan_by_id.items():
+        row = index.get(step_id)
+        if row is None or 'inputs' not in step:
+            continue
+        if list(row.get('inputs') or []) != list(step.get('inputs') or []):
+            input_mismatches.append(dict(
+                step=step_id, expected=copy.deepcopy(step.get('inputs') or []),
+                actual=copy.deepcopy(row.get('inputs') or [])))
+    if input_mismatches:
+        violations.append(dict(code='INPUT_ORDER_MISMATCH', steps=input_mismatches))
+
+    # An explicit original plan may be supplied by Runtime; compare when possible.
+    if isinstance(plan, Mapping) and isinstance(plan.get('steps'), list):
+        supplied = {step.get('id'): step for step in plan.get('steps') or []
+                    if isinstance(step, Mapping) and isinstance(step.get('id'), str)}
+        for step_id, step in supplied.items():
+            row = index.get(step_id)
+            if row is None:
+                continue
+            expected_inputs = step.get('inputs') if 'inputs' in step else step.get('in')
+            if expected_inputs is not None and list(row.get('inputs') or []) != list(expected_inputs or []):
+                input_mismatches.append(dict(
+                    step=step_id, expected=copy.deepcopy(expected_inputs),
+                    actual=copy.deepcopy(row.get('inputs') or [])))
+                violations.append(dict(code='INPUT_ORDER_MISMATCH', steps=input_mismatches))
+
+    mapping_keys = set()
+    for row in handoff.get('verification_mapping') or []:
+        if isinstance(row, Mapping):
+            text = _obligation_text(row.get('obligation'))
+            if text:
+                mapping_keys.add(_obligation_key(text))
+    expected_keys = {_obligation_key(text) for text in _v1_expected_obligations(handoff) if text}
+    missing_clauses = sorted(expected_keys - mapping_keys)
+    if missing_clauses:
+        violations.append(dict(code='CLAUSE_CLOSURE_MISSING', missing=missing_clauses))
+
+    return {
+        'schema': HANDOFF_SCHEMA,
+        'version': 'v1',
+        'valid': not violations,
+        'violations': violations,
+        'index': index,
+        'step_order': index_order,
+        'input_order': {
+            'preserved': not input_mismatches,
+            'source': 'original_plan' if (plan_by_id or isinstance(plan, Mapping)) else 'internal',
+            'steps': {key: list(value.get('inputs') or []) for key, value in index.items()},
+            'mismatches': copy.deepcopy(input_mismatches),
+        },
+        'clause_closure': {
+            'complete': not missing_clauses,
+            'expected': sorted(expected_keys),
+            'present': sorted(mapping_keys),
+            'missing': missing_clauses,
+            'unreachable': [],
+        },
+        'evidence_separation': _evidence_buckets(),
+        'contract_change_requires_upward': True,
+        'requires_upward': bool(handoff.get('requires_upward') is True
+                                or handoff.get('contract_change') is True),
+        'training_eligible': False,
+    }
+
+
+def _accountability_v2(handoff, *, plan=None, bcs=None):
+    violations = []
+    for error in _accountability_schema_errors(view_handoff_schema(), handoff):
+        violations.append(dict(code='HANDOFF_SCHEMA', field=error.json_path,
+                               detail=error.message))
+    if any(key in handoff for key in (
+            'l2_plan', 'selected_primitives', 'pending_behaviors',
+            'accountability', 'handoff_digest')):
+        violations.append(dict(
+            code='HANDOFF_VERSION_MISMATCH',
+            detail='v1 handoff fields are not allowed under lw_handoff_01'))
+    if handoff.get('require_fidelity') is not True:
+        violations.append(dict(code='VIEW_HANDOFF_FIDELITY_REQUIRED'))
+    steps = handoff.get('steps') if isinstance(handoff.get('steps'), list) else []
+    terms = handoff.get('terms') if isinstance(handoff.get('terms'), Mapping) else {}
+    if not steps:
+        violations.append(dict(code='VIEW_HANDOFF_STEPS_MISSING'))
+    index = {}
+    index_order = []
+    output_owner = {}
+    for ordinal, step in enumerate(steps, 1):
+        step_id = 's' + str(ordinal)
+        if not isinstance(step, Mapping):
+            violations.append(dict(code='VIEW_HANDOFF_STEP_SHAPE', step=step_id))
+            continue
+        out = step.get('out')
+        if isinstance(out, str):
+            if out in output_owner:
+                violations.append(dict(code='DUPLICATE_STEP_OUTPUT', out=out, step=step_id))
+            output_owner[out] = ordinal
+        index[step_id] = dict(
+            id=step_id, ordinal=ordinal, kind='step',
+            primitive_id=None,
+            use=step.get('use'),
+            do=step.get('do'),
+            out=out,
+            inputs=copy.deepcopy(step.get('in') or []),
+            checks=copy.deepcopy(step.get('checks') or []),
+            rules=copy.deepcopy(step.get('rules') or []),
+            effects=(copy.deepcopy(step.get('effects'))
+                     if 'effects' in step else None),
+            after=copy.deepcopy(step.get('after') or []),
+            when=step.get('when'),
+            otherwise=step.get('otherwise'),
+            state=step.get('state'),
+            variant=step.get('variant'),
+        )
+        index_order.append(step_id)
+    if handoff.get('return') not in output_owner:
+        violations.append(dict(code='RETURN_NOT_OUT', return_ref=handoff.get('return')))
+
+    for ordinal, step in enumerate(steps, 1):
+        if not isinstance(step, Mapping):
+            continue
+        step_id = 's' + str(ordinal)
+        for ref in step.get('in') or []:
+            if isinstance(ref, str) and ref in output_owner and output_owner[ref] >= ordinal:
+                violations.append(dict(code='FORWARD_INPUT_REFERENCE',
+                                       step=step_id, ref=ref))
+        for ref in step.get('after') or []:
+            if not isinstance(ref, str) or ref not in output_owner or output_owner[ref] >= ordinal:
+                violations.append(dict(code='AFTER_REFERENCE_INVALID',
+                                       step=step_id, ref=ref))
+        when, otherwise = step.get('when'), step.get('otherwise')
+        if (when is None) != (otherwise is None):
+            violations.append(dict(code='WHEN_FALLBACK_PAIR', step=step_id))
+        if when is not None and (when not in output_owner or output_owner[when] >= ordinal):
+            violations.append(dict(code='WHEN_REFERENCE_INVALID', step=step_id, ref=when))
+        if otherwise is not None and otherwise in output_owner and output_owner[otherwise] >= ordinal:
+            violations.append(dict(code='OTHERWISE_REFERENCE_INVALID',
+                                   step=step_id, ref=otherwise))
+
+    step_refs = _view_step_term_refs(steps)
+    missing_terms = [ref for ref in step_refs if ref not in terms]
+    unreachable = []
+    text_mismatches = []
+    bcs_missing = []
+    if isinstance(bcs, Mapping):
+        bcs_terms = bcs.get('terms') if isinstance(bcs.get('terms'), Mapping) else {}
+        required = []
+        seen_required = set()
+        for group in ('requires', 'ensures', 'effects'):
+            for ref in bcs.get(group) or []:
+                if isinstance(ref, str) and ref not in seen_required:
+                    seen_required.add(ref)
+                    required.append(ref)
+        for ref in step_refs:
+            if ref not in seen_required:
+                seen_required.add(ref)
+                required.append(ref)
+        bcs_missing = [ref for ref in required
+                       if ref not in terms or ref not in bcs_terms]
+        unreachable = [ref for ref in terms if ref not in seen_required]
+        for ref in sorted(set(terms) & set(bcs_terms)):
+            if terms.get(ref) != bcs_terms.get(ref):
+                text_mismatches.append(dict(term=ref))
+        if bcs_missing:
+            violations.append(dict(code='CLAUSE_CLOSURE_MISSING', missing=bcs_missing))
+        if unreachable:
+            violations.append(dict(code='CLAUSE_CLOSURE_UNREACHABLE', terms=unreachable))
+        if text_mismatches:
+            violations.append(dict(code='TERM_TEXT_MISMATCH', terms=text_mismatches))
+    if missing_terms:
+        violations.append(dict(code='CLAUSE_CLOSURE_MISSING', missing=missing_terms))
+    for ref, text in terms.items():
+        if not isinstance(text, str) or not text.strip():
+            violations.append(dict(code='TERM_TEXT_EMPTY', term=ref))
+        elif _BARE_HASH_RE.fullmatch(text.strip()):
+            violations.append(dict(code='TERM_IS_BARE_HASH', term=ref))
+
+    input_mismatches = []
+    input_source = 'internal'
+    input_preserved = True
+    verified_against_original = False
+    if isinstance(plan, Mapping):
+        plan_steps = plan.get('steps') if isinstance(plan.get('steps'), list) else []
+        input_source = 'original_plan'
+        verified_against_original = True
+        input_preserved = len(steps) == len(plan_steps)
+        if handoff.get('steps') != plan.get('steps'):
+            violations.append(dict(code='STEPS_DIFFER_FROM_PLAN'))
+        if handoff.get('return') != plan.get('return'):
+            violations.append(dict(code='RETURN_DIFFERS_FROM_PLAN'))
+        if len(steps) != len(plan_steps):
+            violations.append(dict(
+                code='STEP_COUNT_MISMATCH',
+                expected=len(plan_steps), actual=len(steps)))
+        for ordinal in range(min(len(steps), len(plan_steps))):
+            current = steps[ordinal] if isinstance(steps[ordinal], Mapping) else {}
+            original = plan_steps[ordinal] if isinstance(plan_steps[ordinal], Mapping) else {}
+            current_in = copy.deepcopy(current.get('in') or [])
+            original_in = copy.deepcopy(original.get('in') or [])
+            if current_in != original_in:
+                input_preserved = False
+                input_mismatches.append(dict(
+                    step='s' + str(ordinal + 1), expected=original_in, actual=current_in))
+        if input_mismatches:
+            violations.append(dict(code='INPUT_ORDER_MISMATCH', steps=input_mismatches))
+
+    return {
+        'schema': VIEW_HANDOFF_SCHEMA,
+        'version': 'v2',
+        'valid': not violations,
+        'violations': violations,
+        'index': index,
+        'step_order': index_order,
+        'input_order': {
+            'preserved': input_preserved,
+            'source': input_source,
+            'verified_against_original': verified_against_original,
+            'steps': {key: list(value.get('inputs') or []) for key, value in index.items()},
+            'mismatches': copy.deepcopy(input_mismatches),
+        },
+        'clause_closure': {
+            'complete': not missing_terms and not bcs_missing and not unreachable,
+            'terms': sorted(terms),
+            'referenced': step_refs,
+            'missing': sorted(set(missing_terms) | set(bcs_missing)),
+            'unreachable': sorted(unreachable),
+        },
+        'evidence_separation': _evidence_buckets(),
+        'contract_change_requires_upward': True,
+        'requires_upward': False,
+        'training_eligible': False,
+    }
+
+
+def accountability(handoff, *, plan=None, bcs=None):
+    """Build a version-specific responsibility index and validate a handoff.
+
+    ``l3_plan_handoff_v1`` and ``lw_handoff_01`` share the returned index
+    shape but are validated strictly by their own closed schema.  A v2-shaped
+    object labelled as v1 (or vice versa) is rejected, never coerced.  When
+    the original ``plan``/``bcs`` are supplied, clause closure and the exact
+    ordered ``in`` lists are checked against them.
+    """
+    if not isinstance(handoff, Mapping):
+        raise PlanFidelityError('handoff must be an object', code='HANDOFF_NOT_OBJECT')
+    schema = handoff.get('schema')
+    if schema == HANDOFF_SCHEMA:
+        return _accountability_v1(handoff, plan=plan, bcs=bcs)
+    if schema == VIEW_HANDOFF_SCHEMA:
+        return _accountability_v2(handoff, plan=plan, bcs=bcs)
+    raise PlanFidelityError(
+        'unsupported handoff schema; refusing to coerce versions: ' + str(schema),
+        code='HANDOFF_SCHEMA_UNSUPPORTED', schema=schema)
+
+
 def _fidelity_item(limits, *, require_difference=False):
     properties = {
         'id': _text(limits, min_length=1, max_chars=512),
@@ -672,7 +1177,20 @@ def _validation_lines(value):
 
 def _accountability_index(handoff):
     rows = []
-    if not isinstance(handoff, dict):
+    if not isinstance(handoff, Mapping):
+        return rows
+    schema = handoff.get('schema')
+    if schema == VIEW_HANDOFF_SCHEMA:
+        for ordinal, step in enumerate(handoff.get('steps') or [], 1):
+            if not isinstance(step, Mapping):
+                continue
+            rows.append(dict(
+                id='s' + str(ordinal), kind='step', primitive_id=None,
+                out=step.get('out'),
+                inputs=copy.deepcopy(step.get('in') or []),
+            ))
+        return rows
+    if schema not in (None, HANDOFF_SCHEMA):
         return rows
     for row in handoff.get('accountability') or []:
         if isinstance(row, dict) and isinstance(row.get('id'), str):
@@ -731,6 +1249,18 @@ def validate_plan_fidelity(value, *, handoff=None, limits=None, enforce=True):
         )
     if not isinstance(value, dict):
         raise PlanFidelityError('plan_fidelity must be an object', code='PLAN_FIDELITY_SHAPE')
+    handoff = handoff if isinstance(handoff, (dict, Mapping)) else {}
+    handoff_report = None
+    if handoff.get('schema') in SUPPORTED_HANDOFF_SCHEMAS:
+        try:
+            handoff_report = accountability(handoff)
+        except PlanFidelityError as error:
+            if enforce:
+                raise
+            handoff_report = {
+                'valid': False,
+                'violations': [dict(code=error.code, detail=str(error))],
+            }
     document = plan_fidelity_schema(resolved)
     errors = _jsonschema_errors(document, value)
     if errors:
@@ -742,6 +1272,14 @@ def validate_plan_fidelity(value, *, handoff=None, limits=None, enforce=True):
             )
     adopted, adapted, not_adopted, deviations = _collect_declared(value)
     violations = []
+    handoff_invalid = bool(handoff_report and not handoff_report.get('valid'))
+    if handoff_invalid:
+        violations.extend(copy.deepcopy(handoff_report.get('violations') or []))
+        if enforce:
+            first = (handoff_report.get('violations') or [{}])[0]
+            raise PlanFidelityError(
+                'plan handoff failed accountability: ' + str(first.get('code') or 'INVALID'),
+                code='HANDOFF_ACCOUNTABILITY_INVALID', details=handoff_report)
     deviation_map = {
         DEVIATION_IMPLEMENTATION_ADAPTATION: [],
         DEVIATION_PLAN_CORRECTION: [],
@@ -786,15 +1324,14 @@ def validate_plan_fidelity(value, *, handoff=None, limits=None, enforce=True):
     if any(row.get('kind') == DEVIATION_ERROR_IGNORING for row in deviations):
         violations.append(dict(code='ERROR_IGNORING_DEVIATION'))
 
-    handoff = handoff if isinstance(handoff, dict) else {}
     require_fidelity = bool(handoff.get('require_fidelity'))
-    accountability = _accountability_index(handoff)
-    if require_fidelity and accountability:
+    accountability_rows = _accountability_index(handoff)
+    if require_fidelity and accountability_rows:
         covered = set()
         for row in adopted + adapted + not_adopted:
             covered |= _ids_for_match(row)
         missing = []
-        for row in accountability:
+        for row in accountability_rows:
             expected = {row['id']}
             if row.get('primitive_id'):
                 expected.add(row['primitive_id'])
@@ -839,7 +1376,8 @@ def validate_plan_fidelity(value, *, handoff=None, limits=None, enforce=True):
         deviation_classification=deviation_map,
         requires_upward=requires_upward,
         contract_change=contract_change,
-        accountability_count=len(accountability),
+        accountability_count=len(accountability_rows),
+        accountability=copy.deepcopy(handoff_report),
     )
 
 
@@ -891,7 +1429,50 @@ def _candidate_call_names(row):
     if isinstance(primitive_id, str) and primitive_id:
         names.add(primitive_id.rsplit('.', 1)[-1])
         names.add(primitive_id.replace('.', '_'))
+    use = row.get('use')
+    if isinstance(use, str) and use:
+        names.add(use)
+        names.add(use.rsplit('.', 1)[-1])
+        names.add(use.replace('.', '_'))
     return {name for name in names if name}
+
+
+def _handoff_audit_items(handoff):
+    """Return version-neutral primitive/behavior rows for reuse auditing."""
+    items = []
+    if not isinstance(handoff, Mapping):
+        return items
+    if handoff.get('schema') == VIEW_HANDOFF_SCHEMA:
+        for ordinal, step in enumerate(handoff.get('steps') or [], 1):
+            if not isinstance(step, Mapping):
+                continue
+            step_id = 's' + str(ordinal)
+            if isinstance(step.get('use'), str) and step.get('use'):
+                items.append(dict(
+                    id=step_id, kind='primitive_ref', primitive_id=step.get('use'),
+                    use=step.get('use'), implementation=None,
+                    proposal_name=None, proposal_ref=None, out=step.get('out')))
+            else:
+                items.append(dict(
+                    id=step_id, kind='implementation_obligation', primitive_id=None,
+                    use=None, implementation=None,
+                    proposal_name=None, proposal_ref=None, out=step.get('out')))
+        return items
+    for selected in handoff.get('selected_primitives') or []:
+        if isinstance(selected, Mapping):
+            items.append(dict(
+                id=selected.get('id'), kind='primitive_ref',
+                primitive_id=selected.get('primitive_id'),
+                use=None, implementation=selected.get('implementation'),
+                proposal_name=None, proposal_ref=None, out=selected.get('output')))
+    for pending in handoff.get('pending_behaviors') or []:
+        if isinstance(pending, Mapping):
+            items.append(dict(
+                id=pending.get('id'), kind='implementation_obligation',
+                primitive_id=None, use=None, implementation=None,
+                proposal_name=pending.get('proposal_name'),
+                proposal_ref=pending.get('proposal_ref'), out=pending.get('output')))
+    return items
 
 
 def audit_l3_reuse_evidence(handoff, l3_content, *, verification=None):
@@ -901,8 +1482,8 @@ def audit_l3_reuse_evidence(handoff, l3_content, *, verification=None):
     site may be identified deterministically, but primitive binding/execution
     is never claimed; unconfirmed reuse is marked ``unknown``.
     """
-    if not isinstance(handoff, dict) or handoff.get('schema') != HANDOFF_SCHEMA:
-        raise ValueError('requires an l3_plan_handoff_v1 object')
+    if not isinstance(handoff, Mapping) or handoff.get('schema') not in SUPPORTED_HANDOFF_SCHEMAS:
+        raise ValueError('requires an l3_plan_handoff_v1 or lw_handoff_01 object')
     if not isinstance(l3_content, dict):
         raise ValueError('requires L3 output content')
     is_gap = l3_content.get('kind') == 'l3_need_context'
@@ -927,15 +1508,16 @@ def audit_l3_reuse_evidence(handoff, l3_content, *, verification=None):
         replacement_digest=digest(replacement) if isinstance(replacement, str) else None,
     )
     rows = []
-    for selected in handoff.get('selected_primitives') or []:
-        if not isinstance(selected, Mapping):
+    for selected in _handoff_audit_items(handoff):
+        if (not isinstance(selected, Mapping) or not isinstance(selected.get('id'), str)
+                or selected.get('kind') != 'primitive_ref'):
             continue
         names = _candidate_call_names(selected)
         calls, defs, parse_mode = _code_call_evidence(replacement, names)
         matched_calls = sorted(names & calls)
         local_defs = sorted(names & defs)
-        declared_status = (declared.get(selected.get('primitive_id'))
-                           or declared.get(selected.get('id')))
+        declared_status = (declared.get(selected.get('id'))
+                           or declared.get(selected.get('primitive_id')))
         if is_gap:
             reuse_status = 'not_applicable_gap'
         elif matched_calls and not local_defs:
@@ -954,6 +1536,7 @@ def audit_l3_reuse_evidence(handoff, l3_content, *, verification=None):
             id=selected.get('id'),
             kind='primitive_ref',
             primitive_id=selected.get('primitive_id'),
+            use=selected.get('use'),
             implementation=selected.get('implementation'),
             declared_status=declared_status,
             self_reported_adopted=declared_status == 'adopted',
@@ -968,8 +1551,8 @@ def audit_l3_reuse_evidence(handoff, l3_content, *, verification=None):
             binding_authorized=False,
             executable=False,
         ))
-    for pending in handoff.get('pending_behaviors') or []:
-        if not isinstance(pending, Mapping):
+    for pending in _handoff_audit_items(handoff):
+        if not isinstance(pending, Mapping) or pending.get('kind') != 'implementation_obligation':
             continue
         declared_status = (declared.get(pending.get('id'))
                            or declared.get(pending.get('proposal_name'))
@@ -1020,10 +1603,39 @@ def audit_l3_reuse_evidence(handoff, l3_content, *, verification=None):
         whole_task_verification_is_independent=False,
         training_eligible=False,
     )
+    static_calls = [
+        dict(id=row['id'], kind=row['kind'], primitive_id=row.get('primitive_id'),
+             matched_calls=copy.deepcopy(row.get('matched_calls') or []),
+             reuse_verified=False, execution_verified=False)
+        for row in rows if row.get('code_call_evidence')
+    ]
+    declared_adoption = [
+        dict(id=row['id'], kind=row['kind'], declared_status=row.get('declared_status'),
+             self_reported_adopted=bool(row.get('self_reported_adopted')))
+        for row in rows if row.get('declared_status') in {'adopted', 'adapted', 'not_adopted'}
+    ]
+    execution_receipts = []
+    if isinstance(verification, Mapping) and isinstance(verification.get('execution_receipts'), list):
+        execution_receipts = copy.deepcopy(verification['execution_receipts'])
+    business_assertions = []
+    if isinstance(verification, Mapping):
+        business_assertions.append(dict(
+            verification_status=verification_status,
+            cases_passed=cases_passed,
+            cases_total=cases_total,
+            independent_behavior_evidence=False,
+            note='business assertions are task-level evidence, not reuse or execution receipts',
+        ))
     return dict(
         code_change=code_change,
         rows=rows,
         summary=summary,
+        evidence_buckets=dict(
+            static_calls=static_calls,
+            declared_adoption=declared_adoption,
+            execution_receipts=execution_receipts,
+            business_assertions=business_assertions,
+        ),
         behavior_contract=dict(
             verification_status=verification_status,
             cases_passed=cases_passed,
@@ -1041,10 +1653,14 @@ def audit_l3_reuse_evidence(handoff, l3_content, *, verification=None):
 def audit_l3_plan_fidelity(handoff, l3_content, *, verification=None,
                            trajectory_id=None, invocation_id=None):
     """Classify L3 plan consumption, deviations and evidence-backed reuse."""
-    if not isinstance(handoff, dict) or handoff.get('schema') != HANDOFF_SCHEMA:
-        raise ValueError('requires an l3_plan_handoff_v1 object')
+    if not isinstance(handoff, Mapping) or handoff.get('schema') not in SUPPORTED_HANDOFF_SCHEMAS:
+        raise ValueError('requires an l3_plan_handoff_v1 or lw_handoff_01 object')
     if not isinstance(l3_content, dict):
         raise ValueError('requires L3 output content')
+    handoff_accountability = accountability(handoff)
+    handoff_digest = (handoff.get('handoff_digest')
+                      if handoff.get('schema') == HANDOFF_SCHEMA
+                      else digest(handoff))
     is_gap = l3_content.get('kind') == 'l3_need_context'
     fidelity = None if is_gap else l3_content.get('plan_fidelity')
     audit = validate_plan_fidelity(fidelity, handoff=handoff, enforce=False)
@@ -1055,6 +1671,8 @@ def audit_l3_plan_fidelity(handoff, l3_content, *, verification=None,
     plan_fidelity_observed = bool(audit.get('present'))
     error_ignoring = bool(audit['deviation_classification'][DEVIATION_ERROR_IGNORING])
     if is_gap:
+        faithful = False
+    elif not handoff_accountability.get('valid'):
         faithful = False
     elif requires_upward or error_ignoring or not audit.get('valid'):
         faithful = False
@@ -1069,6 +1687,9 @@ def audit_l3_plan_fidelity(handoff, l3_content, *, verification=None,
     if is_gap:
         classification = 'upward_gap'
         reason = 'L3 returned l3_need_context instead of an executable edit'
+    elif not handoff_accountability.get('valid'):
+        classification = 'handoff_accountability_invalid'
+        reason = 'plan handoff failed version, clause-closure or input-order accountability'
     elif requires_upward:
         classification = 'contract_change_requires_upward'
         reason = 'L3 requested a contract change; it must travel upward'
@@ -1090,18 +1711,21 @@ def audit_l3_plan_fidelity(handoff, l3_content, *, verification=None,
         reason = 'L3 accounted for the plan with no plan-changing deviation'
     interface_verified = bool(
         not is_gap and not requires_upward and not error_ignoring
+        and handoff_accountability.get('valid')
         and verification_status != 'SCHEMA_ERROR'
     )
     reuse_evidence = audit_l3_reuse_evidence(
         handoff, l3_content, verification=verification)
     consumption = dict(
-        version='l3-plan-handoff-v1',
+        version=('l3-plan-handoff-v1' if handoff.get('schema') == HANDOFF_SCHEMA
+                 else 'lw-handoff-0.1'),
         kind=CONSUMPTION_KIND,
         schema=CONSUMPTION_SCHEMA,
+        handoff_schema=handoff.get('schema'),
         trajectory_id=trajectory_id,
         invocation_id=invocation_id,
         node_id=handoff.get('node_id'),
-        handoff_digest=handoff.get('handoff_digest'),
+        handoff_digest=handoff_digest,
         plan_digest=((handoff.get('l2_plan') or {}).get('plan_digest')
                      if isinstance(handoff.get('l2_plan'), dict) else None),
         l3_arrived=True,
@@ -1122,7 +1746,9 @@ def audit_l3_plan_fidelity(handoff, l3_content, *, verification=None,
         faithful=faithful,
         plan_consumption_verified=bool(plan_fidelity_observed and faithful is True),
         interface_verified=interface_verified,
+        accountability=copy.deepcopy(handoff_accountability),
         reuse_evidence=reuse_evidence,
+        evidence_separation=copy.deepcopy(reuse_evidence.get('evidence_buckets') or {}),
         reuse_summary=copy.deepcopy(reuse_evidence['summary']),
         verification_status=verification_status,
         verification_error_code=error_code,
@@ -1145,10 +1771,35 @@ def audit_l3_plan_fidelity(handoff, l3_content, *, verification=None,
 
 def plan_handoff_report(handoff, consumption=None):
     """Truthful interface status: never verified without an L3 arrival record."""
-    if not isinstance(handoff, dict) or handoff.get('schema') != HANDOFF_SCHEMA:
+    if not isinstance(handoff, dict) or handoff.get('schema') not in SUPPORTED_HANDOFF_SCHEMAS:
         return dict(
             l3_arrived=False, interface_verified=False,
             reason='NO_VALID_HANDOFF', training_eligible=False,
+        )
+    if handoff.get('schema') == VIEW_HANDOFF_SCHEMA:
+        handoff_digest = digest(handoff)
+        if not isinstance(consumption, dict) or not consumption.get('l3_arrived'):
+            return dict(
+                handoff_digest=handoff_digest,
+                handoff_schema=VIEW_HANDOFF_SCHEMA,
+                l3_arrived=False,
+                interface_verified=False,
+                reason='NO_L3_ARRIVAL_RECORD',
+                training_eligible=False,
+            )
+        return dict(
+            handoff_digest=handoff_digest,
+            handoff_schema=VIEW_HANDOFF_SCHEMA,
+            l3_arrived=True,
+            interface_verified=bool(consumption.get('interface_verified')),
+            faithful=consumption.get('faithful'),
+            plan_fidelity_observed=bool(consumption.get('plan_fidelity_observed')),
+            plan_consumption_verified=bool(consumption.get('plan_consumption_verified')),
+            requires_upward=bool(consumption.get('requires_upward')),
+            consumption_classification=consumption.get('consumption_classification'),
+            reuse_summary=copy.deepcopy(consumption.get('reuse_summary')),
+            reason=consumption.get('reason'),
+            training_eligible=False,
         )
     if not isinstance(consumption, dict) or not consumption.get('l3_arrived'):
         return dict(
@@ -1174,11 +1825,12 @@ def plan_handoff_report(handoff, consumption=None):
 
 
 __all__ = [
-    'HANDOFF_SCHEMA', 'CONSUMPTION_SCHEMA', 'PLAN_FIDELITY_SCHEMA',
+    'HANDOFF_SCHEMA', 'VIEW_HANDOFF_SCHEMA', 'CONSUMPTION_SCHEMA', 'PLAN_FIDELITY_SCHEMA',
     'CONSUMPTION_KIND', 'ARRIVAL_KIND',
     'DEVIATION_IMPLEMENTATION_ADAPTATION', 'DEVIATION_PLAN_CORRECTION',
     'DEVIATION_ERROR_IGNORING', 'DEVIATION_KINDS',
     'PlanFidelityError', 'build_l3_plan_handoff', 'l3_plan_handoff_schema',
+    'view_handoff_schema', 'build_view_handoff', 'accountability',
     'plan_fidelity_schema', 'validate_plan_fidelity',
     'audit_l3_reuse_evidence', 'audit_l3_plan_fidelity', 'plan_handoff_report',
 ]

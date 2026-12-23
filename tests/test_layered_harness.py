@@ -13,9 +13,12 @@ from jsonschema import Draft202012Validator
 
 from behavior_proto.primitive import CATALOG
 from data_factory import gap_compensation as gaps
+from data_factory import l3_plan_handoff as handoffs
+from data_factory import l2_ablation as ablation
 from data_factory import layered_harness as layered
 from data_factory import lightweight as lw
 from data_factory import l2_ndt_experiment as ndt
+from data_factory.retrieval_v012 import PrimitiveCandidateProjector
 from data_factory.common.schema import SchemaError, canonical, digest
 from data_factory.common.storage import Store
 from data_factory.teacher_schema import bir_body
@@ -1588,6 +1591,480 @@ class LightweightHarnessTests(unittest.TestCase):
             self.assertIn('轻量通道 lw/0.1', fn(layered.load_role_template(
                 'L3' if name == 'l3_ndt_prompt' else 'L2', view='lw/0.1')))
         self.assertIn('不得自行补写', ndt.t_conversion_prompt(view='lw/0.1'))
+
+
+class LightweightHandoffTests(unittest.TestCase):
+    """Work-order E: real H/E view handoff, accountability and D schema wiring."""
+
+    def setUp(self):
+        self.temp = TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.store = Store(Path(self.temp.name) / 'store')
+        self.source = 'def demo(x):\n    return x\n'
+        self.snapshot = layered.L3PatchSnapshot({'src/demo.py': self.source})
+
+    def _bcs(self, *, terms, requires=(), ensures=('c1',), effects=(),
+             inputs=None, result='int'):
+        return {
+            'goal': 'Return the bounded result', 'inputs': inputs or {'x': 'int'},
+            'result': result, 'terms': dict(terms), 'requires': list(requires),
+            'ensures': list(ensures), 'effects': list(effects), 'facts': {},
+            'scope': 'projectA', 'profile': 'py312r3',
+        }
+
+    def _plan(self, steps, return_ref=None):
+        return {
+            'kind': lw.PLAN_KIND, 'steps': copy.deepcopy(steps),
+            'return': return_ref or steps[-1]['out'],
+        }
+
+    def _projection(self, bcs, plan, *, handoff=None, candidates=None,
+                    path='src/demo.py', region=None, base_hash=None):
+        value = {
+            'node_id': 'node-1', 'bcs': bcs, 'plan': plan,
+            'symbol_scope': layered.external_symbol_scope([], evidence='task_signature'),
+            'path': path, 'region': region or {'start_line': 1, 'end_line': 20},
+        }
+        if handoff is not None:
+            value['plan_handoff'] = handoff
+            value['require_fidelity'] = True
+        if candidates is not None:
+            value['candidates'] = candidates
+        if base_hash is not None:
+            value['base_hash'] = base_hash
+        return value
+
+    def _fidelity(self, handoff, *, adopted=None, omitted=()):
+        items = [{'id': 's' + str(index), 'kind': 'step',
+                  'reason': 'implemented as declared'}
+                 for index in range(1, len(handoff.get('steps') or []) + 1)
+                 if 's' + str(index) not in set(omitted)]
+        return {'adopted': adopted if adopted is not None else items,
+                'adapted': [], 'not_adopted': [], 'deviations': [],
+                'contract_change': False}
+
+    def _patch(self, handoff, *, replacement='    return x', original='    return x',
+               base_hash=None, fidelity=None, start_line=2, end_line=2,
+               path='src/demo.py'):
+        value = {
+            'kind': 'l3_local_edit', 'target': 'node-1', 'path': path,
+            'mode': 'patch', 'start_line': start_line, 'end_line': end_line,
+            'original': original, 'replacement': replacement,
+        }
+        if base_hash is not None:
+            value['base_hash'] = base_hash
+        if fidelity is not None:
+            value['plan_fidelity'] = fidelity
+        return value
+
+    def test_view_handoff_closure_input_order_and_version_guard(self):
+        terms = {'c1': 'x is an exact integer', 'c2': 'result equals x',
+                 'c3': 'input is not modified', 'c_unreachable': 'never referenced'}
+        bcs = self._bcs(terms=terms, requires=['c1'], ensures=['c2', 'c3'])
+        bcs['terms']['c_unreachable'] = 'unreachable clause must not enter handoff'
+        plan = self._plan([
+            {'in': ['x', 'x'], 'do': 'copy input', 'out': 'y',
+             'rules': ['c1'], 'checks': ['c2']},
+            {'in': ['y', 'x'], 'do': 'return result', 'out': 'result',
+             'checks': ['c2', 'c3']},
+        ])
+        handoff = handoffs.build_view_handoff(plan, bcs)
+        self.assertEqual(set(handoff), {
+            'schema', 'steps', 'terms', 'return', 'require_fidelity'})
+        self.assertEqual(handoff['schema'], 'lw_handoff_01')
+        self.assertEqual(handoff['steps'], plan['steps'])
+        self.assertEqual(handoff['return'], 'result')
+        self.assertIs(handoff['require_fidelity'], True)
+        self.assertEqual(list(handoff['terms']), ['c1', 'c2', 'c3'])
+        self.assertNotIn('c_unreachable', handoff['terms'])
+        report = handoffs.accountability(handoff, plan=plan, bcs=bcs)
+        self.assertTrue(report['valid'], report['violations'])
+        self.assertEqual(list(report['index']), ['s1', 's2'])
+        self.assertTrue(report['input_order']['preserved'])
+        self.assertEqual(report['input_order']['steps']['s1'], ['x', 'x'])
+        self.assertEqual(report['input_order']['steps']['s2'], ['y', 'x'])
+        self.assertTrue(report['clause_closure']['complete'])
+        for bucket in handoffs.EVIDENCE_BUCKETS:
+            self.assertIn(bucket, report['evidence_separation'])
+
+        # Reordering original inputs is rejected even though every name still
+        # resolves in the generic Plan language.
+        tampered = copy.deepcopy(handoff)
+        tampered['steps'][1]['in'] = ['x', 'y']
+        valid_bcs = copy.deepcopy(bcs)
+        valid_bcs['terms'].pop('c_unreachable')
+        tamper_report = handoffs.accountability(tampered, plan=plan, bcs=valid_bcs)
+        self.assertFalse(tamper_report['valid'])
+        self.assertIn('INPUT_ORDER_MISMATCH',
+                      {row.get('code') for row in tamper_report['violations']})
+        tampered_projection = self._projection(
+            valid_bcs, plan, handoff=tampered, base_hash=self.snapshot.base_hash)
+        with self.assertRaises(layered.LayeredSchemaError):
+            layered.validate_role_projection('L3', tampered_projection, view='lw/0.1')
+
+        # A v2 handoff wearing the v1 label (or v1 wearing v2) is not coerced.
+        masquerading = copy.deepcopy(handoff)
+        masquerading['schema'] = handoffs.HANDOFF_SCHEMA
+        masquerade_report = handoffs.accountability(masquerading)
+        self.assertFalse(masquerade_report['valid'])
+        self.assertIn('HANDOFF_VERSION_MISMATCH',
+                      {row.get('code') for row in masquerade_report['violations']})
+        with self.assertRaises(handoffs.PlanFidelityError):
+            handoffs.accountability(dict(handoff, schema='lw_handoff_99'))
+
+        # Missing reachable clause refuses to emit instead of dropping it.
+        broken_bcs = copy.deepcopy(bcs)
+        broken_bcs['terms'].pop('c2')
+        with self.assertRaises(handoffs.PlanFidelityError) as caught:
+            handoffs.build_view_handoff(plan, broken_bcs)
+        self.assertEqual(caught.exception.code, 'VIEW_HANDOFF_CLAUSE_MISSING')
+
+    def test_fake_adoption_omitted_step_ignored_exception_and_contract_upward(self):
+        terms = {'c1': 'x is an exact integer', 'c2': 'result equals x'}
+        bcs = self._bcs(terms=terms, requires=['c1'], ensures=['c2'])
+        candidate = {
+            'id': 'demo.clean', 'revision': 1,
+            'candidate_class': 'formal_candidate',
+            'permission': {'formal_candidate': True, 'reference_only': False,
+                           'plan_reference_allowed': True, 'binding_authorized': False,
+                           'executable': False, 'mutually_exclusive': True},
+            'binding_authorized': False, 'executable': False,
+        }
+        plan = self._plan([
+            {'in': ['x'], 'use': 'p1', 'out': 'cleaned', 'checks': ['c2']},
+            {'in': ['cleaned'], 'do': 'return cleaned', 'out': 'result',
+             'checks': ['c1', 'c2']},
+        ])
+        handoff = handoffs.build_view_handoff(plan, bcs)
+        projection = self._projection(
+            bcs, plan, handoff=handoff, candidates={'p1': candidate},
+            base_hash=self.snapshot.base_hash)
+        laid = layered.validate_role_projection('L3', projection, view='lw/0.1')
+        self.assertEqual(laid['plan_handoff']['schema'], 'lw_handoff_01')
+        valid = self._patch(
+            handoff, base_hash=self.snapshot.base_hash,
+            fidelity=self._fidelity(handoff))
+        self.assertEqual(layered.validate_role_output(
+            'L3', valid, projection=projection, view='lw/0.1'), valid)
+
+        # Missing a step responsibility is an omitted check, not a PASS.
+        partial = copy.deepcopy(valid)
+        partial['plan_fidelity'] = self._fidelity(handoff, omitted=('s2',))
+        with self.assertRaises(layered.LayeredSchemaError) as caught:
+            layered.validate_role_output('L3', partial, projection=projection, view='lw/0.1')
+        self.assertEqual(caught.exception.code, 'PLAN_ACCOUNTABILITY_MISSING')
+
+        # Claiming adopted while never calling the primitive is only declared
+        # adoption; it never becomes verified reuse or execution.
+        fake = self._patch(
+            handoff, replacement='    return x  # no primitive call',
+            base_hash=self.snapshot.base_hash,
+            fidelity=self._fidelity(handoff))
+        consumption = handoffs.audit_l3_plan_fidelity(handoff, fake)
+        row = next(row for row in consumption['reuse_evidence']['rows'] if row['id'] == 's1')
+        self.assertEqual(row['declared_status'], 'adopted')
+        self.assertTrue(row['self_reported_adopted'])
+        self.assertEqual(row['reuse_status'], 'unknown')
+        self.assertFalse(row['reuse_verified'])
+        self.assertFalse(row['execution_verified'])
+        self.assertEqual(consumption['reuse_summary']['declared_adopted'], 2)
+        self.assertEqual(consumption['reuse_summary']['static_call_evidence'], 0)
+        self.assertEqual(consumption['reuse_summary']['verified_reuse'], 0)
+        self.assertEqual(consumption['reuse_summary']['execution_verified'], 0)
+        self.assertEqual(consumption['evidence_separation']['static_calls'], [])
+        self.assertTrue(consumption['evidence_separation']['declared_adoption'])
+        self.assertEqual(consumption['evidence_separation']['execution_receipts'], [])
+        self.assertEqual(consumption['evidence_separation']['business_assertions'], [])
+
+        # A static call is observed, but still not execution or verified reuse.
+        called = self._patch(
+            handoff, replacement='    return p1(x)',
+            base_hash=self.snapshot.base_hash,
+            fidelity=self._fidelity(handoff))
+        called_consumption = handoffs.audit_l3_plan_fidelity(
+            handoff, called, verification={'status': 'PASS',
+                                           'test_result': {'cases': [{'status': 'PASS'}]}})
+        called_row = next(row for row in called_consumption['reuse_evidence']['rows']
+                          if row['id'] == 's1')
+        self.assertEqual(called_row['reuse_status'], 'static_call_evidence')
+        self.assertTrue(called_row['code_call_evidence'])
+        self.assertFalse(called_row['reuse_verified'])
+        self.assertFalse(called_row['execution_verified'])
+        self.assertTrue(called_consumption['evidence_separation']['static_calls'])
+        self.assertEqual(called_consumption['evidence_separation']['execution_receipts'], [])
+        self.assertIs(called_consumption['evidence_separation']['business_assertions'][0]
+                      ['independent_behavior_evidence'], False)
+
+        # Empty checks and explicit error_ignoring are rejected.
+        bad_plan = copy.deepcopy(plan)
+        bad_plan['steps'][1]['checks'] = []
+        with self.assertRaises(ValueError):
+            lw.validate_links(bad_plan, {'bcs': bcs, 'candidates': {'p1': candidate}})
+        ignoring = copy.deepcopy(valid)
+        ignoring['plan_fidelity']['deviations'] = [
+            {'kind': 'error_ignoring', 'description': 'ignored exception edge'}]
+        with self.assertRaises(layered.LayeredSchemaError) as caught:
+            layered.validate_role_output('L3', ignoring, projection=projection, view='lw/0.1')
+        self.assertEqual(caught.exception.code, 'ERROR_IGNORING_DEVIATION')
+
+        # Contract changes must travel upward, never be silently accepted.
+        changed = copy.deepcopy(valid)
+        changed['plan_fidelity']['contract_change'] = True
+        changed['plan_fidelity']['contract_change_reason'] = 'change result domain'
+        with self.assertRaises(layered.LayeredSchemaError) as caught:
+            layered.validate_role_output('L3', changed, projection=projection, view='lw/0.1')
+        self.assertEqual(caught.exception.code, 'CONTRACT_CHANGE_REQUIRES_UPWARD')
+        self.assertTrue(handoffs.validate_plan_fidelity(
+            changed['plan_fidelity'], handoff=handoff, enforce=False)['requires_upward'])
+
+    def test_bounds_stale_base_and_sanitized_counterexample_feedback(self):
+        terms = {'c1': 'result equals x', 'c2': 'input is not modified'}
+        bcs = self._bcs(terms=terms, requires=[], ensures=['c1', 'c2'])
+        plan = self._plan([
+            {'in': ['x'], 'do': 'return x', 'out': 'result', 'checks': ['c1', 'c2']},
+        ])
+        handoff = handoffs.build_view_handoff(plan, bcs)
+        projection = self._projection(
+            bcs, plan, handoff=handoff, region={'start_line': 2, 'end_line': 2},
+            base_hash=self.snapshot.base_hash)
+
+        # Out-of-bounds edit is rejected before the runner.
+        out_of_bounds = self._patch(
+            handoff, base_hash=self.snapshot.base_hash,
+            fidelity=self._fidelity(handoff), start_line=3, end_line=3)
+        with self.assertRaises(ValueError):
+            layered.validate_role_output(
+                'L3', out_of_bounds, projection=projection, view='lw/0.1')
+
+        # Stale base is rejected at schema and by the atomic verifier.
+        stale = self._patch(
+            handoff, base_hash='0' * 64, original='    return x',
+            replacement='    return x + 1', fidelity=self._fidelity(handoff))
+        with self.assertRaises(ValueError):
+            layered.validate_role_output('L3', stale, projection=projection, view='lw/0.1')
+        good = self._patch(
+            handoff, base_hash=self.snapshot.base_hash,
+            original='    return x', replacement='    return x + 1',
+            fidelity=self._fidelity(handoff))
+        verifier = layered.L3PatchVerifier(self.snapshot)
+        mismatch = verifier.verify(
+            good, projection=None, base_hash='0' * 64, test_runner=None, view='lw/0.1')
+        self.assertEqual(mismatch['error_code'], 'BASE_HASH_MISMATCH')
+        self.assertFalse(mismatch['accepted'])
+
+        # Counterexample feedback in lw/0.1 discloses only sanitized categories.
+        def failing(root, context):
+            return {'status': 'FAIL',
+                    'cases': [{'name': 'secret_hidden_case_payload',
+                               'status': 'FAIL', 'reason': 'expected_secret_value'}]}
+        runner = layered.FixtureTestRunner({'boom': failing})
+        result = verifier.verify(
+            good, projection=projection, test_runner=runner, view='lw/0.1')
+        self.assertEqual(result['error_code'], 'TEST_FAILED')
+        self.assertIn('ASSERTION_FAILED', result['counterexample_categories'])
+        self.assertNotIn('secret_hidden_case_payload', canonical(result))
+        self.assertNotIn('expected_secret_value', canonical(result))
+        self.assertNotIn('secret_hidden_case_payload', canonical(result['feedback']))
+
+    def test_s1_to_s6_real_handoff_reverification(self):
+        states = {
+            'states': {'checked': {'id': 'checked'}, 'wrapping': {'id': 'wrapping'},
+                       'saturating': {'id': 'saturating'}},
+            'variants': {'checked': {'id': 'checked'}, 'wrapping': {'id': 'wrapping'},
+                         'saturating': {'id': 'saturating'}},
+        }
+        cases = []
+        cases.append(('S1', self._bcs(
+            terms={'c1': 'take consumes x by value', 'c2': 'inspect uses y',
+                   'c3': 'bounded result'},
+            requires=['c1'], ensures=['c2', 'c3']), self._plan([
+                {'in': ['x'], 'do': 'take x by value', 'out': 'y',
+                 'rules': ['c1'], 'checks': ['c1', 'c3']},
+                {'in': ['y'], 'do': 'inspect moved value', 'out': 'z',
+                 'checks': ['c2', 'c3']},
+            ])))
+        cases.append(('S2', self._bcs(
+            terms={'c1': 'view borrows buf', 'c2': 'read while buf valid',
+                   'c3': 'release after read', 'c4': 'return result'},
+            requires=['c1'], ensures=['c2', 'c3', 'c4'],
+            inputs={'buf': 'int'}), self._plan([
+                {'in': ['buf'], 'do': 'view buf', 'out': 'v', 'checks': ['c1', 'c4']},
+                {'in': ['v'], 'do': 'read view', 'out': 'r', 'checks': ['c2', 'c4']},
+                {'in': ['buf', 'r'], 'do': 'release buf then finish', 'out': 'z',
+                 'after': ['r'], 'checks': ['c3', 'c4']},
+            ])))
+        cases.append(('S3', self._bcs(
+            terms={'c1': 'predicate decides branch', 'c2': 'only selected write',
+                   'c3': 'fallback keeps existing value', 'c4': 'merge selected value',
+                   'ce': 'controlled write effect'},
+            requires=['c1'], ensures=['c2', 'c3', 'c4'], effects=['ce'],
+            inputs={'pred': 'bool', 'x': 'int'}), self._plan([
+                {'in': ['pred'], 'do': 'evaluate predicate', 'out': 'take',
+                 'checks': ['c1', 'c3']},
+                {'in': ['x'], 'when': 'take', 'otherwise': 'x',
+                 'do': 'controlled effectful write', 'out': 'y',
+                 'rules': ['c2'], 'effects': ['ce'], 'checks': ['c2', 'c3']},
+                {'in': ['y', 'x'], 'do': 'merge selected value', 'out': 'z',
+                 'checks': ['c4']},
+            ])))
+        cases.append(('S4', self._bcs(
+            terms={'a': 'open attempt', 'w': 'write after open', 'p': 'publish after write',
+                   'r': 'release once on exit', 'e': 'preserve first error and writes',
+                   'v': 'return commit result or original error'},
+            requires=[], ensures=['e', 'v'], effects=['a', 'w', 'p', 'r'],
+            inputs={'req': 'int'}, result='int'), self._plan([
+                {'in': ['req'], 'do': 'open request', 'out': 's',
+                 'effects': ['a'], 'checks': ['a', 'e']},
+                {'in': ['s'], 'do': 'ready check', 'out': 'b', 'checks': ['e']},
+                {'in': ['s'], 'do': 'seed fallback', 'out': 'base', 'checks': ['e']},
+                {'in': ['s'], 'when': 'b', 'otherwise': 'base',
+                 'do': 'write result', 'out': 'x', 'rules': ['w'],
+                 'effects': ['w'], 'checks': ['w', 'e']},
+                {'in': ['x'], 'do': 'check write outcome', 'out': 'c', 'checks': ['e']},
+                {'in': ['s', 'x'], 'when': 'c', 'otherwise': 'x',
+                 'do': 'publish result', 'out': 'y', 'rules': ['p'],
+                 'effects': ['p'], 'checks': ['p', 'e']},
+                {'in': ['s', 'y'], 'after': ['y'], 'do': 'finish and release',
+                 'out': 'z', 'rules': ['r'], 'effects': ['r'],
+                 'checks': ['r', 'e', 'v']},
+            ])))
+        cases.append(('S5', self._bcs(
+            terms={'a': 'open acquires resource', 'b': 'use while held',
+                   'c': 'finish releases exactly once', 'd': 'open failure has no release'},
+            requires=['d'], ensures=['c'], effects=['a', 'b'],
+            result='int'), self._plan([
+                {'in': ['x'], 'do': 'open resource', 'out': 's',
+                 'effects': ['a'], 'checks': ['a', 'c']},
+                {'in': ['s'], 'do': 'use resource', 'out': 'r',
+                 'effects': ['b'], 'checks': ['b', 'c']},
+                {'in': ['s', 'r'], 'after': ['r'], 'do': 'finish and release',
+                 'out': 'z', 'checks': ['c']},
+            ])))
+        for mode in ('checked', 'wrapping', 'saturating'):
+            cases.append(('S6:' + mode, self._bcs(
+                terms={'c1': 'add combines operands', 'c2': 'classify observes outcome'},
+                requires=['c1'], ensures=['c2'], inputs={'a': 'int', 'b': 'int'},
+                result='int'), self._plan([
+                    {'in': ['a', 'b'], 'do': 'add operands', 'out': 'sum',
+                     'state': mode, 'variant': mode, 'checks': ['c1', 'c2']},
+                    {'in': ['sum'], 'do': 'classify numeric outcome', 'out': 'z',
+                     'checks': ['c2']},
+                ])))
+        digests = {}
+        for name, bcs, plan in cases:
+            with self.subTest(case=name):
+                handoff = handoffs.build_view_handoff(plan, bcs)
+                self.assertEqual(set(handoff), {
+                    'schema', 'steps', 'terms', 'return', 'require_fidelity'})
+                self.assertEqual(handoff['schema'], 'lw_handoff_01')
+                self.assertEqual(handoff['steps'], plan['steps'])
+                self.assertEqual(handoff['return'], plan['return'])
+                self.assertIs(handoff['require_fidelity'], True)
+                report = handoffs.accountability(handoff, plan=plan, bcs=bcs)
+                self.assertTrue(report['valid'], report['violations'])
+                self.assertTrue(report['input_order']['preserved'])
+                self.assertTrue(report['clause_closure']['complete'])
+                projection = self._projection(
+                    bcs, plan, handoff=handoff, base_hash=self.snapshot.base_hash)
+                layered.validate_role_projection('L3', projection, view='lw/0.1')
+                patch = self._patch(
+                    handoff, base_hash=self.snapshot.base_hash,
+                    fidelity=self._fidelity(handoff))
+                self.assertEqual(layered.validate_role_output(
+                    'L3', patch, projection=projection, view='lw/0.1'), patch)
+                digests[name] = digest(handoff)
+                if name == 'S6:checked':
+                    self.assertEqual(handoff['steps'][0]['state'], 'checked')
+                    self.assertEqual(handoff['steps'][0]['variant'], 'checked')
+                # Omitted responsibility is rejected for every S case.
+                omitted = self._patch(
+                    handoff, base_hash=self.snapshot.base_hash,
+                    fidelity=self._fidelity(handoff, omitted=('s1',)))
+                with self.assertRaises(layered.LayeredSchemaError):
+                    layered.validate_role_output(
+                        'L3', omitted, projection=projection, view='lw/0.1')
+        self.assertEqual(len({digests['S6:' + mode] for mode in
+                              ('checked', 'wrapping', 'saturating')}), 3)
+        # Reordering a real S4 input list is caught against the original Plan.
+        s4_plan = next(plan for name, _, plan in cases if name == 'S4')
+        s4_bcs = next(bcs for name, bcs, _ in cases if name == 'S4')
+        s4_handoff = handoffs.build_view_handoff(s4_plan, s4_bcs)
+        reordered = copy.deepcopy(s4_handoff)
+        reordered['steps'][6]['in'] = ['y', 's']
+        report = handoffs.accountability(reordered, plan=s4_plan, bcs=s4_bcs)
+        self.assertFalse(report['valid'])
+        self.assertIn('INPUT_ORDER_MISMATCH',
+                      {row.get('code') for row in report['violations']})
+
+    def test_runtime_builds_view_handoff_and_records_step_indexed_consumption(self):
+        terms = {'c1': 'x is an exact integer', 'c2': 'result equals x'}
+        bcs = self._bcs(terms=terms, requires=['c1'], ensures=['c2'])
+        plan = self._plan([
+            {'in': ['x'], 'do': 'return x', 'out': 'result', 'checks': ['c2']},
+        ])
+        l2_projection = {
+            'node_id': 'node-1', 'bcs': bcs,
+            'symbol_scope': layered.external_symbol_scope([], evidence='task_signature'),
+            'candidates': {},
+        }
+        producer = ScriptedDemoModel([plan, self._patch(
+            handoffs.build_view_handoff(plan, bcs),
+            base_hash=self.snapshot.base_hash,
+            fidelity=self._fidelity(handoffs.build_view_handoff(plan, bcs)))])
+        runtime = layered.LayeredRuntime(producer, store=self.store, view='lw/0.1')
+        l2_message = runtime.invoke(
+            'L2', l2_projection, trajectory_id='lw-handoff', invocation_id='lw-l2')
+        l3_local = dict(
+            l2_projection, path='src/demo.py', plan=plan,
+            region={'start_line': 1, 'end_line': 20},
+            base_hash=self.snapshot.base_hash)
+        l3_projection = runtime.handoff(
+            l2_message, 'L3', local_projection=l3_local, trajectory_id='lw-handoff')
+        handoff = l3_projection['plan_handoff']
+        self.assertEqual(handoff['schema'], 'lw_handoff_01')
+        self.assertEqual(handoff['steps'], plan['steps'])
+        self.assertIs(handoff['require_fidelity'], True)
+        self.assertTrue(handoffs.accountability(
+            handoff, plan=plan, bcs=bcs)['valid'])
+        l3_message = runtime.invoke(
+            'L3', l3_projection, trajectory_id='lw-handoff', invocation_id='lw-l3')
+        consumption = runtime.record_l3_plan_consumption(
+            l3_message, handoff=handoff, trajectory_id='lw-handoff',
+            invocation_id='lw-l3')
+        self.assertEqual(consumption['handoff_schema'], 'lw_handoff_01')
+        self.assertEqual(consumption['version'], 'lw-handoff-0.1')
+        self.assertTrue(consumption['plan_consumption_verified'])
+        self.assertEqual([row['id'] for row in consumption['adopted']], ['s1'])
+        self.assertEqual(consumption['accountability']['index']['s1']['id'], 's1')
+        status = runtime.plan_handoff_status(handoff, trajectory_id='lw-handoff')
+        self.assertTrue(status['l3_arrived'])
+        self.assertTrue(status['interface_verified'])
+        self.assertIs(status['training_eligible'], False)
+
+    def test_core_v1_projection_validates_under_closed_schema_and_legacy_has_no_drift(self):
+        projector = PrimitiveCandidateProjector(ablation._retrieval_executor(), top_k=5)
+        core = projector.project(task_node='root', policy='core_v1',
+                                 task={'description': 'sum integer list'},
+                                 language='python-3.12')
+        legacy = projector.project(task_node='root', task={'description': 'sum integer list'},
+                                   symbols=[])
+        limits = layered.resolve_limits()
+        document = layered._primitive_projection_schema(limits)
+        self.assertEqual(list(Draft202012Validator(document).iter_errors(core)), [])
+        self.assertEqual(list(Draft202012Validator(document).iter_errors(legacy)), [])
+        self.assertEqual(core['evidence']['query']['policy'], 'core_v1')
+        self.assertIn('raw_count', core['evidence']['ranking'])
+        self.assertIn('filtered_reasons', core['evidence']['ranking'])
+        self.assertIn('reference_count', core['evidence']['injection'])
+        self.assertIn('plan_ref_count', core['evidence']['injection'])
+        self.assertNotIn('policy', legacy['evidence']['query'])
+        self.assertNotIn('raw_count', legacy['evidence']['ranking'])
+        for row in legacy['formal_candidates'] + legacy['reference_candidates']:
+            self.assertNotIn('cache_identity', row)
+        for row in core['formal_candidates'] + core['reference_candidates']:
+            self.assertRegex(row['cache_identity'], r'^[0-9a-f]{64}$')
+            self.assertIs(row['binding_authorized'], False)
+            self.assertIs(row['executable'], False)
 
 
 if __name__ == '__main__':

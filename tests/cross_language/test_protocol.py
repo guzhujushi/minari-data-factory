@@ -8,6 +8,7 @@ import unittest
 
 from jsonschema import Draft202012Validator
 from data_factory import lightweight as lw
+from data_factory import l3_plan_handoff as handoffs
 
 _DIR = Path(__file__).resolve().parent
 _SPEC = importlib.util.spec_from_file_location('cross_language_views', _DIR / 'views.py')
@@ -36,9 +37,20 @@ class ProtocolTests(unittest.TestCase):
                     self.assertIsNone(expanded['legacy_v1'])
                     self.assertEqual(expanded['steps'][0]['verification_obligations'],
                                      [case['terms'][key] for key in plan['steps'][0]['checks']])
-                    # Independent handwritten E-predecessor handoff: all public obligations.
-                    expected = [case['terms'][key] for group in
-                                ('requires', 'ensures', 'effects') for key in case[group]]
+                    # Real E handoff: all public obligations must survive, not a
+                    # handwritten C.1 substitute.
+                    handoff = handoffs.build_view_handoff(plan, bcs)
+                    self.assertEqual(handoff['schema'], 'lw_handoff_01')
+                    self.assertEqual(handoff['steps'], plan['steps'])
+                    self.assertEqual(handoff['return'], plan['return'])
+                    self.assertIs(handoff['require_fidelity'], True)
+                    expected_keys = [key for group in
+                                     ('requires', 'ensures', 'effects') for key in case[group]]
+                    self.assertEqual(list(handoff['terms']), expected_keys)
+                    report = handoffs.accountability(handoff, plan=plan, bcs=bcs)
+                    self.assertTrue(report['valid'], report.get('violations'))
+                    self.assertTrue(report['input_order']['preserved'])
+                    expected = [bcs['terms'][key] for key in expected_keys]
                     self.assertEqual([bcs['terms'][key] for group in
                                       ('requires', 'ensures', 'effects') for key in bcs[group]], expected)
                     if language == 'rust':
@@ -95,10 +107,13 @@ class ProtocolTests(unittest.TestCase):
         lw.validate_links(plan, projection)
         expanded = lw.expand_plan(plan, projection)
         self.assertEqual(expanded['steps'][0]['constraints'], [])
-        # E is pending: this handwritten expected handoff retains global BCS.
-        expected_handoff = [bcs['terms'][key] for key in
-                            bcs['requires'] + bcs['ensures'] + bcs['effects']]
-        self.assertIn(case['terms']['domain'], expected_handoff)
+        # Real E handoff retains global BCS requires even when the step's local
+        # rules list was omitted.
+        handoff = handoffs.build_view_handoff(plan, bcs)
+        self.assertIn('domain', handoff['terms'])
+        self.assertEqual(handoff['terms']['domain'], case['terms']['domain'])
+        self.assertTrue(handoffs.accountability(
+            handoff, plan=plan, bcs=bcs)['clause_closure']['complete'])
 
     def test_session_path_and_guard_counterexample(self):
         # §11.1 seven reviewed calls, synthetic plan reference permission only.

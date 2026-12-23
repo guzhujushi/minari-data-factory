@@ -34,6 +34,7 @@ import re
 import subprocess
 import time
 from collections import Counter
+from collections.abc import Mapping
 from pathlib import Path
 
 import httpx
@@ -49,12 +50,14 @@ from . import layered_contrast as base
 from . import layered_harness as layered
 from .common.schema import ROOT, canonical, digest
 from .common.storage import Store
+from .language_view import LANGUAGE_PROFILE_ID
 from .repair_wiring import RepairBridge
 from .retrieval_v012 import (
     DEFAULT_PROJECTION_MAX_CHARS,
     DEFAULT_PROJECTION_TOP_K,
     PrimitiveCandidateProjector,
 )
+from .retriever import DEFAULT_QUERY_EXPANSIONS
 from .teacher_tools import public
 from .trace_ledger import (
     FAILURE_BUSINESS_SEMANTIC,
@@ -98,6 +101,8 @@ DEFAULT_RATE_LIMIT_BACKOFF_SECONDS = 15.0
 DEFAULT_RETRY_BACKOFF_CAP_SECONDS = 60.0
 DEFAULT_RETRIEVAL_TOP_N = DEFAULT_PROJECTION_TOP_K
 DEFAULT_RETRIEVAL_MAX_CHARS = DEFAULT_PROJECTION_MAX_CHARS
+RETRIEVAL_POLICY = 'core_v1'
+RETRIEVAL_TOKENIZATION_VERSION = 'bm25-bilingual-v1'
 TOTAL_HTTP_HARD_LIMIT = 48
 PROBE_COUNT = 2
 TOKEN_OVERHEAD = 64
@@ -2028,7 +2033,8 @@ class NDTRoleProducer(ablation.AblationRoleProducer):
 
 def _build_frozen_l2_projection(task, *, l1_content=None,
                                 retrieval_top_n=DEFAULT_RETRIEVAL_TOP_N,
-                                retrieval_max_chars=DEFAULT_RETRIEVAL_MAX_CHARS):
+                                retrieval_max_chars=DEFAULT_RETRIEVAL_MAX_CHARS,
+                                retrieval_policy=RETRIEVAL_POLICY):
     """Build the single real retrieval projection shared by N, D and T."""
     symbols = list(task.get('symbols') or [])
     projection = dict(
@@ -2047,29 +2053,53 @@ def _build_frozen_l2_projection(task, *, l1_content=None,
         task_node=task['id'],
         task=dict(description=task['task'], constraints=task.get('constraints'),
                   function=task['function'], symbols=symbols),
-        l1=l1_content, symbols=symbols)
+        l1=l1_content, symbols=symbols, policy=retrieval_policy,
+        language=LANGUAGE_PROFILE_ID)
     # Retrieval never grants authorization; the frozen projection has no
     # operator-authorized bindable primitives.
     projection['primitives'] = []
     return bp.apply_candidate_permissions(projection)
 
 
+def _retrieval_tokenization_descriptor():
+    return dict(
+        version=RETRIEVAL_TOKENIZATION_VERSION,
+        expansion_table_digest=digest(DEFAULT_QUERY_EXPANSIONS),
+        expansion_count=len(DEFAULT_QUERY_EXPANSIONS),
+    )
+
+
 def _freeze_projection_record(task, projection, *, l1_digest=None):
     pp = projection.get('primitive_projection') or {}
     evidence = pp.get('evidence') if isinstance(pp.get('evidence'), dict) else {}
+    query = evidence.get('query') if isinstance(evidence.get('query'), dict) else {}
+    ranking = evidence.get('ranking') if isinstance(evidence.get('ranking'), dict) else {}
     injection = evidence.get('injection') if isinstance(evidence.get('injection'), dict) else {}
+    catalog = evidence.get('catalog') if isinstance(evidence.get('catalog'), dict) else {}
+    providers = evidence.get('providers') if isinstance(evidence.get('providers'), dict) else {}
     record = dict(
         version=VERSION, kind=FROZEN_PROJECTION_KIND, task_id=task['id'],
         projection_digest=digest(projection),
         l1_content_digest=l1_digest,
+        l1_completed=l1_digest is not None,
+        retrieval_policy=query.get('policy') or 'legacy',
+        tokenization=_retrieval_tokenization_descriptor(),
+        catalog_digest=catalog.get('digest'),
+        provider_digest=providers.get('digest'),
+        query_digest=query.get('digest'),
+        query_core_terms=list(query.get('core_terms') or []),
+        raw_count=ranking.get('raw_count'),
+        filtered_reasons=copy.deepcopy(ranking.get('filtered_reasons') or {}),
         returned_count=injection.get('returned_count'),
         abstained=injection.get('abstained'),
         abstain_reason_code=injection.get('abstain_reason_code'),
         formal_ids=list(injection.get('formal_ids') or []),
         reference_ids=list(injection.get('reference_ids') or []),
+        reference_count=injection.get('reference_count'),
+        plan_ref_count=injection.get('plan_ref_count'),
         injected_ids=list(injection.get('injected_ids') or []),
         primitive_permissions=copy.deepcopy(projection.get('primitive_permissions') or {}),
-        catalog=(copy.deepcopy(evidence.get('catalog')) if isinstance(evidence.get('catalog'), dict) else {}),
+        catalog=copy.deepcopy(catalog),
         binding_authorized=False, executable=False, training_eligible=False,
         projection=copy.deepcopy(projection),
     )
@@ -2841,10 +2871,178 @@ def _contract_change_upward_message(task, l3_content):
     )
 
 
+def _counterexample_categories(verification):
+    """Return only sanitized category labels; never hidden case names/payloads."""
+    categories = []
+
+    def add(value):
+        text = str(value).strip()
+        if text and text not in categories:
+            categories.append(text)
+
+    if not isinstance(verification, Mapping):
+        return categories
+    if isinstance(verification.get('error_code'), str) and verification['error_code']:
+        add(verification['error_code'])
+    test_result = verification.get('test_result')
+    if isinstance(test_result, Mapping):
+        for case in test_result.get('cases') or []:
+            if not isinstance(case, Mapping):
+                continue
+            status = str(case.get('status') or 'UNKNOWN').upper()
+            if status == 'FAIL':
+                add('ASSERTION_FAILED')
+            elif status == 'UNKNOWN':
+                add('ASSERTION_UNKNOWN')
+            if case.get('error_type'):
+                add('CASE_EXCEPTION')
+        status = str(test_result.get('status') or '').upper()
+        if status == 'FAIL' and 'ASSERTION_FAILED' not in categories:
+            add('ASSERTION_FAILED')
+        elif status == 'UNKNOWN' and not categories:
+            add('INCONCLUSIVE')
+    elif verification.get('status') not in (None, 'PASS'):
+        add('VERIFICATION_' + str(verification.get('status')).upper())
+    return categories
+
+
+def _sanitized_verification(verification):
+    if not isinstance(verification, Mapping):
+        return None
+    test_result = verification.get('test_result')
+    counts = dict(passed=0, failed=0, total=0)
+    if isinstance(test_result, Mapping):
+        cases = test_result.get('cases') if isinstance(test_result.get('cases'), list) else []
+        counts['total'] = len(cases)
+        counts['passed'] = sum(1 for row in cases
+                               if isinstance(row, Mapping) and row.get('status') == 'PASS')
+        counts['failed'] = counts['total'] - counts['passed']
+    status = verification.get('status')
+    categories = _counterexample_categories(verification)
+    if status == 'FAIL':
+        reason = 'independent fixture tests failed'
+        if categories:
+            reason += ': ' + ', '.join(categories)
+    elif status == 'UNKNOWN':
+        reason = 'independent fixture tests reported UNKNOWN'
+        if categories:
+            reason += ': ' + ', '.join(categories)
+    else:
+        reason = verification.get('reason')
+    return dict(
+        status=status,
+        accepted=bool(verification.get('accepted')),
+        rejected=bool(verification.get('rejected')),
+        stage=verification.get('stage'),
+        reason=reason,
+        error_code=verification.get('error_code'),
+        snapshot_digest=verification.get('snapshot_digest'),
+        patch_digest=verification.get('patch_digest'),
+        counts=counts,
+        counterexample_categories=categories,
+        training_eligible=False,
+    )
+
+
+def _l3_checks(handoff, consumption, verification):
+    """Build per-item Check records without exposing hidden case names."""
+    checks = []
+    accountability = (consumption.get('accountability')
+                      if isinstance(consumption, Mapping) else None)
+    index = (accountability.get('index')
+             if isinstance(accountability, Mapping) else None)
+    declared = {}
+    if isinstance(consumption, Mapping):
+        for field, status in (('adopted', 'PASS'), ('adapted', 'PASS'),
+                              ('not_adopted', 'FAIL')):
+            for row in consumption.get(field) or []:
+                if isinstance(row, Mapping):
+                    for key in (row.get('id'), row.get('primitive_id')):
+                        if isinstance(key, str) and key:
+                            declared[key] = status
+    if isinstance(index, Mapping):
+        handoff_ref = 'handoff:' + digest(handoff)[:16]
+        for item_id in index:
+            checks.append(dict(
+                scope='fidelity:' + str(item_id),
+                status=declared.get(item_id, 'UNKNOWN'),
+                refs=[handoff_ref],
+            ))
+    test_result = (verification.get('test_result')
+                   if isinstance(verification, Mapping) else None)
+    cases = (test_result.get('cases')
+             if isinstance(test_result, Mapping) else None)
+    if isinstance(cases, list):
+        for position, case in enumerate(cases, 1):
+            status = (str(case.get('status') or 'UNKNOWN').upper()
+                      if isinstance(case, Mapping) else 'UNKNOWN')
+            if status not in {'PASS', 'FAIL', 'UNKNOWN'}:
+                status = 'UNKNOWN'
+            ref = digest({'position': position, 'status': status,
+                          'error_type': (case.get('error_type')
+                                         if isinstance(case, Mapping) else None)})
+            checks.append(dict(
+                scope='business:case_' + str(position),
+                status=status,
+                refs=['case:' + ref[:16]],
+            ))
+    elif isinstance(verification, Mapping) and verification.get('status'):
+        status = str(verification.get('status')).upper()
+        checks.append(dict(
+            scope='business:overall',
+            status=status if status in {'PASS', 'FAIL', 'UNKNOWN'} else 'UNKNOWN',
+            refs=['verification:' + digest({
+                'status': status, 'error_code': verification.get('error_code')})[:16]],
+        ))
+    return checks
+
+
+def _l3_deviations(consumption):
+    """Flatten declared and runtime-inferred deviations into bounded rows."""
+    rows = []
+    if not isinstance(consumption, Mapping):
+        return rows
+    classification = consumption.get('deviation_classification')
+    if not isinstance(classification, Mapping):
+        return rows
+    for kind in ('implementation_adaptation', 'plan_correction', 'error_ignoring'):
+        for row in classification.get(kind) or []:
+            if not isinstance(row, Mapping):
+                continue
+            rows.append(dict(
+                kind=kind,
+                id=row.get('id'),
+                source=row.get('source'),
+                requires_upward=bool(row.get('requires_upward')),
+                training_eligible=False,
+            ))
+    return rows
+
+
+def _l3_evidence_separation(consumption, verification):
+    """Keep static calls, declarations, execution receipts and business tests apart."""
+    buckets = (consumption.get('evidence_separation')
+               if isinstance(consumption, Mapping) else None)
+    buckets = buckets if isinstance(buckets, Mapping) else {}
+    return dict(
+        static_calls=copy.deepcopy(buckets.get('static_calls') or []),
+        declared_adoption=copy.deepcopy(buckets.get('declared_adoption') or []),
+        execution_receipts=copy.deepcopy(buckets.get('execution_receipts') or []),
+        business_assertions=[dict(
+            status=(verification.get('status') if isinstance(verification, Mapping) else None),
+            counterexample_categories=_counterexample_categories(verification),
+            independent_behavior_evidence=False,
+        )],
+        execution_verified=False,
+        reuse_verified=False,
+        training_eligible=False,
+    )
+
+
 def _run_l3_stage(ctx, task, *, l1_content, l2_message, l2_content, l2_local,
                   group, trajectory_id, first_pass, post_repair, repair_events,
                   repair_used, l2_summary, gap_decisions, conversion,
-                  l2_first_pass_clean, finish):
+                  l2_first_pass_clean, finish, checks=None, deviations=None):
     """Run the shared L3 implementation stage and finish the task result."""
     runtime = ctx['runtime']
     producer = ctx['producer']
@@ -2852,18 +3050,50 @@ def _run_l3_stage(ctx, task, *, l1_content, l2_message, l2_content, l2_local,
     bridge = ctx['bridge']
     ledger = ctx['ledger']
     run_id = ctx['run_id']
+    l3_summary = {}
+    if isinstance(checks, list) and checks:
+        l3_summary['received_checks'] = copy.deepcopy(checks)
+    if isinstance(deviations, list) and deviations:
+        l3_summary['received_deviations'] = copy.deepcopy(deviations)
     l2_local = l2_local if isinstance(l2_local, dict) else ctx['task_projection']
     handoff, l3_local = old_exp._build_handoff_and_l3_projection(
         task, group, l1_content, l2_content, l2_local)
     _record_plan_handoff(ctx['store'], trajectory_id=trajectory_id, handoff=handoff,
                          l2_content=l2_content, group=group)
+    try:
+        handoff_account = handoff_mod.accountability(handoff)
+    except handoff_mod.PlanFidelityError as error:
+        handoff_account = dict(
+            valid=False, violations=[dict(code=error.code, detail=str(error))],
+            index={}, step_order=[], input_order={}, clause_closure={})
+    l3_summary['accountability'] = dict(
+        valid=bool(handoff_account.get('valid')),
+        schema=handoff_account.get('schema'),
+        version=handoff_account.get('version'),
+        index=list((handoff_account.get('index') or {}).keys()),
+        step_order=list(handoff_account.get('step_order') or []),
+        input_order_preserved=(handoff_account.get('input_order') or {}).get('preserved'),
+        clause_closure_complete=bool(
+            (handoff_account.get('clause_closure') or {}).get('complete')),
+        violations=[row.get('code') for row in handoff_account.get('violations') or []
+                    if isinstance(row, Mapping)],
+        training_eligible=False,
+    )
+    if not handoff_account.get('valid'):
+        first = (handoff_account.get('violations') or [{}])[0]
+        return finish(_base_terminal(
+            task, group, 'HANDOFF_ACCOUNTABILITY_REJECTED',
+            '交接未通过版本/条款闭包/输入顺序校验（' + str(first.get('code') or 'INVALID') + '）',
+            first_pass=first_pass, post_repair=post_repair,
+            repair_events=repair_events, l2_summary=l2_summary, l3_summary=l3_summary,
+            gap_decisions=gap_decisions, conversion=conversion,
+            failure_category=FAILURE_SCHEMA_FORMAT, counts_as_reasoning_error=True))
     if group == 'N':
         l3_projection = copy.deepcopy(l3_local)
     else:
         l3_projection = runtime.handoff(l2_message, 'L3', local_projection=l3_local,
                                         trajectory_id=trajectory_id)
     l3_prompt = l3_ndt_prompt()
-    l3_summary = {}
     l3_attempt = old_exp._resolve_layer_attempt(
         ledger, run_id, task['id'], 'L3', 1, max_extra_infra_attempts=1)
     l3_invocation = f'{trajectory_id}:L3:a{l3_attempt}'
@@ -3045,10 +3275,29 @@ def _run_l3_stage(ctx, task, *, l1_content, l2_message, l2_content, l2_local,
         trajectory_id=trajectory_id, invocation_id=l3_invocation)
     status_report = handoff_mod.plan_handoff_report(handoff, consumption)
     reuse_summary = copy.deepcopy(consumption.get('reuse_summary') or {})
+    derived_checks = _l3_checks(handoff, consumption, verification)
+    supplied_checks = checks if isinstance(checks, list) else []
+    merged_checks = list(supplied_checks)
+    known_scopes = {row.get('scope') for row in merged_checks if isinstance(row, Mapping)}
+    for row in derived_checks:
+        if row.get('scope') not in known_scopes:
+            merged_checks.append(row)
+            known_scopes.add(row.get('scope'))
+    derived_deviations = _l3_deviations(consumption)
+    supplied_deviations = deviations if isinstance(deviations, list) else []
+    merged_deviations = list(supplied_deviations)
+    for row in derived_deviations:
+        if row not in merged_deviations:
+            merged_deviations.append(row)
+    categories = _counterexample_categories(verification)
     l3_summary.update(
         status=verification.get('status'),
-        verification=verification,
+        verification=_sanitized_verification(verification),
         verification_counts=counts,
+        counterexample_categories=categories,
+        checks=copy.deepcopy(merged_checks),
+        deviations=copy.deepcopy(merged_deviations),
+        evidence_separation=_l3_evidence_separation(consumption, verification),
         plan_fidelity=status_report,
         reuse_summary=reuse_summary,
         first_pass_clean=l3_first_pass_clean,
@@ -3066,6 +3315,7 @@ def _run_l3_stage(ctx, task, *, l1_content, l2_message, l2_content, l2_local,
             declared_adopted=(reuse_summary.get('declared_adopted') or 0),
             reuse_summary=reuse_summary,
             deviation_classification=copy.deepcopy(consumption.get('deviation_classification')),
+            evidence_separation=copy.deepcopy(consumption.get('evidence_separation') or {}),
             training_eligible=False,
         ),
     )
@@ -3130,12 +3380,19 @@ def _run_l3_stage(ctx, task, *, l1_content, l2_message, l2_content, l2_local,
         final_consumption = runtime.record_l3_plan_consumption(
             repaired_envelope, handoff=handoff, verification=final_verification,
             trajectory_id=trajectory_id, invocation_id=trajectory_id + ':L3:repaired')
+        final_categories = _counterexample_categories(final_verification)
+        final_checks = _l3_checks(handoff, final_consumption, final_verification)
+        final_deviations = _l3_deviations(final_consumption)
         l3_summary['repaired_consumption'] = dict(
             faithful=final_consumption.get('faithful'),
             interface_verified=final_consumption.get('interface_verified'),
             consumption_classification=final_consumption.get('consumption_classification'),
             training_eligible=False,
         )
+        l3_summary['repaired_verification'] = _sanitized_verification(final_verification)
+        l3_summary['repaired_counterexample_categories'] = final_categories
+        l3_summary['repaired_checks'] = final_checks
+        l3_summary['repaired_deviations'] = final_deviations
         state = 'COMPLETED' if final_verification.get('status') == 'PASS' else 'BUSINESS_FAILED'
         detail = ('业务失败经 DeepSeek 一次诊断修复并复验通过'
                   if state == 'COMPLETED' else '业务失败经 DeepSeek 一次诊断修复后复验仍失败')
@@ -3161,15 +3418,22 @@ def _projection_summary(projection, call_projection=None):
     projection = projection if isinstance(projection, dict) else {}
     pp = projection.get('primitive_projection') or {}
     evidence = pp.get('evidence') if isinstance(pp.get('evidence'), dict) else {}
+    query = evidence.get('query') if isinstance(evidence.get('query'), dict) else {}
+    ranking = evidence.get('ranking') if isinstance(evidence.get('ranking'), dict) else {}
     injection = evidence.get('injection') if isinstance(evidence.get('injection'), dict) else {}
     return dict(
         frozen_projection_digest=digest(projection),
         call_projection_digest=(digest(call_projection) if isinstance(call_projection, dict) else None),
+        retrieval_policy=query.get('policy') or 'legacy',
+        raw_count=ranking.get('raw_count'),
+        filtered_reasons=copy.deepcopy(ranking.get('filtered_reasons') or {}),
         returned_count=injection.get('returned_count'),
         abstained=injection.get('abstained'),
         abstain_reason_code=injection.get('abstain_reason_code'),
         formal_candidate_ids=list(injection.get('formal_ids') or []),
         reference_candidate_ids=list(injection.get('reference_ids') or []),
+        reference_count=injection.get('reference_count'),
+        plan_ref_count=injection.get('plan_ref_count'),
         injected_ids=list(injection.get('injected_ids') or []),
         primitive_permissions=copy.deepcopy(projection.get('primitive_permissions') or {}),
         binding_authorized=False, executable=False, training_eligible=False,
@@ -4641,10 +4905,19 @@ def run_experiment(*, environ=None, transport=None, store_root=None, config_path
             frozen_projections[task['id']] = frozen
             frozen_metadata[task['id']] = dict(
                 projection_digest=record['projection_digest'],
+                retrieval_policy=record['retrieval_policy'],
+                tokenization=copy.deepcopy(record['tokenization']),
+                catalog_digest=record['catalog_digest'],
+                provider_digest=record['provider_digest'],
+                query_digest=record['query_digest'],
+                raw_count=record['raw_count'],
+                filtered_reasons=copy.deepcopy(record['filtered_reasons']),
                 returned_count=record['returned_count'], abstained=record['abstained'],
                 abstain_reason_code=record['abstain_reason_code'],
                 formal_candidate_ids=list(record['formal_ids']),
                 reference_candidate_ids=list(record['reference_ids']),
+                reference_count=record['reference_count'],
+                plan_ref_count=record['plan_ref_count'],
                 injected_ids=list(record['injected_ids']),
                 primitive_permissions=copy.deepcopy(record['primitive_permissions']),
                 training_eligible=False)
@@ -4657,9 +4930,19 @@ def run_experiment(*, environ=None, transport=None, store_root=None, config_path
                 version=VERSION, kind=FROZEN_PROJECTION_KIND, task_id=task['id'],
                 projection_ref=projection_ref, projection_digest=record['projection_digest'],
                 l1_content_digest=record['l1_content_digest'],
+                l1_completed=record['l1_completed'],
+                retrieval_policy=record['retrieval_policy'],
+                tokenization=copy.deepcopy(record['tokenization']),
+                catalog_digest=record['catalog_digest'],
+                provider_digest=record['provider_digest'],
+                query_digest=record['query_digest'],
+                raw_count=record['raw_count'],
+                filtered_reasons=copy.deepcopy(record['filtered_reasons']),
                 returned_count=record['returned_count'], abstained=record['abstained'],
                 abstain_reason_code=record['abstain_reason_code'],
                 formal_ids=record['formal_ids'], reference_ids=record['reference_ids'],
+                reference_count=record['reference_count'],
+                plan_ref_count=record['plan_ref_count'],
                 injected_ids=record['injected_ids'],
                 primitive_permissions=record['primitive_permissions'],
                 binding_authorized=False, executable=False, training_eligible=False))
