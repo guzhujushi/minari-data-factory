@@ -272,6 +272,6 @@ Codex 在已批准工程范围内可自主连续开发/测试/诊断/修复，�
 - [x] B 证据路由（decide_gap、claimed/confirmed 分离、L1 过度阻塞修复）
 - [x] C 紧凑视图 lightweight.py（依赖 B）
 - [x] C.1 最小跨语言验证（离线协议试验已落地；跨语言定型 BLOCKED：缺 rustc、S1–S6 全套与 E 真交接复验待补，不阻断 D/E）
-- [ ] D 检索与冷启动（依赖 C 投影接口）
+- [x] D 检索与冷启动（依赖 C 投影接口；core_v1 已实现、定向 52/52，集成边界 BLOCKED 部分交付：layered_harness.py 封闭投影 Schema 不含 D 新字段、l2_ndt_experiment.py 冻结投影未选 core_v1，接线在 E 集成时完成）
 - [ ] E 交接与验证（依赖 C）
 - [ ] F 轨迹和导出（依赖 A-E，生产前启用）

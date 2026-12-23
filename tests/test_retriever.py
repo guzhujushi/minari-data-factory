@@ -3,6 +3,7 @@ import unittest
 
 from behavior_proto.primitive import CATALOG
 from data_factory.retriever import BM25Retriever, make_retriever, retrieve
+from data_factory.retrieval_v012 import build_retrieval_query
 
 
 D1_QUERY = ("Compute an order total by summing exact integer amounts and clamp "
@@ -10,6 +11,18 @@ D1_QUERY = ("Compute an order total by summing exact integer amounts and clamp "
 
 
 class BM25RetrievalTests(unittest.TestCase):
+    def test_core_query_ignores_feedback_symbols_and_generic_words(self):
+        query, meta = build_retrieval_query(
+            policy='core_v1', task={'description': 'Implement function to sum integers',
+                                    'feedback': 'clamp', 'symbols': ['unrelated_symbol']},
+            explicit_query='clamp', environment={'failure': 'count'},
+            l1={'verified': False, 'contract': {'ensures': ['database lookup']}})
+        self.assertIn('sum', query)
+        for word in ('implement', 'function', 'clamp', 'unrelated', 'database', 'count'):
+            self.assertNotIn(word, query)
+        self.assertEqual(meta['policy'], 'core_v1')
+        self.assertEqual(build_retrieval_query(task='sum')[0], 'sum')
+
     def test_d1_style_description_retrieves_sum_and_clamp(self):
         candidates = retrieve(D1_QUERY, limit=5)
         top_ids = [row["id"] for row in candidates[:2]]

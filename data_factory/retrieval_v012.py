@@ -19,6 +19,13 @@ DEFAULT_PROJECTION_TOP_K = 10
 DEFAULT_PROJECTION_MAX_CHARS = 32000
 MAX_QUERY_CHARS = 6000
 MAX_DESCRIPTION_CHARS = 400
+GENERIC_QUERY_TERMS = frozenset({
+    'implement', 'implementation', 'function', 'task', 'write', 'create', 'make',
+    'using', 'with', 'from', 'into', 'return', 'returns', 'result', 'input',
+    'output', 'value', 'values', 'data', 'code', 'python', 'the', 'and', 'for',
+    'this', 'that', 'a', 'an', 'to', 'of', 'in', 'on', 'by', 'is', 'be',
+    '实现', '函数', '任务', '输入', '输出', '返回', '代码', '使用',
+})
 
 
 class CompatibleRetriever:
@@ -94,8 +101,10 @@ def permission_flags(candidate_class):
 
 
 def build_retrieval_query(*, task=None, l1=None, sub_behaviors=(), environment=None,
-                          symbols=None, explicit_query=None):
+                          symbols=None, explicit_query=None, policy='legacy'):
     """Build one bounded retrieval query from visible upstream structure."""
+    if policy not in ('legacy', 'core_v1'):
+        raise ValueError('unknown retrieval query policy')
     segments = []
 
     def add(kind, value, limit=1500):
@@ -108,17 +117,40 @@ def build_retrieval_query(*, task=None, l1=None, sub_behaviors=(), environment=N
         segments.append(dict(kind=kind, text=clipped, original_length=len(text),
                              truncated=len(text) > limit))
 
-    if explicit_query is not None:
+    if policy == 'core_v1':
+        # Only public task text and clauses with an explicit verification marker
+        # can introduce core words.  Feedback and symbol dumps are never inputs.
+        if isinstance(task, str):
+            add('task:description', task, 1600)
+        elif isinstance(task, Mapping):
+            for field in ('core_behavior', 'description', 'task'):
+                if isinstance(task.get(field), str):
+                    add('task:' + field, task[field], 1600)
+            for api in task.get('related_apis', ()):
+                if isinstance(api, str):
+                    add('task:related_api', api, 400)
+        if isinstance(l1, Mapping) and l1.get('verified') is True:
+            contract = l1.get('contract')
+            if isinstance(contract, Mapping):
+                for field in ('requires', 'ensures', 'effects'):
+                    for clause in contract.get(field, ()):
+                        if isinstance(clause, Mapping) and clause.get('verified') is True:
+                            add('l1:contract.' + field, clause.get('text'), 800)
+        core_terms = sorted(set(tokenize(' '.join(s['text'] for s in segments)))
+                            - GENERIC_QUERY_TERMS)
+        segments = [dict(kind='core_terms', text=' '.join(core_terms),
+                         original_length=len(' '.join(core_terms)), truncated=False)] if core_terms else []
+    elif explicit_query is not None:
         add('explicit_query', explicit_query, MAX_QUERY_CHARS)
-    if isinstance(task, Mapping):
+    if policy == 'legacy' and isinstance(task, Mapping):
         for field in ('task', 'description', 'function', 'constraints', 'output_type'):
             if field in task:
                 add('task:' + field, task[field], 1600)
         if symbols is None:
             symbols = task.get('symbols')
-    elif isinstance(task, str):
+    elif policy == 'legacy' and isinstance(task, str):
         add('task:description', task, 1600)
-    if isinstance(l1, Mapping):
+    if policy == 'legacy' and isinstance(l1, Mapping):
         goal = l1.get('goal')
         contract = l1.get('contract')
         if isinstance(goal, Mapping):
@@ -127,10 +159,10 @@ def build_retrieval_query(*, task=None, l1=None, sub_behaviors=(), environment=N
         if isinstance(contract, Mapping):
             for field in ('requires', 'ensures', 'effects'):
                 add('l1:contract.' + field, contract.get(field), 800)
-    if environment is not None:
+    if policy == 'legacy' and environment is not None:
         add('environment', environment, 1000)
     normalized_sub = []
-    for index, item in enumerate(sub_behaviors or ()):
+    for index, item in enumerate(sub_behaviors or ()) if policy == 'legacy' else ():
         if isinstance(item, str):
             row = dict(id='sub:' + str(index + 1), description=item)
         elif isinstance(item, Mapping):
@@ -141,7 +173,7 @@ def build_retrieval_query(*, task=None, l1=None, sub_behaviors=(), environment=N
         text = row.get('description') or row.get('query') or row.get('task')
         add('sub_behavior:' + str(row['id']), text, 1000)
         normalized_sub.append(row)
-    if symbols:
+    if policy == 'legacy' and symbols:
         names = []
         for symbol in symbols:
             if isinstance(symbol, str) and symbol.strip():
@@ -179,7 +211,8 @@ def build_retrieval_query(*, task=None, l1=None, sub_behaviors=(), environment=N
                          original_length=segment['original_length'],
                          truncated=segment['truncated'] or len(clipped) < len(chunk)))
     query = combined.strip()
-    return query, dict(segments=used, length=len(query),
+    return query, dict(policy=policy, core_terms=core_terms if policy == 'core_v1' else [],
+                       segments=used, length=len(query),
                        truncated=total >= MAX_QUERY_CHARS and any(s['truncated'] for s in used))
 
 
@@ -363,7 +396,7 @@ class PrimitiveCandidateProjector:
         return whole, sub_results
 
     def _candidate(self, *, row, rank, task_node, providers, sub_behaviors,
-                   allowed_effects, expected_revisions):
+                   allowed_effects, expected_revisions, language, catalog_version, policy):
         identifier = row.get('id')
         provider = providers.get(identifier)
         if not isinstance(provider, Mapping):
@@ -461,7 +494,8 @@ class PrimitiveCandidateProjector:
                 provider_revision=(provider.get('revision') if provider else None),
             ),
             candidate_class=candidate_class,
-            permission=permission_flags(candidate_class),
+            permission=dict(permission_flags(candidate_class),
+                            plan_reference_allowed=(policy == 'core_v1' and formal)),
             binding_authorized=False,
             executable=False,
             runtime_revalidation_required=True,
@@ -473,12 +507,19 @@ class PrimitiveCandidateProjector:
                 hard_blockers=hard_blockers,
             ),
         )
+        if policy == 'core_v1':
+            candidate['cache_identity'] = digest(dict(
+                language=language, catalog_version=catalog_version,
+                family=row.get('family_id'), state=row.get('state'),
+                signature=dict(inputs=row.get('inputs'), output=row.get('output'),
+                               contracts=row.get('contracts')),
+                environment_digest=digest(provider) if provider else None))
         return candidate, hard_blockers, revision_drift
 
     def _project(self, *, included, omitted_top_n, omitted_context, task_node, query_evidence,
                  catalog_digest, catalog_count, provider_digest, provider_count,
                  expected_catalog_digest, expected_provider_digest, snapshot_digest,
-                 raw_ranked, filtered, retained_count, drift_reasons, base_abstain):
+                 raw_ranked, filtered, retained_count, drift_reasons, base_abstain, policy):
         formal = [row for row in included if row['candidate_class'] == 'formal_candidate']
         reference = [row for row in included if row['candidate_class'] == 'reference_candidate']
         injected_ids = [row['id'] for row in included]
@@ -518,7 +559,8 @@ class PrimitiveCandidateProjector:
             executor=dict(snapshot_digest=snapshot_digest),
             ranking=dict(lexical_matches=len(raw_ranked),
                          ranked_ids=[row['id'] for row in raw_ranked][:64],
-                         filtered=filtered[:64], kept_count=retained_count),
+                         filtered=filtered[:64],
+                         kept_count=retained_count),
             injection=dict(requested_top_n=self.top_k, injected_ids=injected_ids,
                            formal_ids=[row['id'] for row in formal],
                            reference_ids=[row['id'] for row in reference],
@@ -534,22 +576,35 @@ class PrimitiveCandidateProjector:
             training_eligible=False,
             score_is_evidence=False,
         )
+        if policy == 'core_v1':
+            evidence['query'].update(policy=policy, core_terms=query_evidence['core_terms'])
+            evidence['ranking'].update(
+                raw_count=len(raw_ranked),
+                filtered_reasons={reason: sum(reason in row['reasons'] for row in filtered)
+                                  for reason in sorted({reason for row in filtered
+                                                        for reason in row['reasons']})})
+            evidence['injection'].update(reference_count=len(reference),
+                                         plan_ref_count=len(formal))
         return dict(schema=PROJECTION_SCHEMA, formal_candidates=copy.deepcopy(formal),
                     reference_candidates=copy.deepcopy(reference), suggestions=[],
                     evidence=evidence)
 
     def project(self, *, task_node='task', task=None, l1=None, sub_behaviors=(),
                 environment=None, symbols=None, query=None, expected_revisions=None,
-                expected_catalog_digest=None, expected_provider_digest=None):
+                expected_catalog_digest=None, expected_provider_digest=None,
+                policy='legacy', language=None, catalog_version=None,
+                expected_language=None):
         """Return a bounded primitive_projection object; no binding is performed."""
         query_text, query_meta = build_retrieval_query(
             task=task, l1=l1, sub_behaviors=sub_behaviors, environment=environment,
-            symbols=symbols, explicit_query=query)
+            symbols=symbols, explicit_query=query, policy=policy)
         expanded_query, expansions = self.compatible.lexical.expand(query_text)
         query_evidence = dict(
             text=query_text, digest=digest(query_text), length=len(query_text),
             truncated=query_meta['truncated'], expanded_digest=digest(expanded_query),
             expansions=expansions, sources=query_meta['segments'])
+        if policy == 'core_v1':
+            query_evidence.update(policy=policy, core_terms=query_meta['core_terms'])
 
         catalog_digest, catalog_count, provider_digest, provider_count, snapshot_digest = self._catalog_digests()
         drift_reasons = []
@@ -557,6 +612,8 @@ class PrimitiveCandidateProjector:
             drift_reasons.append('CATALOG_SNAPSHOT_DRIFT')
         if expected_provider_digest is not None and provider_digest != expected_provider_digest:
             drift_reasons.append('PROVIDER_SNAPSHOT_DRIFT')
+        if expected_language is not None and language != expected_language:
+            drift_reasons.append('LANGUAGE_DRIFT')
 
         raw_ranked = self.compatible.lexical.retrieve(expanded_query, limit=None) if query_text else []
         raw_ranked = [row for row in raw_ranked if row.get('score', 0.0) > self.min_score]
@@ -581,11 +638,18 @@ class PrimitiveCandidateProjector:
         if not isinstance(providers, Mapping):
             providers = {}
         filtered, retained = [], []
+        core_expanded = self.compatible.lexical.expand(' '.join(query_meta['core_terms']))[0]
+        allowed_core = set(tokenize(core_expanded)) - GENERIC_QUERY_TERMS
         for rank, row in enumerate(raw_ranked, 1):
+            if policy == 'core_v1' and not (set(row.get('matched_terms', ())) & allowed_core):
+                filtered.append(dict(id=row['id'], rank=rank, revision=row.get('revision'),
+                                     reasons=['NO_CORE_TERM_MATCH']))
+                continue
             candidate, hard_blockers, revision_drift = self._candidate(
                 row=row, rank=rank, task_node=task_node, providers=providers,
                 sub_behaviors=normalized_sub, allowed_effects=self.allowed_effects,
-                expected_revisions=expected_revisions)
+                expected_revisions=expected_revisions, language=language,
+                catalog_version=catalog_version or catalog_digest, policy=policy)
             reasons = list(drift_reasons)
             if revision_drift:
                 reasons.append('REVISION_DRIFT')
@@ -605,7 +669,8 @@ class PrimitiveCandidateProjector:
                                 expected_provider_digest=expected_provider_digest,
                                 snapshot_digest=snapshot_digest, raw_ranked=raw_ranked,
                                 filtered=filtered, retained_count=len(retained),
-                                drift_reasons=drift_reasons, base_abstain=base_abstain)
+                                drift_reasons=drift_reasons, base_abstain=base_abstain,
+                                policy=policy)
 
         included = list(selected)
         omitted_context = []

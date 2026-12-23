@@ -86,6 +86,7 @@ def _derivation_schema():
         'parent_revision': _revision(),
         'changed_region': _text(1),
         'diff': _text(1),
+        'patch_digest': {'type': 'string', 'pattern': '^[a-f0-9]{64}$'},
         'applicability': _text(1),
         'test_refs': _arr(_source_ref(), 32),
         'source_refs': _arr(_source_ref(), 64),
@@ -373,6 +374,14 @@ def build_family_sidecar(subject, existing=None, *, family_id=None, variant_id=N
         parent_revision = derivation_copy.get('parent_revision', parent_revision)
 
     if derivation_copy is not None and derivation_copy.get('kind') == 'fim':
+        if not isinstance(derivation_copy.get('diff'), str) or not derivation_copy['diff']:
+            raise SidecarError('FIM derivation requires diff')
+        actual_patch_digest = digest(derivation_copy['diff'])
+        if derivation_copy.get('patch_digest') not in (None, actual_patch_digest):
+            raise SidecarError('FIM patch digest differs from diff')
+        derivation_copy['patch_digest'] = actual_patch_digest
+        if existing is not None and contract_digest(existing) != subject_contract_digest:
+            raise SidecarError('FIM contract changed; independent contract review is required')
         relation = 'fim_adaptation'
         family = explicit_family or parent_id
         variant = variant_id or (

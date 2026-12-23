@@ -102,6 +102,68 @@ class ChineseRetrievalTests(unittest.TestCase):
 
 
 class PrimitiveProjectionTests(unittest.TestCase):
+    def test_core_policy_counts_permissions_and_language_state_identity(self):
+        projector = PrimitiveCandidateProjector(_search_executor(), top_k=5)
+        result = projector.project(task_node='root', policy='core_v1',
+                                   task={'description': 'sum integer list'},
+                                   language='python-3.12', catalog_version='catalog-v1')
+        evidence = result['evidence']
+        self.assertGreater(evidence['ranking']['raw_count'], 0)
+        self.assertLessEqual(evidence['injection']['returned_count'], 5)
+        self.assertEqual(evidence['injection']['plan_ref_count'],
+                         len(result['formal_candidates']))
+        for row in result['formal_candidates']:
+            self.assertTrue(row['permission']['plan_reference_allowed'])
+            self.assertFalse(row['binding_authorized'])
+            self.assertFalse(row['executable'])
+        for row in result['reference_candidates']:
+            self.assertFalse(row['permission']['plan_reference_allowed'])
+        drift = projector.project(task_node='root', policy='core_v1',
+                                  task={'description': 'sum integer list'},
+                                  language='python-3.12', expected_language='rust-1')
+        self.assertTrue(drift['evidence']['injection']['abstained'])
+        self.assertIn('LANGUAGE_DRIFT', drift['evidence']['ranking']['filtered_reasons'])
+
+        other_language = projector.project(task_node='root', policy='core_v1',
+                                           task={'description': 'sum integer list'},
+                                           language='rust-1', catalog_version='catalog-v1')
+        self.assertNotEqual(result['formal_candidates'][0]['cache_identity'],
+                            other_language['formal_candidates'][0]['cache_identity'])
+
+    def test_core_policy_empty_zero_overlap_reference_only_and_generic(self):
+        empty = PrimitiveCandidateProjector(StubExecutor({})).project(
+            policy='core_v1', task='sum')
+        self.assertEqual(empty['evidence']['injection']['abstain_reason_code'], 'EMPTY_CATALOG')
+        zero = PrimitiveCandidateProjector(_search_executor()).project(
+            policy='core_v1', task='zzzznonexistenttoken')
+        self.assertEqual(zero['evidence']['ranking']['raw_count'], 0)
+        self.assertEqual(zero['evidence']['injection']['abstain_reason_code'], 'NO_LEXICAL_MATCH')
+        generic = PrimitiveCandidateProjector(_search_executor()).project(
+            policy='core_v1', task='implement function')
+        self.assertEqual(generic['evidence']['ranking']['raw_count'], 0)
+        reference = PrimitiveCandidateProjector(PureExecution(None, {}, {})).project(
+            policy='core_v1', task='sum integer list')
+        self.assertFalse(reference['evidence']['injection']['abstained'])
+        self.assertGreater(reference['evidence']['injection']['reference_count'], 0)
+        self.assertEqual(reference['evidence']['injection']['plan_ref_count'], 0)
+
+    def test_s6_state_difference_changes_cache_identity(self):
+        base = copy.deepcopy(CATALOG['list.int_sum'])
+        first = copy.deepcopy(base)
+        second = copy.deepcopy(base)
+        first['state'] = {'mode': 'ordered'}
+        second['state'] = {'mode': 'unordered'}
+        contracts = {'root': contract([LIST_INT], INT, ['list.int_sum'])}
+        provider = {'list.int_sum': {'id': 'test-provider', 'python': '3.12'}}
+        rows = []
+        for item in (first, second):
+            executor = StubExecutor({'list.int_sum': item}, providers=provider,
+                                    contracts=contracts)
+            result = PrimitiveCandidateProjector(executor).project(
+                task_node='root', policy='core_v1', task='sum', language='python-3.12')
+            rows.append(result['formal_candidates'][0])
+        self.assertNotEqual(rows[0]['cache_identity'], rows[1]['cache_identity'])
+
     def _project(self, executor=None, *, top_k=10, max_chars=32000, **kwargs):
         projector = PrimitiveCandidateProjector(
             executor or _search_executor(), top_k=top_k, max_chars=max_chars)

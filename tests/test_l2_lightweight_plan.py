@@ -1165,6 +1165,7 @@ class BehaviorFamilySidecarTests(unittest.TestCase):
         fim_subject['revision'] = 2
         fim = build_family_sidecar(fim_subject, base, derivation=derivation)
         self.assertEqual(fim['relation'], 'fim_adaptation')
+        self.assertEqual(fim['derivation']['patch_digest'], digest(derivation['diff']))
         self.assertEqual(fim['parent_primitive_id'], 'collection.remove_preserve')
         self.assertEqual(fim['parent_revision'], 1)
         self.assertEqual(fim['derivation']['changed_region'], 'line 3 of provider')
@@ -1177,6 +1178,10 @@ class BehaviorFamilySidecarTests(unittest.TestCase):
         incomplete['test_refs'] = []
         with self.assertRaises(ValueError):
             build_family_sidecar(fim_subject, base, derivation=incomplete)
+        altered = copy.deepcopy(fim_subject)
+        altered['contracts']['ensures'] = ['changed_contract']
+        with self.assertRaises(ValueError):
+            build_family_sidecar(altered, base, derivation=derivation)
 
     def test_hard_exclusion_gate_is_preserved_for_renamed_or_grouped_candidate(self):
         table = ExclusionTable.load()
