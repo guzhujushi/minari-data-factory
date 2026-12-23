@@ -33,6 +33,7 @@ import os
 import re
 import subprocess
 import time
+import uuid
 from collections import Counter
 from collections.abc import Mapping
 from pathlib import Path
@@ -44,6 +45,7 @@ from . import l2_ablation as ablation
 from . import cp_minimal as cp
 from . import gap_compensation as gaps
 from . import l2_behavior_plan as bp
+from . import lightweight as lw
 from . import l2_gap_experiment as old_exp
 from . import l3_plan_handoff as handoff_mod
 from . import layered_contrast as base
@@ -211,6 +213,13 @@ def n_l2_prompt(base_prompt=None, *, view=None):
 def d_l2_prompt(base_prompt=None, *, view=None):
     """Direct lightweight-BIR prompt for group D (same visible projection)."""
     selected = _selected_prompt_view(base_prompt, view)
+    if selected == layered.LIGHTWEIGHT_VIEW:
+        return ('你是 Minari D 组行为规划教师（轻量通道 lw/0.1）。只输出符合 response_schema 的 JSON：'
+                'l2_behavior_plan_v2 或 l2_need_context。Plan 仅有 kind、steps、return；'
+                'step 使用 in、out、checks、rules、effects、do/use/when/otherwise 等 Schema 字段。'
+                '引用 bcs.inputs 与 bcs.terms 的短 ID；use 只可引用 candidates 的别名，'
+                '参考候选不可声称绑定或执行。不得输出 v1 的 target、goal_ref、contract_ref、'
+                'schema_version、proposals。缺外部事实时返回 l2_need_context。')
     legacy = (
         '你是 Minari D 组轻量 BIR 行为规划教师。只输出一个 JSON 对象：l2_behavior_plan 或 l2_need_context；'
         '不要输出 Python 代码、解释或私有推理。\n'
@@ -230,6 +239,14 @@ def d_l2_prompt(base_prompt=None, *, view=None):
 def t_conversion_prompt(base_prompt=None, *, view=None):
     """Conversion prompt for group T: only encode the given NL plan into BIR."""
     selected = _selected_prompt_view(base_prompt, view)
+    if selected == layered.LIGHTWEIGHT_VIEW:
+        return ('你是 Minari T 组形式转换教师（轻量通道 lw/0.1）。只把给出的 N 组自然语言计划转换为符合 '
+                'response_schema 的 l2_behavior_plan_v2；仅输出 kind、steps、return。'
+                'step 使用 in、out、checks、rules、effects、do/use/when/otherwise 等 Schema 字段，'
+                '引用 bcs.inputs 与 bcs.terms 的短 ID，use 只引用 candidates 别名。'
+                '仅编码 N 计划已写出的语义，不得自行补写 N 未提及的义务、分支、异常、依赖、状态或副作用。'
+                '不得输出 v1 的 target、goal_ref、contract_ref、schema_version、proposals；'
+                '原计划确实缺少外部事实时返回 l2_need_context。')
     legacy = (
         '你是 Minari T 组形式转换教师：只把 task 中给出的 N 组自然语言计划转换为 l2_behavior_plan，'
         '或仅在原计划本身要求缺失事实时返回 l2_need_context。\n'
@@ -245,12 +262,14 @@ def t_conversion_prompt(base_prompt=None, *, view=None):
     return legacy + _lw_prompt_suffix('T', selected)
 
 
-def t_equivalence_review_prompt(base_prompt=None):
+def t_equivalence_review_prompt(base_prompt=None, *, view='legacy'):
     """Fixed independent semantic-equivalence reviewer prompt (Qwen, no hidden oracle)."""
     del base_prompt
+    plan_name = ('l2_behavior_plan_v2' if view == layered.LIGHTWEIGHT_VIEW
+                 else 'l2_behavior_plan')
     return (
         '你是 Minari 独立语义等价审查教师（不是转换者）。只依据任务、L1 契约、N 组 NL 计划与 T 组转换后的 '
-        'l2_behavior_plan，逐项核对下列六个维度是否发生语义增删改：义务、分支、异常、数据依赖、状态、副作用。'
+        + plan_name + '，逐项核对下列六个维度是否发生语义增删改：义务、分支、异常、数据依赖、状态、副作用。'
         '不得读取隐藏测试、原函数答案或目标补丁；不得修改代码。\n'
         '- added：BIR 计划新增而 NL 计划没有的要求/分支/异常/依赖/状态/副作用。\n'
         '- removed：NL 计划有而 BIR 计划丢失的要求/分支/异常/依赖/状态/副作用。\n'
@@ -939,10 +958,10 @@ def score_plan_semantics(task, content):
         text = str(content.get('plan_text') or '')
         parsed = parse_nl_plan_sections(text)
         plan_kind = 'l2_natural_plan'
-    elif kind == 'l2_behavior_plan':
+    elif kind in ('l2_behavior_plan', lw.PLAN_KIND):
         text = canonical(content)
         parsed = None
-        plan_kind = 'l2_behavior_plan'
+        plan_kind = kind
     else:
         return dict(plan_kind=kind, obligation_coverage=None, covered=[], uncovered=[],
                     wrong_facts=[], semantic_checks={}, proxy_only=True,
@@ -982,14 +1001,17 @@ def score_plan_semantics(task, content):
         not any(term in haystack for term in ('写入全局', '修改输入', '原地修改', 'mutate input')))
     checks['side_effects_none_declared'] = (
         not any(term in haystack for term in ('写文件', '网络请求', '数据库写入', 'file write', 'network call')))
-    if kind == 'l2_behavior_plan':
+    if kind in ('l2_behavior_plan', lw.PLAN_KIND):
         steps = content.get('steps') or []
         checks['step_count'] = len(steps)
+        order_key = 'after' if kind == lw.PLAN_KIND else 'depends_on'
         checks['has_order_or_dependency'] = bool(
-            len(steps) > 1 or any(step.get('depends_on') for step in steps
+            len(steps) > 1 or any(step.get(order_key) for step in steps
                                   if isinstance(step, dict)))
-        checks['declared_effects'] = sorted({str(effect) for step in steps if isinstance(step, dict)
-                                             for effect in (step.get('allowed_effects') or [])})
+        effect_key = 'effects' if kind == lw.PLAN_KIND else 'allowed_effects'
+        checks['declared_effects'] = sorted({
+            str(effect) for step in steps if isinstance(step, dict)
+            for effect in (step.get(effect_key) or [])})
         checks['proposal_count'] = len(content.get('proposals') or [])
     else:
         checks['step_count'] = len((parsed or {}).get('sections', {}).get('步骤') or [])
@@ -1722,8 +1744,10 @@ def _initial_request_material(role_id, projection, response_schema, system_promp
     return system, visible
 
 
-def _repair_request_material(role_id, projection, response_schema):
-    template = layered.load_role_template(role_id)
+def _repair_request_material(role_id, projection, response_schema, *,
+                             system_prompt=None, view='legacy'):
+    template = (system_prompt if system_prompt is not None else
+                layered.load_role_template(role_id, view=view))
     schema_text = canonical(response_schema)
     system = (
         template.rstrip()
@@ -1894,10 +1918,41 @@ class NDTBudget(ablation.AblationBudget):
 class NDTRoleProducer(ablation.AblationRoleProducer):
     """School Qwen / DeepSeek repair producer with pre-call token reserves."""
 
-    def __init__(self, *args, token_ledger=None, global_token_ledger=None, **kwargs):
+    def __init__(self, *args, token_ledger=None, global_token_ledger=None,
+                 view='legacy', **kwargs):
         super().__init__(*args, **kwargs)
         self.token_ledger = token_ledger
         self.global_token_ledger = global_token_ledger
+        self.view = layered.normalize_view(view)
+        self._initial_prompts = {}
+
+    def propose(self, request):
+        role_id = (request.get('role') or {}).get('id')
+        projection = request.get('projection') or {}
+        key = (role_id, projection.get('node_id'))
+        self._initial_prompts[key] = request.get('system_prompt')
+        return super().propose(request)
+
+    def repair(self, *, role_id, response_schema, packet):
+        if self.view != layered.LIGHTWEIGHT_VIEW:
+            return super().repair(role_id=role_id, response_schema=response_schema,
+                                  packet=packet)
+        projection = ((packet or {}).get('visible') or {}).get('projection') or {}
+        node_id = projection.get('node_id')
+        prompt = self._initial_prompts.get((role_id, node_id))
+        system, visible = _repair_request_material(
+            role_id, projection, response_schema, system_prompt=prompt,
+            view=self.view)
+        visible['failure'] = copy.deepcopy(packet.get('failure'))
+        visible['last_failed_candidate'] = copy.deepcopy(packet.get('last_failed_candidate'))
+        self._set_context(node_id, role_id, 'repair')
+        try:
+            result = self._post_result(system=system, visible=visible,
+                                       role_id=role_id, kind='repair')
+            return {'data': result['content'], 'transport': result['transport'],
+                    'usage': result['usage']}
+        finally:
+            self._active_context = {}
 
     def _record_retry(self, *, reason, error, attempt_index, backoff_seconds):
         tracker = self.retry_tracker
@@ -2034,7 +2089,7 @@ class NDTRoleProducer(ablation.AblationRoleProducer):
 def _build_frozen_l2_projection(task, *, l1_content=None,
                                 retrieval_top_n=DEFAULT_RETRIEVAL_TOP_N,
                                 retrieval_max_chars=DEFAULT_RETRIEVAL_MAX_CHARS,
-                                retrieval_policy=RETRIEVAL_POLICY):
+                                retrieval_policy=RETRIEVAL_POLICY, view='legacy'):
     """Build the single real retrieval projection shared by N, D and T."""
     symbols = list(task.get('symbols') or [])
     projection = dict(
@@ -2058,7 +2113,85 @@ def _build_frozen_l2_projection(task, *, l1_content=None,
     # Retrieval never grants authorization; the frozen projection has no
     # operator-authorized bindable primitives.
     projection['primitives'] = []
-    return bp.apply_candidate_permissions(projection)
+    projection = bp.apply_candidate_permissions(projection)
+    if layered.normalize_view(view) == layered.LIGHTWEIGHT_VIEW:
+        if not isinstance(l1_content, dict):
+            return projection  # L1 has not run; preflight supplies a placeholder.
+        # The closed compact projection has no external type table.  Preserve
+        # complex L1 type descriptions as explicit contract terms while the
+        # compact type slot remains dynamic; never fabricate a fixed type ref.
+        l1_for_view = copy.deepcopy(l1_content)
+        contract = l1_for_view.get('contract') or {}
+        def compact_type(kind):
+            if not isinstance(kind, dict):
+                return {'unknown': True}
+            try:
+                ref = lw._type_id(kind, {})
+                if lw.resolve_type_ref(ref, {}) is not None:
+                    return kind
+            except lw.LightweightError:
+                pass
+            return {'unknown': True}
+        for row in contract.get('inputs') or []:
+            if isinstance(row, dict) and isinstance(row.get('type'), dict):
+                original = row['type']
+                if compact_type(original) != original:
+                    contract.setdefault('requires', []).append({
+                        'predicate': '输入 ' + str(row.get('name')) + ' 的 L1 类型约束：' + canonical(original)})
+                    row['type'] = {'unknown': True}
+        original = contract.get('output')
+        if isinstance(original, dict) and compact_type(original) != original:
+            contract.setdefault('ensures', []).append({
+                'predicate': '返回值的 L1 类型约束：' + canonical(original)})
+            contract['output'] = {'unknown': True}
+        bcs = lw.project_bcs(l1_for_view, {'scope': 'ndt', 'profile': 'python312r3'})
+        candidates = {}
+        retrieved = projection['primitive_projection']
+        for index, row in enumerate((retrieved.get('formal_candidates') or []) +
+                                    (retrieved.get('reference_candidates') or []), 1):
+            if index > 64:
+                break
+            candidates['p' + str(index)] = {
+                key: copy.deepcopy(row[key]) for key in (
+                    'id', 'revision', 'candidate_class', 'description', 'permission',
+                    'binding_authorized', 'executable', 'runtime_revalidation_required')
+                if key in row}
+        compact = dict(
+            node_id=task['id'], bcs=bcs,
+            symbol_scope=layered.external_symbol_scope(symbols, evidence='task_signature'),
+            candidates=candidates)
+        layered.validate_role_projection('L2', compact, view=layered.LIGHTWEIGHT_VIEW)
+        # Retrieval evidence remains in the frozen record; only the bounded
+        # candidate aliases enter the compact model projection.
+        return compact
+    return projection
+
+
+def _ndt_l2_schema(projection, *, view):
+    if view == layered.LIGHTWEIGHT_VIEW:
+        resolved = layered.resolve_limits()
+        target = {'const': projection['node_id']}
+        return layered._schema_document({
+            'oneOf': [lw.plan_branch(limits=resolved),
+                      layered._gap_message_schema('L2', target, resolved)],
+            '$defs': lw.schema_defs(resolved)})
+    return old_exp.lightweight_l2_output_schema(projection)
+
+
+def _ndt_l2_validator(projection, *, view):
+    if view == layered.LIGHTWEIGHT_VIEW:
+        document = _ndt_l2_schema(projection, view=view)
+
+        def validate(value):
+            validated = layered.validate_role_output(
+                'L2', value, projection=projection, view=view)
+            # Enforce the same closed D/T branch set that is sent on the wire:
+            # l2_behavior_plan_v2 or l2_need_context only.
+            layered._validate_against('L2', document, validated)
+            return validated
+
+        return validate
+    return old_exp.lightweight_l2_validator(projection)
 
 
 def _retrieval_tokenization_descriptor():
@@ -2163,6 +2296,39 @@ def _placeholder_l2_content(task):
     }
 
 
+def _placeholder_lw_plan(projection):
+    inputs = list((projection.get('bcs') or {}).get('inputs') or {})
+    checks = list((projection.get('bcs') or {}).get('ensures') or [])
+    return {'kind': lw.PLAN_KIND,
+            'steps': [{'in': inputs, 'do': '按契约局部实现任务行为',
+                       'out': 'result', 'checks': checks}],
+            'return': 'result'}
+
+
+def _ndt_l3_projection(task, group, l1_content, l2_content, l2_projection, *, view):
+    if view != layered.LIGHTWEIGHT_VIEW or group == 'N':
+        return old_exp._build_handoff_and_l3_projection(
+            task, group, l1_content, l2_content, l2_projection)
+    handoff = handoff_mod.build_view_handoff(l2_content, l2_projection['bcs'])
+    local = dict(node_id=task['id'], bcs=copy.deepcopy(l2_projection['bcs']),
+                 plan=copy.deepcopy(l2_content),
+                 candidates=copy.deepcopy(l2_projection['candidates']),
+                 symbol_scope=copy.deepcopy(l2_projection['symbol_scope']),
+                 path=task['path'], region=copy.deepcopy(task['region']),
+                 base_hash=task['base_hash'], plan_handoff=handoff,
+                 require_fidelity=True)
+    layered.validate_role_projection('L3', local, view=view)
+    return handoff, local
+
+
+def _verify_ndt_business(task, edit, projection, *, trajectory_id, attempt_id, limits, view):
+    verifier = layered.L3PatchVerifier({task['path']: task['source']}, limits=limits)
+    runner = ablation.expand.HiddenAssertionRunner(task)
+    return verifier.verify(edit, projection=projection, test_runner=runner,
+                           trajectory_id=trajectory_id, attempt_id=attempt_id,
+                           view=view)
+
+
 def _placeholder_nl_plan_text(task):
     return (
         '步骤:\n'
@@ -2207,8 +2373,10 @@ def _estimate_initial_call(*, role_id, projection, response_schema, prompt, marg
                 margin=margin)
 
 
-def _estimate_repair_call(*, role_id, projection, response_schema, max_output_tokens, margin=1.15):
-    system, visible = _repair_request_material(role_id, projection, response_schema)
+def _estimate_repair_call(*, role_id, projection, response_schema, max_output_tokens,
+                          margin=1.15, system_prompt=None, view='legacy'):
+    system, visible = _repair_request_material(
+        role_id, projection, response_schema, system_prompt=system_prompt, view=view)
     raw = conservative_token_estimate(system + '\n' + canonical(visible))
     prompt_estimate = int(math.ceil(raw * margin))
     return dict(prompt_estimate=prompt_estimate, completion_max=int(max_output_tokens),
@@ -2220,6 +2388,7 @@ def precompute_budget(tasks, *, total_call_limit=TOTAL_HTTP_HARD_LIMIT,
                       max_output_tokens=DEFAULT_MAX_OUTPUT_TOKENS,
                       retrieval_top_n=DEFAULT_RETRIEVAL_TOP_N,
                       retrieval_max_chars=DEFAULT_RETRIEVAL_MAX_CHARS,
+                      retrieval_policy=RETRIEVAL_POLICY, view='legacy',
                       max_tokens_shared_l1=None, max_tokens_per_group=None,
                       max_tokens_total=None):
     """Pre-call conservative token/HTTP budget (zero API; frozen before calls)."""
@@ -2227,20 +2396,27 @@ def precompute_budget(tasks, *, total_call_limit=TOTAL_HTTP_HARD_LIMIT,
         raise ValueError('total_call_limit must be a positive integer')
     task_list = list(tasks)
     l1_template = layered.load_role_template('L1')
-    l3_prompt = l3_ndt_prompt()
+    view = layered.normalize_view(view)
+    l3_prompt = l3_ndt_prompt(view=view)
     calls = []
     repair_estimates = []
     per_task = {}
     for task in task_list:
-        local = _build_frozen_l2_projection(
-            task, l1_content=None, retrieval_top_n=retrieval_top_n,
-            retrieval_max_chars=retrieval_max_chars)
         l1_content = _placeholder_l1_content(task)
+        legacy_local = _build_frozen_l2_projection(
+            task, l1_content=None, retrieval_top_n=retrieval_top_n,
+            retrieval_max_chars=retrieval_max_chars,
+            retrieval_policy=retrieval_policy)
+        local = (_build_frozen_l2_projection(
+            task, l1_content=l1_content, retrieval_top_n=retrieval_top_n,
+            retrieval_max_chars=retrieval_max_chars, retrieval_policy=retrieval_policy,
+            view=view) if view == layered.LIGHTWEIGHT_VIEW else legacy_local)
         l1_env = _placeholder_role_envelope('L1', task, l1_content)
         nl_content = {'kind': 'l2_natural_plan', 'schema_version': 'l2_natural_plan_v1',
                       'target': task['id'], 'plan_text': _placeholder_nl_plan_text(task)}
         nl_plan_text = nl_content['plan_text']
-        bir_content = _placeholder_l2_content(task)
+        bir_content = (_placeholder_lw_plan(local) if view == layered.LIGHTWEIGHT_VIEW
+                       else _placeholder_l2_content(task))
         l2_env = _placeholder_role_envelope('L2', task, bir_content)
         l1_proj = ablation._l1_projection(task)
         l1_schema = layered.role_output_schema('L1', projection=l1_proj)
@@ -2257,7 +2433,7 @@ def precompute_budget(tasks, *, total_call_limit=TOTAL_HTTP_HARD_LIMIT,
                                     max_output_tokens=max_output_tokens)))
 
         # N: NL plan + L3
-        n_l2_proj = copy.deepcopy(local)
+        n_l2_proj = copy.deepcopy(legacy_local)
         n_l2_proj['upstream'] = {'from_role': 'L1', 'message': l1_env}
         n_schema = old_exp.nl_plan_output_schema(n_l2_proj)
         n_est = _estimate_initial_call(
@@ -2272,12 +2448,12 @@ def precompute_budget(tasks, *, total_call_limit=TOTAL_HTTP_HARD_LIMIT,
             **_estimate_repair_call(role_id='L2', projection=n_l2_proj,
                                     response_schema=n_schema,
                                     max_output_tokens=max_output_tokens)))
-        _, n_l3_local = old_exp._build_handoff_and_l3_projection(
-            task, 'N', l1_content, nl_content, local)
+        _, n_l3_local = _ndt_l3_projection(
+            task, 'N', l1_content, nl_content, legacy_local, view=view)
         n_l3_schema = layered.role_output_schema('L3', projection=n_l3_local)
         n_l3_est = _estimate_initial_call(
             role_id='L3', projection=n_l3_local, response_schema=n_l3_schema,
-            prompt=l3_prompt, margin=PREFLIGHT_PROMPT_MARGIN,
+            prompt=l3_ndt_prompt(view='legacy'), margin=PREFLIGHT_PROMPT_MARGIN,
             max_output_tokens=max_output_tokens)
         n_l3_est.update(task_id=task['id'], arm='N', group='N', layer='L3',
                         call_kind='original', call_type='n_l3')
@@ -2290,11 +2466,12 @@ def precompute_budget(tasks, *, total_call_limit=TOTAL_HTTP_HARD_LIMIT,
 
         # D: lightweight BIR plan + L3
         d_l2_proj = copy.deepcopy(local)
-        d_l2_proj['upstream'] = {'from_role': 'L1', 'message': l1_env}
-        d_schema = old_exp.lightweight_l2_output_schema(d_l2_proj)
+        if view == layered.LEGACY_VIEW:
+            d_l2_proj['upstream'] = {'from_role': 'L1', 'message': l1_env}
+        d_schema = _ndt_l2_schema(d_l2_proj, view=view)
         d_est = _estimate_initial_call(
             role_id='L2', projection=d_l2_proj, response_schema=d_schema,
-            prompt=d_l2_prompt(), margin=PREFLIGHT_PROMPT_MARGIN,
+            prompt=d_l2_prompt(view=view), margin=PREFLIGHT_PROMPT_MARGIN,
             max_output_tokens=max_output_tokens)
         d_est.update(task_id=task['id'], arm='D', group='D', layer='L2',
                      call_kind='original', call_type='d_bir_plan')
@@ -2303,12 +2480,17 @@ def precompute_budget(tasks, *, total_call_limit=TOTAL_HTTP_HARD_LIMIT,
             task_id=task['id'], arm='D', layer='L2',
             **_estimate_repair_call(role_id='L2', projection=d_l2_proj,
                                     response_schema=d_schema,
-                                    max_output_tokens=max_output_tokens)))
-        _, d_l3_local = old_exp._build_handoff_and_l3_projection(
-            task, 'D', l1_content, bir_content, local)
+                                    max_output_tokens=max_output_tokens,
+                                    system_prompt=(d_l2_prompt(view=view)
+                                                   if view == layered.LIGHTWEIGHT_VIEW else None),
+                                    view=view)))
+        _, d_l3_local = _ndt_l3_projection(
+            task, 'D', l1_content, bir_content, local, view=view)
         d_l3_proj = copy.deepcopy(d_l3_local)
-        d_l3_proj['upstream'] = {'from_role': 'L2', 'message': l2_env}
-        d_l3_schema = layered.role_output_schema('L3', projection=d_l3_proj)
+        if view == layered.LEGACY_VIEW:
+            d_l3_proj['upstream'] = {'from_role': 'L2', 'message': l2_env}
+        d_l3_schema = layered.role_output_schema('L3', projection=d_l3_proj,
+                                                  view=view)
         d_l3_est = _estimate_initial_call(
             role_id='L3', projection=d_l3_proj, response_schema=d_l3_schema,
             prompt=l3_prompt, margin=PREFLIGHT_PROMPT_MARGIN,
@@ -2320,16 +2502,22 @@ def precompute_budget(tasks, *, total_call_limit=TOTAL_HTTP_HARD_LIMIT,
             task_id=task['id'], arm='D', layer='L3',
             **_estimate_repair_call(role_id='L3', projection=d_l3_proj,
                                     response_schema=d_l3_schema,
-                                    max_output_tokens=max_output_tokens)))
+                                    max_output_tokens=max_output_tokens,
+                                    system_prompt=(l3_prompt if view == layered.LIGHTWEIGHT_VIEW
+                                                   else None), view=view)))
 
         # T: conversion (reuses N NL plan) + L3
         t_conv_proj = copy.deepcopy(local)
-        t_conv_proj['upstream'] = {'from_role': 'L1', 'message': l1_env}
-        t_conv_proj['task'] = (task['task'] + '\n\n[待转换的 N 组 NL 计划]\n' + nl_plan_text)[:7600]
-        t_schema = old_exp.lightweight_l2_output_schema(t_conv_proj)
+        if view == layered.LEGACY_VIEW:
+            t_conv_proj['upstream'] = {'from_role': 'L1', 'message': l1_env}
+            t_conv_proj['task'] = (task['task'] + '\n\n[待转换的 N 组 NL 计划]\n' + nl_plan_text)[:7600]
+        t_schema = _ndt_l2_schema(t_conv_proj, view=view)
         t_est = _estimate_initial_call(
             role_id='L2', projection=t_conv_proj, response_schema=t_schema,
-            prompt=t_conversion_prompt(), margin=PREFLIGHT_PROMPT_MARGIN,
+            prompt=t_conversion_prompt(view=view) + (
+                '\n\n[N 组自然语言计划]\n' + nl_plan_text
+                if view == layered.LIGHTWEIGHT_VIEW else ''),
+            margin=PREFLIGHT_PROMPT_MARGIN,
             max_output_tokens=max_output_tokens)
         t_est.update(task_id=task['id'], arm='T', group='T', layer='L2',
                      call_kind='original', call_type='t_conversion')
@@ -2338,7 +2526,11 @@ def precompute_budget(tasks, *, total_call_limit=TOTAL_HTTP_HARD_LIMIT,
             task_id=task['id'], arm='T', layer='L2',
             **_estimate_repair_call(role_id='L2', projection=t_conv_proj,
                                     response_schema=t_schema,
-                                    max_output_tokens=max_output_tokens)))
+                                    max_output_tokens=max_output_tokens,
+                                    system_prompt=(t_conversion_prompt(view=view) + (
+                                        '\n\n[N 组自然语言计划]\n' + nl_plan_text
+                                        ) if view == layered.LIGHTWEIGHT_VIEW else None),
+                                    view=view)))
         t_l3_est = _estimate_initial_call(
             role_id='L3', projection=d_l3_proj, response_schema=d_l3_schema,
             prompt=l3_prompt, margin=PREFLIGHT_PROMPT_MARGIN,
@@ -2350,21 +2542,26 @@ def precompute_budget(tasks, *, total_call_limit=TOTAL_HTTP_HARD_LIMIT,
             task_id=task['id'], arm='T', layer='L3',
             **_estimate_repair_call(role_id='L3', projection=d_l3_proj,
                                     response_schema=d_l3_schema,
-                                    max_output_tokens=max_output_tokens)))
+                                    max_output_tokens=max_output_tokens,
+                                    system_prompt=(l3_prompt if view == layered.LIGHTWEIGHT_VIEW
+                                                   else None), view=view)))
 
         # Optional independent equivalence review (allocated out of reserve only).
-        review_proj = dict(
+        review_proj = (copy.deepcopy(local) if view == layered.LIGHTWEIGHT_VIEW else dict(
             node_id=task['id'],
             task=(task['task'] + '\n\n[N 组 NL 计划]\n' + nl_plan_text +
                   '\n\n[T 组转换后 BIR]\n' + canonical(bir_content))[:7600],
             constraints=list(task.get('constraints') or []),
             bcs=dict(function=task['function'], symbols=list(task.get('symbols') or [])),
             upstream={'from_role': 'L1', 'message': l1_env},
-        )
+        ))
         review_schema = ndt_equivalence_review_schema(review_proj)
         review_est = _estimate_initial_call(
             role_id='L2', projection=review_proj, response_schema=review_schema,
-            prompt=t_equivalence_review_prompt(), margin=1.05,
+            prompt=t_equivalence_review_prompt(view=view) + (
+                '\n\n[N 组 NL 计划]\n' + nl_plan_text +
+                '\n\n[T 组转换后 Plan]\n' + canonical(bir_content)
+                if view == layered.LIGHTWEIGHT_VIEW else ''), margin=1.05,
             max_output_tokens=max_output_tokens)
         review_est.update(task_id=task['id'], arm='T', group='T', layer='L2',
                           call_kind='review_reserve', call_type='t_equivalence_review')
@@ -2792,11 +2989,12 @@ def _attach_cost_metrics(result, ctx, task, *, l1_reuse=None, n_plan_reuse=None,
     return result
 
 
-def _ensure_l1_reuse_record(store, *, run_id, task_id, l1_outcome, shared_store_path):
+def _ensure_l1_reuse_record(store, *, run_id, task_id, l1_outcome, shared_store_path,
+                            shared_run_id=SHARED_L1_RUN_ID):
     row = l1_outcome.get('ledger_row') or {}
     record = dict(
         version=VERSION, kind=L1_REUSE_RECORD_KIND, run_id=run_id, task_id=task_id,
-        shared_run_id=SHARED_L1_RUN_ID, shared_store=str(shared_store_path),
+        shared_run_id=shared_run_id, shared_store=str(shared_store_path),
         shared_ledger_key=row.get('idempotency_key'),
         shared_raw_ref=row.get('raw_ref'), shared_status=row.get('status'),
         prompt_tokens=int(row.get('prompt_tokens') or 0),
@@ -2817,14 +3015,17 @@ def _ensure_l1_reuse_record(store, *, run_id, task_id, l1_outcome, shared_store_
 
 
 def _record_plan_handoff(store, *, trajectory_id, handoff, l2_content, group):
+    handoff_plan = handoff.get('l2_plan')
+    l2_plan_digest = (handoff_plan.get('plan_digest')
+                      if isinstance(handoff_plan, dict)
+                      else (digest(l2_content) if isinstance(l2_content, dict) else None))
     row = dict(
         version=VERSION, kind=HANDOFF_RECORD_KIND, trajectory_id=trajectory_id,
         group=group, handoff_digest=handoff.get('handoff_digest'),
+        handoff_schema=handoff.get('schema'),
         node_id=handoff.get('node_id'),
-        l2_plan_kind=((handoff.get('l2_plan') or {}).get('kind')
-                      if isinstance(handoff.get('l2_plan'), dict) else None),
-        l2_plan_digest=((handoff.get('l2_plan') or {}).get('plan_digest')
-                        if isinstance(handoff.get('l2_plan'), dict) else None),
+        l2_plan_kind=l2_content.get('kind') if isinstance(l2_content, dict) else None,
+        l2_plan_digest=l2_plan_digest,
         selected_primitives=[row.get('primitive_id') for row in handoff.get('selected_primitives') or []],
         pending_behaviors=[row.get('id') for row in handoff.get('pending_behaviors') or []],
         accountability=[row.get('id') for row in handoff.get('accountability') or []],
@@ -3056,8 +3257,9 @@ def _run_l3_stage(ctx, task, *, l1_content, l2_message, l2_content, l2_local,
     if isinstance(deviations, list) and deviations:
         l3_summary['received_deviations'] = copy.deepcopy(deviations)
     l2_local = l2_local if isinstance(l2_local, dict) else ctx['task_projection']
-    handoff, l3_local = old_exp._build_handoff_and_l3_projection(
-        task, group, l1_content, l2_content, l2_local)
+    handoff, l3_local = _ndt_l3_projection(
+        task, group, l1_content, l2_content, l2_local,
+        view=runtime.view)
     _record_plan_handoff(ctx['store'], trajectory_id=trajectory_id, handoff=handoff,
                          l2_content=l2_content, group=group)
     try:
@@ -3093,7 +3295,7 @@ def _run_l3_stage(ctx, task, *, l1_content, l2_message, l2_content, l2_local,
     else:
         l3_projection = runtime.handoff(l2_message, 'L3', local_projection=l3_local,
                                         trajectory_id=trajectory_id)
-    l3_prompt = l3_ndt_prompt()
+    l3_prompt = l3_ndt_prompt(view=runtime.view)
     l3_attempt = old_exp._resolve_layer_attempt(
         ledger, run_id, task['id'], 'L3', 1, max_extra_infra_attempts=1)
     l3_invocation = f'{trajectory_id}:L3:a{l3_attempt}'
@@ -3209,7 +3411,7 @@ def _run_l3_stage(ctx, task, *, l1_content, l2_message, l2_content, l2_local,
 
     try:
         layered.validate_role_output('L3', l3_content, projection=l3_projection,
-                                     limits=ctx['limits'])
+                                     limits=ctx['limits'], view=runtime.view)
     except Exception as error:
         diagnostics = old_exp._error_diagnostics(error)
         result = _base_terminal(
@@ -3256,9 +3458,10 @@ def _run_l3_stage(ctx, task, *, l1_content, l2_message, l2_content, l2_local,
             failure_category=FAILURE_UNKNOWN_INSUFFICIENT_INFO,
             failure_route=ROUTE_UPWARD_NO_REPAIR, counts_as_reasoning_error=False))
 
-    verification = ablation._verify_business(
+    verification = _verify_ndt_business(
         task, l3_content, l3_projection, trajectory_id=trajectory_id,
-        attempt_id=trajectory_id + ':L3:business', limits=ctx['limits'])
+        attempt_id=trajectory_id + ':L3:business', limits=ctx['limits'],
+        view=runtime.view)
     counts = old_exp._verification_counts(verification)
     l3_first_pass_clean = not (l3['schema_failed'] or l3['repair_attempted'])
     first_pass_clean = bool(l2_first_pass_clean and l3_first_pass_clean and not repair_used)
@@ -3347,7 +3550,16 @@ def _run_l3_stage(ctx, task, *, l1_content, l2_message, l2_content, l2_local,
             gap_decisions=gap_decisions, conversion=conversion,
             failure_category=FAILURE_BUSINESS_SEMANTIC, counts_as_reasoning_error=True))
 
-    adapter.repair_disabled_reason = None
+    if not ctx.get('allow_paid_repair'):
+        return finish(_base_terminal(
+            task, group, 'BUSINESS_FAILED',
+            '隐藏业务断言失败；付费诊断修复已关闭',
+            first_pass=first_pass, post_repair=post_repair,
+            repair_events=repair_events, l2_summary=l2_summary, l3_summary=l3_summary,
+            gap_decisions=gap_decisions, conversion=conversion,
+            failure_category=FAILURE_BUSINESS_SEMANTIC, counts_as_reasoning_error=True))
+
+    adapter.repair_disabled_reason = (None if ctx.get('allow_paid_repair') else 'paid repair disabled')
     l3_schema = runtime.invoker.build_request('L3', l3_projection,
                                               system_prompt=l3_prompt)['response_schema']
     outcome, event = ablation._trigger_business_repair(
@@ -3363,9 +3575,10 @@ def _run_l3_stage(ctx, task, *, l1_content, l2_message, l2_content, l2_local,
     adapter.repair_disabled_reason = '每题每组最多一次诊断修复（已使用）'
     if outcome.get('verified') and outcome.get('output') is not None:
         repaired_content = outcome['output']
-        final_verification = ablation._verify_business(
+        final_verification = _verify_ndt_business(
             task, repaired_content, l3_projection, trajectory_id=trajectory_id,
-            attempt_id=trajectory_id + ':L3:business-final', limits=ctx['limits'])
+            attempt_id=trajectory_id + ':L3:business-final', limits=ctx['limits'],
+            view=runtime.view)
         final_counts = old_exp._verification_counts(final_verification)
         post_repair['cases_passed'] = final_counts['passed']
         post_repair['business_pass'] = final_verification.get('status') == 'PASS'
@@ -3414,7 +3627,7 @@ def _run_l3_stage(ctx, task, *, l1_content, l2_message, l2_content, l2_local,
         failure_category=FAILURE_BUSINESS_SEMANTIC, counts_as_reasoning_error=True))
 
 
-def _projection_summary(projection, call_projection=None):
+def _projection_summary(projection, call_projection=None, *, retrieval_policy=None):
     projection = projection if isinstance(projection, dict) else {}
     pp = projection.get('primitive_projection') or {}
     evidence = pp.get('evidence') if isinstance(pp.get('evidence'), dict) else {}
@@ -3424,7 +3637,7 @@ def _projection_summary(projection, call_projection=None):
     return dict(
         frozen_projection_digest=digest(projection),
         call_projection_digest=(digest(call_projection) if isinstance(call_projection, dict) else None),
-        retrieval_policy=query.get('policy') or 'legacy',
+        retrieval_policy=query.get('policy') or retrieval_policy or 'legacy',
         raw_count=ranking.get('raw_count'),
         filtered_reasons=copy.deepcopy(ranking.get('filtered_reasons') or {}),
         returned_count=injection.get('returned_count'),
@@ -3449,7 +3662,7 @@ def _run_plan_stage(ctx, task, *, group, l1_content, projection_for_call, schema
     adapter = ctx['adapter']
     ledger = ctx['ledger']
     run_id = ctx['run_id']
-    adapter.repair_disabled_reason = None
+    adapter.repair_disabled_reason = (None if ctx.get('allow_paid_repair') else 'paid repair disabled')
     attempt = old_exp._resolve_layer_attempt(
         ledger, run_id, task['id'], 'L2', 1, max_extra_infra_attempts=1)
     invoked = _invoke_role(
@@ -3563,7 +3776,7 @@ def _run_task_group(ctx, task, l1_outcome, n_outcome=None):
     run_id = ctx['run_id']
     trajectory_id = f'{run_id}:ndt:{task["id"]}'
     started_wall = time.monotonic()
-    adapter.repair_disabled_reason = None
+    adapter.repair_disabled_reason = (None if ctx.get('allow_paid_repair') else 'paid repair disabled')
     first_pass = _new_first_pass(task)
     post_repair = _new_post_repair(task)
     repair_events = []
@@ -3573,7 +3786,8 @@ def _run_task_group(ctx, task, l1_outcome, n_outcome=None):
     conversion = None
     l1_reuse = _ensure_l1_reuse_record(
         ctx['store'], run_id=run_id, task_id=task['id'], l1_outcome=l1_outcome,
-        shared_store_path=ctx['shared_store_root'])
+        shared_store_path=ctx['shared_store_root'],
+        shared_run_id=ctx.get('shared_l1_run_id', SHARED_L1_RUN_ID))
     n_plan_reuse = (n_outcome or {}).get('plan_tokens') if group == 'T' else None
 
     def finish(result):
@@ -3714,7 +3928,8 @@ def _run_task_group(ctx, task, l1_outcome, n_outcome=None):
             counts_as_reasoning_error=False, correct_handling=False))
 
     task_projection = ctx['task_projection']
-    l2_summary['projection'] = _projection_summary(task_projection)
+    l2_summary['projection'] = _projection_summary(
+        task_projection, retrieval_policy=ctx.get('retrieval_policy'))
     l2_summary['frozen_projection_digest'] = digest(task_projection)
 
     # ---- Group T: reuse N's NL plan and convert it to lightweight BIR ----
@@ -3757,17 +3972,21 @@ def _run_task_group(ctx, task, l1_outcome, n_outcome=None):
         conv_proj = runtime.handoff(
             l1_message, 'L2', local_projection=conv_local, trajectory_id=trajectory_id,
             trusted_event=l1_event)
-        conv_proj['task'] = (
-            task['task'] + '\n\n[待转换的 N 组 NL 计划（只编码以下计划，不新增/删除语义）]\n'
-            + nl_plan_text
-        )[:7600]
-        l2_summary['conversion_projection'] = _projection_summary(task_projection, conv_proj)
-        conv_schema = old_exp.lightweight_l2_output_schema(conv_proj)
-        conv_validator = old_exp.lightweight_l2_validator(conv_proj)
+        if runtime.view == layered.LEGACY_VIEW:
+            conv_proj['task'] = (
+                task['task'] + '\n\n[待转换的 N 组 NL 计划（只编码以下计划，不新增/删除语义）]\n'
+                + nl_plan_text
+            )[:7600]
+        l2_summary['conversion_projection'] = _projection_summary(
+            task_projection, conv_proj, retrieval_policy=ctx.get('retrieval_policy'))
+        conv_schema = _ndt_l2_schema(conv_proj, view=runtime.view)
+        conv_validator = _ndt_l2_validator(conv_proj, view=runtime.view)
         stage = _run_plan_stage(
             ctx, task, group=group, l1_content=l1_content, projection_for_call=conv_proj,
             schema=conv_schema, validator=conv_validator,
-            prompt=t_conversion_prompt(runtime.invoker.template('L2')),
+            prompt=t_conversion_prompt(view=runtime.view) + (
+                '\n\n[N 组自然语言计划]\n' + nl_plan_text
+                if runtime.view == layered.LIGHTWEIGHT_VIEW else ''),
             trajectory_id=trajectory_id, first_pass=first_pass,
             repair_events=repair_events, l2_summary=l2_summary,
             gap_decisions=gap_decisions, call_label='convert')
@@ -3797,8 +4016,10 @@ def _run_task_group(ctx, task, l1_outcome, n_outcome=None):
         conv_content = stage['content']
         conv_message = stage['message']
         conv_first_pass_clean = bool(stage['first_pass_clean'])
+        semantic_plan = (lw.expand_plan(conv_content, task_projection)
+                         if runtime.view == layered.LIGHTWEIGHT_VIEW else conv_content)
         deterministic = check_conversion_equivalence(
-            nl_plan_text, conv_content, l1_content=l1_content, task=task)
+            nl_plan_text, semantic_plan, l1_content=l1_content, task=task)
         conversion = dict(
             schema='ndt-conversion-equivalence-v1',
             n_nl_plan_digest=digest(n_l2_content),
@@ -3839,6 +4060,7 @@ def _run_task_group(ctx, task, l1_outcome, n_outcome=None):
             ctx['t_review_inputs'][task['id']] = dict(
                 nl_plan_text=nl_plan_text, converted_plan=copy.deepcopy(conv_content),
                 conversion=copy.deepcopy(conversion), l1_content=copy.deepcopy(l1_content),
+                task_projection=copy.deepcopy(task_projection),
                 preflight_task=copy.deepcopy(ctx.get('preflight_task')))
         if _is_missing_fact_task(task):
             first_pass['missing_fact_fabricated'] = True
@@ -3862,15 +4084,16 @@ def _run_task_group(ctx, task, l1_outcome, n_outcome=None):
     l2_call_proj = runtime.handoff(
         l1_message, 'L2', local_projection=copy.deepcopy(task_projection),
         trajectory_id=trajectory_id, trusted_event=l1_event)
-    l2_summary['call_projection'] = _projection_summary(task_projection, l2_call_proj)
+    l2_summary['call_projection'] = _projection_summary(
+        task_projection, l2_call_proj, retrieval_policy=ctx.get('retrieval_policy'))
     if group == 'N':
         schema = old_exp.nl_plan_output_schema(l2_call_proj)
         validator = old_exp.nl_plan_validator(l2_call_proj)
         prompt = n_l2_prompt(runtime.invoker.template('L2'))
     else:
-        schema = old_exp.lightweight_l2_output_schema(l2_call_proj)
-        validator = old_exp.lightweight_l2_validator(l2_call_proj)
-        prompt = d_l2_prompt(runtime.invoker.template('L2'))
+        schema = _ndt_l2_schema(l2_call_proj, view=runtime.view)
+        validator = _ndt_l2_validator(l2_call_proj, view=runtime.view)
+        prompt = d_l2_prompt(view=runtime.view)
     stage = _run_plan_stage(
         ctx, task, group=group, l1_content=l1_content, projection_for_call=l2_call_proj,
         schema=schema, validator=validator, prompt=prompt,
@@ -4069,7 +4292,16 @@ def evaluate_probe_gate(probe_tasks, *, shared_ledger, shared_run_id, group_ledg
             source_errors.append(task['id'] + ':missing_source_refs')
         frozen = task.get('_frozen_projection') or {}
         perms = frozen.get('primitive_permissions') or {}
-        if not perms or perms.get('mutually_exclusive') is not True:
+        compact_permissions = (
+            isinstance(frozen.get('bcs'), dict)
+            and isinstance(frozen.get('candidates'), dict)
+            and all(isinstance(row, dict)
+                    and row.get('binding_authorized') is False
+                    and row.get('executable') is False
+                    and isinstance(row.get('permission'), dict)
+                    and row['permission'].get('mutually_exclusive') is True
+                    for row in frozen['candidates'].values()))
+        if not (perms.get('mutually_exclusive') is True or compact_permissions):
             source_errors.append(task['id'] + ':missing_mutually_exclusive_permissions')
     if source_errors:
         reasons.append('source_or_provenance_missing')
@@ -4263,19 +4495,25 @@ def _supplementary_reviews(*, task_list, t_ctx, t_review_inputs, task_map, share
         if isinstance(item.get('l1_content'), dict) and item['l1_content']:
             review_proj['upstream'] = {'from_role': 'L1',
                                        'message': copy.deepcopy(item['l1_content'])}
+        if runtime.view == layered.LIGHTWEIGHT_VIEW:
+            review_proj = copy.deepcopy(item['task_projection'])
         review_schema = ndt_equivalence_review_schema(review_proj)
         review_validator = ndt_equivalence_review_validator(review_proj)
         if (t_result.get('diagnostic_repair') or {}).get('triggered'):
             adapter.repair_disabled_reason = '每题每组最多一次诊断修复（已使用）'
         else:
-            adapter.repair_disabled_reason = None
+            adapter.repair_disabled_reason = (None if t_ctx.get('allow_paid_repair') else 'paid repair disabled')
         invocation_id = f'{run_id}:review:{task["id"]}'
         invoked = _invoke_role(
             runtime, producer, adapter, task, 'L2', review_proj,
             trajectory_id=f'{run_id}:ndt:{task["id"]}',
             invocation_id=invocation_id, run_id=run_id, ledger=ledger,
             attempt=REVIEW_ATTEMPT, call_kind='original',
-            response_schema=review_schema, system_prompt=t_equivalence_review_prompt(),
+            response_schema=review_schema,
+            system_prompt=t_equivalence_review_prompt(view=runtime.view) + (
+                '\n\n[N 组 NL 计划]\n' + item['nl_plan_text'] +
+                '\n\n[T 组转换后 Plan]\n' + canonical(item['converted_plan'])
+                if runtime.view == layered.LIGHTWEIGHT_VIEW else ''),
             validator=review_validator,
         )
         if invoked['error'] is not None:
@@ -4566,8 +4804,10 @@ def run_experiment(*, environ=None, transport=None, store_root=None, config_path
                    retrieval_max_chars=DEFAULT_RETRIEVAL_MAX_CHARS,
                    max_tokens_shared_l1=None, max_tokens_per_group=None,
                    max_tokens_total=None, group_run_ids=None,
-                   allow_paid_repair=True, report_path=None,
-                   routing_mode='legacy', evidence_routing=None, evidence_index=None):
+                   allow_paid_repair=None, report_path=None,
+                   routing_mode='legacy', evidence_routing=None, evidence_index=None,
+                   view='legacy', retrieval_policy=RETRIEVAL_POLICY,
+                   run_id=None, shared_l1_run_id=None, task_version=None):
     """Run (or preflight) the N/D/T experiment with frozen budget and probe gate."""
     if type(total_call_limit) is not int or total_call_limit < 1:
         raise ValueError('total_call_limit must be a positive integer')
@@ -4575,19 +4815,35 @@ def run_experiment(*, environ=None, transport=None, store_root=None, config_path
         raise ValueError('max_output_tokens must be a positive integer')
     routing_mode = gaps.normalize_routing_mode(
         routing_mode, evidence_routing=evidence_routing)
+    view = layered.normalize_view(view)
+    if allow_paid_repair is None:
+        allow_paid_repair = view == layered.LEGACY_VIEW
+    if view == layered.LIGHTWEIGHT_VIEW:
+        run_id = run_id or ('l2-ndt-lw-' + uuid.uuid4().hex[:12])
+        shared_l1_run_id = shared_l1_run_id or (run_id + '-shared-L1')
+        if task_version is None:
+            raise ValueError('lw/0.1 requires an explicit task_version')
+        if store_root is None:
+            store_root = ROOT / 'reports' / 'data_factory' / 'runs' / run_id
+        if report_path is None:
+            report_path = Path(store_root) / 'preflight_report.md'
+    else:
+        shared_l1_run_id = shared_l1_run_id or SHARED_L1_RUN_ID
     env = os.environ if environ is None else environ
     defaults = base.load_trace_defaults(config_path)
     env_status = base.provider_env_status(env, default_model=defaults['demo_model'])
     task_list = (list(tasks_override) if tasks_override is not None
                  else ndt_tasks(source_commit=source_commit))
-    run_ids = dict(GROUP_RUN_IDS)
+    run_ids = ({group: run_id + '-' + group for group in GROUPS}
+               if view == layered.LIGHTWEIGHT_VIEW else dict(GROUP_RUN_IDS))
     if group_run_ids:
         run_ids.update({str(k): str(v) for k, v in group_run_ids.items()
                         if k in GROUPS})
     precomputed = precompute_budget(
         task_list, total_call_limit=total_call_limit,
         max_output_tokens=max_output_tokens, retrieval_top_n=retrieval_top_n,
-        retrieval_max_chars=retrieval_max_chars,
+        retrieval_max_chars=retrieval_max_chars, retrieval_policy=retrieval_policy,
+        view=view,
         max_tokens_shared_l1=max_tokens_shared_l1,
         max_tokens_per_group=max_tokens_per_group,
         max_tokens_total=max_tokens_total)
@@ -4599,11 +4855,13 @@ def run_experiment(*, environ=None, transport=None, store_root=None, config_path
     )
     base_summary = dict(
         version=VERSION,
+        view=view, routing_mode=routing_mode,
+        retrieval_policy=retrieval_policy, task_version=task_version,
         training_eligible=False,
-        date='2026-12-22',
+        date=('2026-12-23' if view == layered.LIGHTWEIGHT_VIEW else '2026-12-22'),
         status='PREFLIGHT',
         run_ids=run_ids,
-        shared_l1_run_id=SHARED_L1_RUN_ID,
+        shared_l1_run_id=shared_l1_run_id,
         store_root=str(root),
         env=env_status,
         models=models,
@@ -4619,13 +4877,14 @@ def run_experiment(*, environ=None, transport=None, store_root=None, config_path
             transport_backoff_seconds=transport_backoff_seconds,
             rate_limit_backoff_seconds=rate_limit_backoff_seconds),
         retrieval=dict(top_n=retrieval_top_n, max_chars=retrieval_max_chars,
+                       policy=retrieval_policy,
                        projection_only=True, binding_authorized=False,
                        executable=False, training_eligible=False),
         evaluation_policy=copy.deepcopy(EVALUATION_POLICY),
         probe_gate_policy=copy.deepcopy(PROBE_GATE_POLICY),
         repair_policy=dict(
-            optional_diagnostic_repair=True, max_per_task_group=1,
-            excluded_from_first_pass=True, paid_repair_authorized_by_work_order=True,
+            optional_diagnostic_repair=bool(allow_paid_repair), max_per_task_group=1,
+            excluded_from_first_pass=True, paid_repair_authorized_by_work_order=bool(allow_paid_repair),
             paid_model_switch_allowed=False, silent_model_switch_allowed=False,
             school_model_only_for_demo=True, deepseek_only_for_repair=True,
             training_eligible=False),
@@ -4633,6 +4892,8 @@ def run_experiment(*, environ=None, transport=None, store_root=None, config_path
         task_ids=[task['id'] for task in task_list],
         task_metadata=[_public_task_metadata(task) for task in task_list],
     )
+    if view == layered.LIGHTWEIGHT_VIEW and report_path is not None:
+        base_summary['report_path'] = str(report_path)
     if routing_mode == gaps.ROUTING_MODE_EVIDENCE:
         base_summary['routing_policy'] = dict(
             mode=routing_mode, evidence_gate=True, legacy_mode_preserved=True,
@@ -4666,7 +4927,7 @@ def run_experiment(*, environ=None, transport=None, store_root=None, config_path
         return dict(counts=counts, retries=len(retry_events),
                     total=counts.get('total', 0) + len(retry_events))
 
-    shared_prior = prior_for(shared_store, shared_ledger, SHARED_L1_RUN_ID)
+    shared_prior = prior_for(shared_store, shared_ledger, shared_l1_run_id)
     priors = {group: prior_for(stores[group], ledgers[group], run_ids[group])
               for group in GROUPS}
     shared_global = ablation.GlobalAttemptBudget(total_call_limit)
@@ -4679,7 +4940,7 @@ def run_experiment(*, environ=None, transport=None, store_root=None, config_path
     global_token = GlobalTokenLedger(cap=precomputed['token_caps']['global_cap'])
     token_ledgers = {}
     shared_tl = ArmTokenLedger(
-        shared_store, run_id=SHARED_L1_RUN_ID, arm=SHARED_L1_ARM,
+        shared_store, run_id=shared_l1_run_id, arm=SHARED_L1_ARM,
         cap=precomputed['token_caps']['shared_l1'])
     token_ledgers[SHARED_L1_ARM] = shared_tl
     global_token.register(SHARED_L1_ARM, shared_tl)
@@ -4701,6 +4962,7 @@ def run_experiment(*, environ=None, transport=None, store_root=None, config_path
         budget.restore(prior['counts'], transport_retries=len(retry_tracker.events))
         school_producer = NDTRoleProducer(
             environ=env, transport=transport, budget=budget, provider_name='university',
+            view=(view if arm in ('D', 'T') else layered.LEGACY_VIEW),
             default_model=defaults['demo_model'], timeout_seconds=float(timeout_seconds),
             max_output_tokens=max_output_tokens, rate_limiter=school_limiter,
             max_transport_retries=max_transport_retries,
@@ -4712,6 +4974,7 @@ def run_experiment(*, environ=None, transport=None, store_root=None, config_path
         repair_env = env if allow_paid_repair else {}
         repair_producer = NDTRoleProducer(
             environ=repair_env, transport=transport, budget=budget,
+            view=(view if arm in ('D', 'T') else layered.LEGACY_VIEW),
             provider_name='deepseek', timeout_seconds=float(timeout_seconds),
             max_output_tokens=max_output_tokens, rate_limiter=None,
             max_transport_retries=max_transport_retries,
@@ -4720,13 +4983,24 @@ def run_experiment(*, environ=None, transport=None, store_root=None, config_path
             retry_backoff_cap_seconds=retry_backoff_cap_seconds, sleep=sleep,
             store=store, run_id=run_id, arm=arm, retry_tracker=retry_tracker,
             token_ledger=token_ledger, global_token_ledger=global_token)
+        if view == layered.LIGHTWEIGHT_VIEW:
+            repair_producer._initial_prompts = school_producer._initial_prompts
         adapter = ablation.AblationRepairAdapter(
             store, school_producer, repair_producer=repair_producer,
             allow_synthetic=allow_synthetic_repair, ledger=ledger,
             repair_cap_per_arm=len(task_list))
+        runtime_options = {}
+        if view == layered.LIGHTWEIGHT_VIEW:
+            runtime_options = dict(
+                view=(view if arm in ('D', 'T') else layered.LEGACY_VIEW),
+                arm=arm,
+                versions={'experiment': VERSION, 'mode': (
+                    view if arm in ('D', 'T') else layered.LEGACY_VIEW),
+                    'task_version': task_version or VERSION})
         runtime = layered.LayeredRuntime(
             school_producer, store=store, repair_adapter=adapter,
-            run_id=run_id, ledger=ledger, routing_mode=routing_mode)
+            run_id=run_id, ledger=ledger, routing_mode=routing_mode,
+            **runtime_options)
         bridge = RepairBridge(store, adapter)
         return dict(
             arm=arm, group=(None if arm == SHARED_L1_ARM else arm),
@@ -4734,14 +5008,16 @@ def run_experiment(*, environ=None, transport=None, store_root=None, config_path
             budget=budget, producer=school_producer, repair_producer=repair_producer,
             adapter=adapter, runtime=runtime, bridge=bridge, limits=runtime.limits,
             shared_store_root=shared_store_root, shared_ledger=shared_ledger,
+            shared_l1_run_id=shared_l1_run_id,
             token_ledger=token_ledger, preflight_task=None, task_projection=None,
+            allow_paid_repair=bool(allow_paid_repair),
             n_outcomes={}, t_review_inputs={}, routing_mode=routing_mode,
-            evidence_index=evidence_index)
+            retrieval_policy=retrieval_policy, evidence_index=evidence_index)
 
     # Frozen per-arm HTTP shares (precomputed before calls; sum == global
     # hard limit) plus the shared global attempt guard as the final cap.
     shared_ctx = _build_ctx(
-        SHARED_L1_ARM, SHARED_L1_RUN_ID, shared_store, shared_ledger, shared_prior,
+        SHARED_L1_ARM, shared_l1_run_id, shared_store, shared_ledger, shared_prior,
         shared_tl, precomputed['arm_http_limits'][SHARED_L1_ARM], len(task_list))
     contexts = {group: _build_ctx(
         group, run_ids[group], stores[group], ledgers[group], priors[group],
@@ -4772,7 +5048,8 @@ def run_experiment(*, environ=None, transport=None, store_root=None, config_path
                 results_by_group[group].append(res)
             return
         # ---- shared L1 ----
-        shared_ctx['adapter'].repair_disabled_reason = None
+        shared_ctx['adapter'].repair_disabled_reason = (
+            None if allow_paid_repair else 'paid repair disabled')
         if (shared_global.remaining() <= 0 or shared_ctx['budget'].remaining() <= 0
                 or shared_tl.committed >= shared_tl.cap):
             global_stopped = True
@@ -4783,16 +5060,16 @@ def run_experiment(*, environ=None, transport=None, store_root=None, config_path
                            attempted=False, schema_failed=False, repair_attempted=False,
                            repair_verified=False, repair={}, content=None)
         else:
-            trajectory_id = f'{SHARED_L1_RUN_ID}:L1:{task["id"]}'
+            trajectory_id = f'{shared_l1_run_id}:L1:{task["id"]}'
             attempt = old_exp._resolve_layer_attempt(
-                shared_ledger, SHARED_L1_RUN_ID, task['id'], 'L1', 1,
+                shared_ledger, shared_l1_run_id, task['id'], 'L1', 1,
                 max_extra_infra_attempts=1)
             outcome = _invoke_role(
                 shared_ctx['runtime'], shared_ctx['producer'], shared_ctx['adapter'],
                 task, 'L1', ablation._l1_projection(task),
                 trajectory_id=trajectory_id,
                 invocation_id=f'{trajectory_id}:a{attempt}',
-                run_id=SHARED_L1_RUN_ID, ledger=shared_ledger, attempt=attempt)
+                run_id=shared_l1_run_id, ledger=shared_ledger, attempt=attempt)
             if outcome['schema_failed'] or outcome['repair_attempted']:
                 shared_ctx['adapter'].repair_disabled_reason = (
                     '每个共享 L1 任务最多一次诊断修复（已使用）')
@@ -4818,7 +5095,7 @@ def run_experiment(*, environ=None, transport=None, store_root=None, config_path
                 and isinstance(outcome['message'].get('content'), dict)):
             evidence_idx = gaps.evidence_index_for_task(task, evidence_index)
             comp_rows = [
-                row for row in shared_ledger.completed_calls(SHARED_L1_RUN_ID)
+                row for row in shared_ledger.completed_calls(shared_l1_run_id)
                 if str(row.get('task_id')) == str(task['id'])
                 and row.get('layer') == 'L1' and row.get('call_kind') == 'compensation'
                 and row.get('status') == 'ACCEPTED'
@@ -4830,7 +5107,7 @@ def run_experiment(*, environ=None, transport=None, store_root=None, config_path
                     shared_ctx['runtime'], shared_ctx['producer'], shared_ctx['adapter'],
                     task, 'L1', ablation._l1_projection(task), trajectory_id=trajectory_id,
                     invocation_id=trajectory_id + f':L1:compensated:a{comp_attempt}',
-                    run_id=SHARED_L1_RUN_ID, ledger=shared_ledger,
+                    run_id=shared_l1_run_id, ledger=shared_ledger,
                     attempt=comp_attempt, call_kind='compensation')
                 if (comp_outcome.get('error') is None
                         and isinstance(comp_outcome.get('message'), dict)
@@ -4848,7 +5125,7 @@ def run_experiment(*, environ=None, transport=None, store_root=None, config_path
                     and resolution.get('accepted_content_ref') is None
                     and ablation._l1_model_correction(l1_event)):
                 shared_ctrl = gaps.GapCompensationController(
-                    store=shared_store, run_id=SHARED_L1_RUN_ID, node_id=task['id'],
+                    store=shared_store, run_id=shared_l1_run_id, node_id=task['id'],
                     max_compensations=1, max_total_compensations=1,
                     max_infra_retries=0, ledger=shared_ledger)
                 compensation = shared_ctrl.observe(
@@ -4865,7 +5142,7 @@ def run_experiment(*, environ=None, transport=None, store_root=None, config_path
                     comp_outcome = _invoke_role(
                         shared_ctx['runtime'], shared_ctx['producer'], shared_ctx['adapter'],
                         task, 'L1', comp_projection, trajectory_id=trajectory_id,
-                        invocation_id=comp_invocation, run_id=SHARED_L1_RUN_ID,
+                        invocation_id=comp_invocation, run_id=shared_l1_run_id,
                         ledger=shared_ledger, attempt=comp_attempt,
                         call_kind='compensation')
                     if (comp_outcome.get('error') is None
@@ -4896,15 +5173,26 @@ def run_experiment(*, environ=None, transport=None, store_root=None, config_path
         l1_content = ((outcome.get('message') or {}).get('content')
                       if isinstance(outcome.get('message'), dict) else None)
         frozen = None
+        legacy_frozen = None
         try:
-            frozen = _build_frozen_l2_projection(
+            legacy_frozen = _build_frozen_l2_projection(
                 task, l1_content=l1_content, retrieval_top_n=retrieval_top_n,
-                retrieval_max_chars=retrieval_max_chars)
+                retrieval_max_chars=retrieval_max_chars,
+                retrieval_policy=retrieval_policy)
+            frozen = (_build_frozen_l2_projection(
+                task, l1_content=l1_content, retrieval_top_n=retrieval_top_n,
+                retrieval_max_chars=retrieval_max_chars,
+                retrieval_policy=retrieval_policy, view=view)
+                if view == layered.LIGHTWEIGHT_VIEW else legacy_frozen)
             record = _freeze_projection_record(
-                task, frozen, l1_digest=(digest(l1_content) if isinstance(l1_content, dict) else None))
+                task, legacy_frozen, l1_digest=(digest(l1_content) if isinstance(l1_content, dict) else None))
+            record['model_projection_digest'] = digest(frozen)
+            record['view'] = view
             frozen_projections[task['id']] = frozen
             frozen_metadata[task['id']] = dict(
                 projection_digest=record['projection_digest'],
+                model_projection_digest=record['model_projection_digest'],
+                view=view,
                 retrieval_policy=record['retrieval_policy'],
                 tokenization=copy.deepcopy(record['tokenization']),
                 catalog_digest=record['catalog_digest'],
@@ -4926,7 +5214,7 @@ def run_experiment(*, environ=None, transport=None, store_root=None, config_path
             slug = re.sub(r'[^A-Za-z0-9_.-]+', '_', task['id'])
             (folder / (slug + '.json')).write_text(canonical(record) + '\n')
             projection_ref = shared_store.artifact(record)
-            shared_store.append('raw', f'{FROZEN_PROJECTION_KIND}:{digest([SHARED_L1_RUN_ID, task["id"], record["projection_digest"]])}', dict(
+            shared_store.append('raw', f'{FROZEN_PROJECTION_KIND}:{digest([shared_l1_run_id, task["id"], record["projection_digest"]])}', dict(
                 version=VERSION, kind=FROZEN_PROJECTION_KIND, task_id=task['id'],
                 projection_ref=projection_ref, projection_digest=record['projection_digest'],
                 l1_content_digest=record['l1_content_digest'],
@@ -4971,7 +5259,8 @@ def run_experiment(*, environ=None, transport=None, store_root=None, config_path
         # ---- N, D, T ----
         for group in GROUPS:
             ctx = contexts[group]
-            ctx['task_projection'] = frozen or {}
+            ctx['task_projection'] = (legacy_frozen if group == 'N' and
+                                      view == layered.LIGHTWEIGHT_VIEW else frozen) or {}
             ctx['preflight_task'] = preflight_task
             ctx['n_outcomes'] = n_outcomes
             ctx['t_review_inputs'] = t_review_inputs
@@ -5021,7 +5310,7 @@ def run_experiment(*, environ=None, transport=None, store_root=None, config_path
         probe_tasks_with_proj.append(tc)
     probe_gate = evaluate_probe_gate(
         probe_tasks_with_proj, shared_ledger=shared_ledger,
-        shared_run_id=SHARED_L1_RUN_ID, group_ledgers=ledgers,
+        shared_run_id=shared_l1_run_id, group_ledgers=ledgers,
         group_run_ids=run_ids, shared_global=shared_global,
         token_ledgers=token_ledgers,
         task_results=[r for task in probe_tasks for group in GROUPS
@@ -5085,9 +5374,9 @@ def run_experiment(*, environ=None, transport=None, store_root=None, config_path
             training_eligible=False,
         )
 
-    shared_rows = shared_ledger.completed_calls(SHARED_L1_RUN_ID)
+    shared_rows = shared_ledger.completed_calls(shared_l1_run_id)
     shared_summary = dict(
-        run_id=SHARED_L1_RUN_ID, store=str(shared_store_root), arm=SHARED_L1_ARM,
+        run_id=shared_l1_run_id, store=str(shared_store_root), arm=SHARED_L1_ARM,
         model=shared_ctx['producer'].model,
         repair_model=shared_ctx['repair_producer'].model,
         ledger_calls=shared_rows,
@@ -5109,12 +5398,13 @@ def run_experiment(*, environ=None, transport=None, store_root=None, config_path
 
     paired = []
     for task in task_list:
+        frozen_meta = frozen_metadata.get(task['id']) or {}
         row = dict(task_id=task['id'], function=task['function'], path=task['path'],
                    probe=bool(task.get('probe')), cp_match_kind=task.get('cp_match_kind'),
                    specified=bool(task.get('specified', True)),
                    missing_facts=list(task.get('missing_facts') or []),
-                   frozen_projection_digest=(digest(frozen_projections[task['id']])
-                                             if task['id'] in frozen_projections else None),
+                   frozen_projection_digest=frozen_meta.get('projection_digest'),
+                   model_projection_digest=frozen_meta.get('model_projection_digest'),
                    groups={}, conversion=None, missing_fact_handling={},
                    source_provenance=copy.deepcopy(task.get('source_provenance') or {}),
                    training_eligible=False)
@@ -5307,6 +5597,27 @@ def _cell(value, limit=160):
 
 def render_report(summary, *, date='2026-12-22'):
     """Render the N/D/T experiment report (preflight draft or final)."""
+    if summary.get('view') == layered.LIGHTWEIGHT_VIEW:
+        if summary.get('status') == 'PREFLIGHT':
+            return '# 轻量 N/D/T preflight\n\n请使用 write_preflight_report 生成冻结预算。\n'
+        lines = ['# 轻量 N/D/T 实验记录', '', '## 结论', '',
+                 f"- 状态：`{summary.get('status')}`；停止原因：`{summary.get('stop_reason')}`",
+                 f"- run_ids：`{summary.get('run_ids')}`；共享 L1：`{summary.get('shared_l1_run_id')}`",
+                 f"- 任务版本：`{summary.get('task_version')}`；Store：`{summary.get('store_root')}`",
+                 f"- view：`{summary.get('view')}`；routing_mode：`{summary.get('routing_mode')}`；"
+                 f"retrieval_policy：`{summary.get('retrieval_policy')}`",
+                 f"- 付费修复：`{(summary.get('models') or {}).get('repair')}`；training_eligible：`false`",
+                 '', '## 逐题结果', '', '| 任务 | 组 | 状态 | L2 | L3 |',
+                 '|---|---|---|---|---|']
+        for row in summary.get('task_results') or []:
+            lines.append('| `{}` | {} | {} | {} | {} |'.format(
+                row.get('task_id'), row.get('group'), row.get('state'),
+                (row.get('l2') or {}).get('kind'), (row.get('l3') or {}).get('status')))
+        lines += ['', '## 预算与追溯', '',
+                  '实际调用、共享 L1、冻结投影、F 视图关联与逐题验证见独立 Store 的 raw/ledger 记录。',
+                  f"- 实际预算：`{summary.get('actual_budget')}`",
+                  '正式训练导出保持关闭；本报告不赋予训练资格。', '']
+        return '\n'.join(lines)
     lines = []
     lines.append('# L2 N/D/T 三组六题真实实验（df-l2-ndt-experiment，2026-12-22）')
     lines.append('')
@@ -5841,7 +6152,38 @@ def render_report(summary, *, date='2026-12-22'):
 def write_preflight_report(summary, *, path=None):
     target = Path(path) if path is not None else DEFAULT_REPORT_PATH
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(render_report(dict(summary, status='PREFLIGHT')), encoding='utf-8')
+    if summary.get('view') == layered.LIGHTWEIGHT_VIEW:
+        budget = summary['precomputed_budget']
+        caps = budget['token_caps']
+        lines = [
+            '# 轻量 N/D/T 实验入口 preflight', '',
+            '## 结论', '',
+            '零真实 API 调用；仅冻结任务、视图、路由、检索、请求预算与独立路径。'
+            ' 这不是模型实验结果。', '',
+            f"- run_id：`{summary['run_ids']}`；共享 L1：`{summary['shared_l1_run_id']}`",
+            f"- Store：`{summary['store_root']}`；报告：`{target}`",
+            f"- 任务版本：`{summary['task_version']}`；任务：`{summary['task_ids']}`",
+            f"- view：`{summary['view']}`；routing_mode：`{summary['routing_mode']}`；"
+            f"retrieval_policy：`{summary['retrieval_policy']}`",
+            f"- 学校模型：`{summary['models']['school']}`；付费修复："
+            f"`{summary['models']['repair']}`；training_eligible：`false`",
+            f"- HTTP 硬上限：`{budget['total_http_hard_limit']}`；"
+            f"首过计划：`{budget['first_pass_total']}`；"
+            f"Token 全局上限：`{caps['global_cap']}`",
+            '', '## 逐臂预算', '',
+            '| 臂 | HTTP 上限 | Token 上限 |', '|---|---:|---:|',
+        ]
+        for arm in (SHARED_L1_ARM,) + GROUPS:
+            token_cap = caps['shared_l1'] if arm == SHARED_L1_ARM else caps['groups'][arm]
+            lines.append(f"| {arm} | {budget['arm_http_limits'][arm]} | {token_cap} |")
+        lines += ['', '## 验收边界', '',
+                  '提示词与 Schema 由同一实验配置生成；正式请求仍在每次发送前按实际渲染文本预留 Token。',
+                  'N 为自然语言对照；D/T 使用 lw/0.1 紧凑 BCS/Plan 与 L3 局部交接。',
+                  '未执行真实模型调用，未生成正式训练导出。', '']
+        content = '\n'.join(lines)
+    else:
+        content = render_report(dict(summary, status='PREFLIGHT'))
+    target.write_text(content, encoding='utf-8')
     return target
 
 
@@ -5862,16 +6204,28 @@ def main(argv=None):
     parser.add_argument('--min-interval', type=float, default=DEFAULT_MIN_INTERVAL_SECONDS)
     parser.add_argument('--timeout', type=float, default=DEFAULT_TIMEOUT_SECONDS)
     parser.add_argument('--no-review', action='store_true')
+    parser.add_argument('--view', choices=sorted(layered.SUPPORTED_VIEWS), default='legacy')
+    parser.add_argument('--routing-mode', choices=['legacy', 'evidence'], default='legacy')
+    parser.add_argument('--retrieval-policy', choices=['legacy', 'core_v1'], default=RETRIEVAL_POLICY)
+    parser.add_argument('--run-id')
+    parser.add_argument('--shared-l1-run-id')
+    parser.add_argument('--task-version')
+    parser.add_argument('--disable-paid-repair', action='store_true')
     args = parser.parse_args(argv)
     summary = run_experiment(
-        store_root=args.store_root or DEFAULT_STORE_ROOT,
+        store_root=args.store_root,
         total_call_limit=args.total_call_limit,
         max_output_tokens=args.max_output_tokens,
         min_interval_seconds=args.min_interval,
         timeout_seconds=args.timeout,
         preflight_only=args.preflight,
         review_enabled=not args.no_review,
-        report_path=args.report_path if args.report_path is not None else DEFAULT_REPORT_PATH,
+        report_path=args.report_path if args.report_path is not None else (
+            DEFAULT_REPORT_PATH if args.view == 'legacy' else None),
+        view=args.view, routing_mode=args.routing_mode,
+        retrieval_policy=args.retrieval_policy, run_id=args.run_id,
+        shared_l1_run_id=args.shared_l1_run_id, task_version=args.task_version,
+        allow_paid_repair=(False if args.disable_paid_repair else None),
     )
     print(canonical({
         'status': summary.get('status'),
