@@ -18,6 +18,7 @@ from jsonschema import Draft202012Validator
 from behavior_proto.primitive import CATALOG
 from data_factory import l2_behavior_plan as bp
 from data_factory import layered_harness as layered
+from data_factory import lightweight as lw
 from data_factory.common.schema import digest
 from data_factory.common.storage import Store
 from data_factory.contamination import ExclusionTable
@@ -1208,6 +1209,187 @@ class BehaviorFamilySidecarTests(unittest.TestCase):
             attach_candidate_sidecar(self.store, outcome['candidate_id'],
                                      dict(sidecar, primitive_id='other.capability'))
         self.assertEqual(self.store.records('primitive_promotions'), [])
+
+
+class LightweightPlanV2Tests(unittest.TestCase):
+    """Compact Plan v2 acceptance added by the lw/0.1 C work order."""
+
+    def _projection(self, *, candidates=None):
+        snapshot = {'scope': 'projectA', 'profile': 'py312r3'}
+        bcs = lw.project_bcs(_l1_message(), snapshot)
+        if candidates is None:
+            candidates = {
+                'p1': {
+                    'id': 'demo.clean', 'revision': 1,
+                    'candidate_class': 'formal_candidate',
+                    'permission': {
+                        'formal_candidate': True, 'reference_only': False,
+                        'plan_reference_allowed': True, 'binding_authorized': False,
+                        'executable': False, 'mutually_exclusive': True,
+                    },
+                    'binding_authorized': False, 'executable': False,
+                },
+            }
+        return {
+            'node_id': NODE, 'bcs': bcs,
+            'symbol_scope': layered.external_symbol_scope(
+                ['fn:demo/sym:items', 'fn:demo/sym:target'], evidence='task_signature'),
+            'candidates': candidates,
+        }
+
+    def _plan(self, steps, return_ref=None):
+        return {
+            'kind': lw.PLAN_KIND,
+            'steps': copy.deepcopy(steps),
+            'return': return_ref or steps[-1]['out'],
+        }
+
+    def test_single_block_contiguous_segment_is_accepted(self):
+        projection = self._projection()
+        plan = self._plan([{
+            'in': ['items', 'target'], 'do': 'remove target preserving order',
+            'out': 'result', 'checks': ['c2', 'c3', 'c4'],
+        }])
+        self.assertEqual(layered.validate_role_output(
+            'L2', plan, projection=projection, view='lw/0.1'), plan)
+        expanded = lw.expand_plan(plan, projection)
+        self.assertEqual(expanded['kind'], lw.PLAN_KIND)
+        self.assertEqual(expanded['steps'][0]['id'], 's1')
+        self.assertEqual(expanded['steps'][0]['kind'], 'implementation_obligation')
+        self.assertEqual(expanded['steps'][0]['verification_obligations'],
+                         ['target removed', 'order preserved', 'preserve order'])
+        self.assertIs(expanded['training_eligible'], False)
+        self.assertIs(expanded['formal_pass'], False)
+
+    def test_same_name_output_is_rejected_without_renaming(self):
+        projection = self._projection()
+        plan = self._plan([
+            {'in': ['items'], 'do': 'first block', 'out': 'result',
+             'checks': ['c2', 'c3', 'c4']},
+            {'in': ['items'], 'do': 'second block', 'out': 'result',
+             'checks': ['c2', 'c3', 'c4']},
+        ])
+        with self.assertRaises(lw.LightweightError) as caught:
+            lw.validate_links(plan, projection)
+        self.assertEqual(caught.exception.code, 'LIGHTWEIGHT_DUPLICATE_OUT')
+        # No silent renaming happened in the caller's object.
+        self.assertEqual([step['out'] for step in plan['steps']],
+                         ['result', 'result'])
+
+    def test_undefined_fallback_is_rejected(self):
+        projection = self._projection()
+        undefined_when = self._plan([
+            {'in': ['items'], 'do': 'compute flag', 'out': 'flag',
+             'checks': ['c2', 'c3', 'c4']},
+            {'in': ['items'], 'do': 'finish', 'out': 'result',
+             'checks': ['c2', 'c3', 'c4'], 'when': 'missing', 'otherwise': 'items'},
+        ])
+        with self.assertRaises(lw.LightweightError) as caught:
+            lw.validate_links(undefined_when, projection)
+        self.assertEqual(caught.exception.code, 'LIGHTWEIGHT_WHEN_UNDEFINED')
+        undefined_otherwise = self._plan([
+            {'in': ['items'], 'do': 'compute flag', 'out': 'flag',
+             'checks': ['c2', 'c3', 'c4']},
+            {'in': ['items'], 'do': 'finish', 'out': 'result',
+             'checks': ['c2', 'c3', 'c4'], 'when': 'flag', 'otherwise': 'missing'},
+        ])
+        with self.assertRaises(lw.LightweightError) as caught:
+            lw.validate_links(undefined_otherwise, projection)
+        self.assertEqual(caught.exception.code, 'LIGHTWEIGHT_OTHERWISE_UNDEFINED')
+
+    def test_no_suggestion_local_obligation_needs_no_fabricated_proposal(self):
+        projection = self._projection(candidates={})
+        plan = self._plan([{
+            'in': ['items', 'target'], 'do': 'remove target preserving order',
+            'out': 'result', 'checks': ['c2', 'c3', 'c4'],
+        }])
+        self.assertEqual(lw.validate_links(plan, projection), None)
+        expanded = lw.expand_plan(plan, projection)
+        self.assertIs(expanded['lossless_v1'], False)
+        self.assertIsNone(expanded['legacy_v1'])
+        self.assertIn('local_obligation_without_complete_proposal',
+                      expanded['non_lossless_reasons'])
+        self.assertNotIn('proposals', plan)
+
+    def test_forged_version_and_cross_view_switch_are_rejected(self):
+        projection = self._projection()
+        plan = self._plan([{
+            'in': ['items', 'target'], 'do': 'work',
+            'out': 'result', 'checks': ['c2', 'c3', 'c4'],
+        }])
+        self.assertEqual(layered.validate_role_output(
+            'L2', plan, projection=projection, view='lw/0.1'), plan)
+        forged_schema = dict(plan, schema_version='l2_behavior_plan_v1')
+        with self.assertRaises(ValueError):
+            layered.validate_role_output('L2', forged_schema,
+                                         projection=projection, view='lw/0.1')
+        forged_kind = dict(plan, kind='l2_behavior_plan')
+        with self.assertRaises(ValueError):
+            layered.validate_role_output('L2', forged_kind,
+                                         projection=projection, view='lw/0.1')
+        with self.assertRaises(ValueError):
+            layered.validate_role_output('L2', plan, view='legacy')
+        with self.assertRaises(bp.BehaviorPlanError):
+            bp.validate_behavior_plan(plan)
+        self.assertEqual(bp.plan_branch('lw/0.1')['properties']['kind'],
+                         {'const': 'l2_behavior_plan_v2'})
+        self.assertEqual(bp.plan_branch('legacy')['properties']['kind'],
+                         {'const': 'l2_behavior_plan'})
+        with self.assertRaises(ValueError):
+            bp.plan_branch('lw/9.9')
+
+    def test_conditional_write_conflict_is_rejected(self):
+        projection = self._projection()
+        conflict = self._plan([
+            {'in': ['items'], 'do': 'flag block', 'out': 'flag',
+             'checks': ['c2', 'c3', 'c4'], 'state': 's0'},
+            {'in': ['items'], 'do': 'result block', 'out': 'result',
+             'checks': ['c2', 'c3', 'c4'], 'state': 's0'},
+        ])
+        with self.assertRaises(lw.LightweightError) as caught:
+            lw.validate_links(conflict, projection)
+        self.assertEqual(caught.exception.code, 'LIGHTWEIGHT_STATE_WRITE_CONFLICT')
+
+    def test_compact_staging_accepts_only_complete_suggestions(self):
+        proposal = {
+            'kind': 'primitive_suggestion', 'name': 'demo_local',
+            'needed_function': 'Return the input unchanged',
+            'use_case': 'Completion fixture', 'inputs': [LIST_INT],
+            'output': LIST_INT, 'requires': [], 'ensures': ['target removed'],
+            'effects': [], 'applicability': 'fixture',
+            'gap_reason': 'No authorized primitive',
+            'possible_providers': ['L3 local implementation'],
+            'validation_plan': 'independent fixture test',
+            'related_task': NODE, 'related_failures': [],
+        }
+        projection = self._projection()
+        projection['proposals'] = [proposal]
+        plan = self._plan([{
+            'in': ['items', 'target'], 'do': 'remove target preserving order',
+            'out': 'result', 'checks': ['c2', 'c3', 'c4'], 'suggest': 'demo_local',
+        }])
+        with TemporaryDirectory() as directory:
+            store = Store(Path(directory) / 'store')
+            outcomes = bp.stage_plan_proposals(
+                store, plan, projection=projection, scope='lw-stage',
+                occurrence_id='occ-1', visible={'nodes': {NODE: {}}},
+                trajectory_id='traj-lw')
+            self.assertEqual(len(outcomes), 1)
+            outcome = outcomes[0]
+            self.assertEqual(outcome['schema_version'], lw.PLAN_KIND)
+            self.assertEqual(outcome['proposal_name'], 'demo_local')
+            self.assertIs(outcome['available_for_bind'], False)
+            self.assertIs(outcome['installed'], False)
+            self.assertIs(outcome['training_eligible'], False)
+            self.assertEqual(store.records('primitive_promotions'), [])
+            # A partial suggestion is never normalized or staged in lw/0.1.
+            partial = copy.deepcopy(proposal)
+            partial.pop('validation_plan')
+            projection2 = self._projection()
+            projection2['proposals'] = [partial]
+            self.assertEqual(bp.stage_plan_proposals(
+                store, plan, projection=projection2, scope='lw-stage',
+                occurrence_id='occ-2', visible={'nodes': {NODE: {}}}), [])
 
 
 if __name__ == '__main__':

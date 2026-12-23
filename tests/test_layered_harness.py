@@ -14,6 +14,8 @@ from jsonschema import Draft202012Validator
 from behavior_proto.primitive import CATALOG
 from data_factory import gap_compensation as gaps
 from data_factory import layered_harness as layered
+from data_factory import lightweight as lw
+from data_factory import l2_ndt_experiment as ndt
 from data_factory.common.schema import SchemaError, canonical, digest
 from data_factory.common.storage import Store
 from data_factory.teacher_schema import bir_body
@@ -1291,6 +1293,301 @@ class EvidenceRoutingHarnessTests(unittest.TestCase):
         self.assertEqual(layered.L0_TOOL_NAMES,
                          ('repo_overview', 'find_symbol', 'read_region',
                           'find_references', 'ask_user'))
+
+
+class LightweightHarnessTests(unittest.TestCase):
+    """lw/0.1 view selection, closed branches and unchanged legacy defaults."""
+
+    def setUp(self):
+        self.temp = TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.store = Store(Path(self.temp.name) / 'store')
+
+    def _l1(self):
+        return {
+            'kind': 'l1_formal_goal_contract', 'target': 'node-1',
+            'goal': {'statement': 'Return x'}, 'contract': {
+                'inputs': [{'name': 'x', 'type': {'builtin': 'int'}}],
+                'output': {'builtin': 'int'}, 'requires': [],
+                'ensures': [{'predicate': 'result equals x'}], 'effects': [],
+            }, 'holes': [],
+        }
+
+    def _candidate(self, permission=True, **changes):
+        value = {
+            'id': 'demo.clean', 'revision': 1,
+            'candidate_class': 'formal_candidate' if permission else 'reference_candidate',
+            'permission': {
+                'formal_candidate': bool(permission), 'reference_only': not permission,
+                'plan_reference_allowed': bool(permission), 'binding_authorized': False,
+                'executable': False, 'mutually_exclusive': True,
+            },
+            'binding_authorized': False, 'executable': False,
+        }
+        value.update(changes)
+        return value
+
+    def _l2_projection(self, **changes):
+        snapshot = {'scope': 'projectA', 'profile': 'py312r3'}
+        value = {
+            'node_id': 'node-1',
+            'bcs': lw.project_bcs(self._l1(), snapshot),
+            'symbol_scope': layered.external_symbol_scope([], evidence='task_signature'),
+            'candidates': {'p1': self._candidate()},
+        }
+        value.update(changes)
+        return value
+
+    def _plan(self, **changes):
+        value = {
+            'kind': lw.PLAN_KIND,
+            'steps': [{'in': ['x'], 'do': 'return x', 'out': 'result', 'checks': ['c1']}],
+            'return': 'result',
+        }
+        value.update(changes)
+        return value
+
+    def _l3_projection(self, *, base_hash=None, **changes):
+        value = {
+            'node_id': 'node-1', 'bcs': self._l2_projection()['bcs'],
+            'plan': self._plan(), 'symbol_scope': self._l2_projection()['symbol_scope'],
+            'candidates': self._l2_projection()['candidates'],
+            'path': 'src/demo.py', 'region': {'start_line': 1, 'end_line': 20},
+        }
+        if base_hash is not None:
+            value['base_hash'] = base_hash
+        value.update(changes)
+        return value
+
+    def test_lightweight_projection_and_output_branches_are_independent(self):
+        projection = self._l2_projection()
+        projection_schema = layered.role_projection_schema('L2', view='lw/0.1')
+        self.assertEqual(set(projection_schema['properties']),
+                         {'node_id', 'bcs', 'symbol_scope', 'candidates', 'feedback'})
+        self.assertEqual(set(projection_schema['required']),
+                         {'node_id', 'bcs', 'symbol_scope', 'candidates'})
+        self.assertEqual(layered.validate_role_projection('L2', projection, view='lw/0.1'),
+                         projection)
+
+        output = layered.role_output_schema('L2', projection=projection, view='lw/0.1')
+        kinds = [branch['properties']['kind'].get('const') for branch in output['oneOf']]
+        self.assertEqual(kinds, ['bir_body', 'l2_primitive_bind', 'l2_primitive_plan',
+                                 'l2_behavior_plan_v2', 'l2_need_context'])
+        # Strict BIR branch remains available and unchanged in the compact view.
+        bir = dict(kind='bir_body', candidate_id='c1', target='node-1', function='demo',
+                   body=[dict(op='return', value=dict(const=1))])
+        self.assertEqual(layered.validate_role_output('L2', bir, projection=projection,
+                                                      view='lw/0.1'), bir)
+        legacy = layered.role_output_schema('L2', projection=None, view='legacy')
+        legacy_kinds = [branch['properties']['kind'].get('const') for branch in legacy['oneOf']]
+        self.assertIn('l2_behavior_plan', legacy_kinds)
+        self.assertNotIn('l2_behavior_plan_v2', legacy_kinds)
+        # L0/L1 inputs and outputs are identical in both views.
+        for role in ('L0', 'L1'):
+            self.assertEqual(digest(layered.role_projection_schema(role, view='legacy')),
+                             digest(layered.role_projection_schema(role, view='lw/0.1')))
+            self.assertEqual(digest(layered.role_output_schema(role, view='legacy')),
+                             digest(layered.role_output_schema(role, view='lw/0.1')))
+
+    def test_runtime_selects_view_before_request_and_keeps_original_and_expanded_digests(self):
+        plan = self._plan()
+        producer = ScriptedDemoModel([plan])
+        runtime = layered.LayeredRuntime(producer, store=self.store, view='lw/0.1')
+        projection = self._l2_projection()
+        message = runtime.invoke('L2', projection, trajectory_id='lw-run',
+                                 invocation_id='lw-invoke')
+        request = producer.requests[0]
+        self.assertIn('轻量通道 lw/0.1', request['system_prompt'])
+        request_kinds = [branch['properties']['kind'].get('const')
+                         for branch in request['response_schema']['oneOf']]
+        self.assertIn('l2_behavior_plan_v2', request_kinds)
+        self.assertNotIn('l2_behavior_plan', request_kinds)
+        self.assertEqual(message['view'], 'lw/0.1')
+        summary = message['expanded_summary']
+        self.assertEqual(summary['original_digest'], digest(plan))
+        self.assertEqual(summary['view'], 'lw/0.1')
+        self.assertIs(summary['training_eligible'], False)
+        self.assertIs(summary['formal_pass'], False)
+        record = next(row for row in self.store.records('raw')
+                      if row.get('kind') == 'layered-role-trajectory'
+                      and row.get('invocation_id') == 'lw-invoke')
+        self.assertEqual(record['view'], 'lw/0.1')
+        self.assertEqual(record['original_digest'], digest(plan))
+        self.assertTrue(record['expanded_digest'])
+        self.assertIs(record['training_eligible'], False)
+        raw = self.store.read(record['raw_ref'])
+        self.assertEqual(raw, plan)
+        self.assertNotIn('lossless_v1', raw)
+        # Legacy runtime default remains byte-for-byte on the old channel.
+        legacy_producer = ScriptedDemoModel([{
+            'kind': 'l2_behavior_plan', 'schema_version': 'l2_behavior_plan_v1',
+            'target': 'node-1', 'goal_ref': 'L1:goal',
+            'steps': [{'id': 's1', 'kind': 'implementation_obligation',
+                       'proposal_ref': 'proposal:x', 'inputs': ['x'], 'output': 'r',
+                       'constraints': ['c'], 'allowed_effects': [],
+                       'verification_obligations': ['v']}],
+            'proposals': [{'kind': 'primitive_suggestion', 'name': 'x',
+                           'needed_function': 'x', 'inputs': [{'unknown': True}],
+                           'output': {'unknown': True}, 'requires': [], 'ensures': ['v'],
+                           'effects': [], 'related_task': 'node-1'}],
+            'return': 'r',
+        }])
+        legacy_runtime = layered.LayeredRuntime(legacy_producer, store=self.store)
+        legacy_runtime.invoke('L2', dict(
+            node_id='node-1', task='legacy task',
+            bcs={'function': 'demo', 'symbols': ['fn:demo/sym:x']}, primitives=[]),
+            trajectory_id='legacy-run', invocation_id='legacy-invoke')
+        legacy_request = legacy_producer.requests[0]
+        self.assertEqual(legacy_runtime.view, 'legacy')
+        self.assertNotIn('轻量通道 lw/0.1', legacy_request['system_prompt'])
+        legacy_kinds = [branch['properties']['kind'].get('const')
+                        for branch in legacy_request['response_schema']['oneOf']]
+        self.assertIn('l2_behavior_plan', legacy_kinds)
+        self.assertNotIn('l2_behavior_plan_v2', legacy_kinds)
+
+    def test_wrong_version_echo_drift_and_unauthorized_fields_are_rejected(self):
+        projection = self._l2_projection()
+        v2 = self._plan()
+        v1 = {
+            'kind': 'l2_behavior_plan', 'schema_version': 'l2_behavior_plan_v1',
+            'target': 'node-1', 'goal_ref': 'L1:goal',
+            'steps': [{'id': 's1', 'kind': 'implementation_obligation',
+                       'proposal_ref': 'proposal:x', 'inputs': ['x'], 'output': 'r',
+                       'constraints': ['c'], 'allowed_effects': [],
+                       'verification_obligations': ['v']}],
+            'proposals': [{'kind': 'primitive_suggestion', 'name': 'x',
+                           'needed_function': 'x', 'inputs': [{'unknown': True}],
+                           'output': {'unknown': True}, 'requires': [], 'ensures': ['v'],
+                           'effects': [], 'related_task': 'node-1'}], 'return': 'r',
+        }
+        with self.assertRaises(ValueError):
+            layered.validate_role_output('L2', v1, projection=projection, view='lw/0.1')
+        with self.assertRaises(ValueError):
+            layered.validate_role_output('L2', v2, view='legacy')
+        # Echo drift is rejected, not silently rewritten, in the compact view.
+        l3 = self._l3_projection()
+        l3_edit = dict(kind='l3_local_edit', target='wrong-node', path='src/demo.py',
+                       mode='patch', start_line=1, end_line=1, original='x',
+                       replacement='y')
+        with self.assertRaises(layered.LayeredSchemaError) as caught:
+            layered.fill_role_context_defaults('L3', l3_edit, l3, view='lw/0.1')
+        self.assertEqual(caught.exception.code, 'LAYERED_ECHO_CONFLICT')
+        gap = dict(kind='l2_need_context', target='wrong-node', status='NEED_CONTEXT',
+                   gap={'category': 'CONTRACT', 'description': 'need'})
+        with self.assertRaises(layered.LayeredSchemaError):
+            layered.fill_role_context_defaults('L2', gap, projection, view='lw/0.1')
+        # Missing echo fields are still filled deterministically.
+        missing_target = copy.deepcopy(l3_edit)
+        del missing_target['target']
+        filled, fills = layered.fill_role_context_defaults(
+            'L3', missing_target, l3, view='lw/0.1')
+        self.assertEqual(filled['target'], 'node-1')
+        self.assertTrue(any(row['field'] == '$.target' for row in fills))
+        # Unauthorized legacy/extra fields are rejected by closed lw schemas.
+        for bad_projection in (
+                dict(projection, task='legacy-only'),
+                dict(projection, primitives=[]),
+                dict(projection, upstream={'from_role': 'L1', 'message': self._l1()}),
+                dict(projection, candidates={'p1': dict(self._candidate(), extra=True)})):
+            with self.subTest(keys=sorted(bad_projection)):
+                with self.assertRaises(ValueError):
+                    layered.validate_role_projection('L2', bad_projection, view='lw/0.1')
+        with_extra = dict(v2, target='node-1')
+        with self.assertRaises(ValueError):
+            layered.validate_role_output('L2', with_extra, projection=projection, view='lw/0.1')
+
+    def test_l3_patch_and_fim_boundaries_and_original_anchors_remain(self):
+        l3_projection = self._l3_projection()
+        schema = layered.role_output_schema('L3', projection=l3_projection, view='lw/0.1')
+        kinds = [branch['properties']['kind'].get('const') for branch in schema['oneOf']]
+        self.assertEqual(kinds, ['l3_local_edit', 'l3_local_edit', 'l3_need_context'])
+        for branch in schema['oneOf'][:2]:
+            self.assertIn('plan_fidelity', branch['properties'])
+            self.assertIn('base_hash', branch['properties'])
+        patch = dict(kind='l3_local_edit', target='node-1', path='src/demo.py',
+                     mode='patch', start_line=3, end_line=3, original='    return x',
+                     replacement='    return x + 1')
+        fim = dict(kind='l3_local_edit', target='node-1', path='src/demo.py',
+                   mode='fim', start_line=3, end_line=3, prefix='    return ',
+                   suffix='', replacement='x + 1')
+        # FIM suffix schema requires nonempty suffix, matching legacy boundary.
+        with self.assertRaises(ValueError):
+            layered.validate_role_output('L3', fim, projection=l3_projection, view='lw/0.1')
+        fim['suffix'] = '  # note'
+        self.assertEqual(layered.validate_role_output('L3', patch, projection=l3_projection,
+                                                      view='lw/0.1'), patch)
+        self.assertEqual(layered.validate_role_output('L3', fim, projection=l3_projection,
+                                                      view='lw/0.1'), fim)
+        out_of_region = dict(patch, start_line=21, end_line=21)
+        with self.assertRaises(ValueError):
+            layered.validate_role_output('L3', out_of_region, projection=l3_projection,
+                                         view='lw/0.1')
+        wrong_path = dict(patch, path='src/other.py')
+        with self.assertRaises(ValueError):
+            layered.validate_role_output('L3', wrong_path, projection=l3_projection,
+                                         view='lw/0.1')
+        # The existing atomic verifier still enforces exact original/FIM anchors.
+        source = 'def demo(x):\n    return x  # note\n'
+        snapshot = layered.L3PatchSnapshot({'src/demo.py': source})
+        exact = dict(patch, start_line=2, end_line=2, original='    return x  # note',
+                     replacement='    return x + 1  # note', base_hash=snapshot.base_hash)
+        runner = layered.FixtureTestRunner({'ok': lambda root, context: True})
+        verification = layered.L3PatchVerifier(snapshot).verify(
+            exact, projection=l3_projection, test_runner=runner, view='lw/0.1')
+        self.assertEqual(verification['status'], 'PASS')
+        self.assertIs(verification['training_eligible'], False)
+        mismatch = dict(exact, original='    return x')
+        rejected = layered.L3PatchVerifier(snapshot).verify(
+            mismatch, projection=l3_projection, test_runner=runner, view='lw/0.1')
+        self.assertEqual(rejected['error_code'], 'ORIGINAL_MISMATCH')
+        # FIM anchor mismatch is also not normalized away.
+        fim_exact = dict(kind='l3_local_edit', target='node-1', path='src/demo.py',
+                         mode='fim', start_line=2, end_line=2, prefix='    return ',
+                         suffix='  # note', replacement='x + 1', base_hash=snapshot.base_hash)
+        self.assertEqual(layered.L3PatchVerifier(snapshot).verify(
+            fim_exact, projection=l3_projection, test_runner=runner,
+            view='lw/0.1')['status'], 'PASS')
+        fim_bad = dict(fim_exact, prefix='    return  ')
+        self.assertEqual(layered.L3PatchVerifier(snapshot).verify(
+            fim_bad, projection=l3_projection, test_runner=runner,
+            view='lw/0.1')['error_code'], 'FIM_CONTEXT_MISMATCH')
+
+    def test_versioned_prompts_keep_legacy_digests_and_do_not_leak_answers(self):
+        expected_legacy = {
+            'L0': '736265665eba6814ad85c45488903b6eb31b1a0e2d765300a9d156e5b8912a50',
+            'L1': '2b6a1552fec997975a601c89e100ddc6e356e2e0015b4f4cd6843e08b70c92b3',
+            'L2': '8ec3f895e7b9716ae281961224887c747654a79691b91a83bc8534ef13cc0ed4',
+            'L3': '28f28eeee30e5a820c9bb0889e634af8d08da71d0ec94907fb384e812309e320',
+        }
+        for role in layered.ROLE_IDS:
+            legacy = layered.load_role_template(role, view='legacy')
+            compact = layered.load_role_template(role, view='lw/0.1')
+            self.assertEqual(digest(legacy), expected_legacy[role])
+            self.assertNotIn('轻量通道 lw/0.1', legacy)
+            self.assertIn('轻量通道 lw/0.1', compact)
+            self.assertNotIn('lightweight.py', compact)
+            self.assertEqual(compact.count('response_schema'), legacy.count('response_schema'))
+            self.assertNotIn('"$schema"', compact)
+            self.assertNotIn('hidden_cases', compact)
+            self.assertNotIn('expected_return', compact)
+        with self.assertRaises(ValueError):
+            layered.load_role_template('L2', view='lw/0.2')
+        # NDT prompt helpers select the same version explicitly and keep legacy digests.
+        legacy_hashes = {
+            'n_l2_prompt': '5d649ea87fd12b32f30a0ec158505bbf45f0f964c56cfe359aae3becf3afc163',
+            'd_l2_prompt': '0de784dfebd5782c42eb74dfff3bbe10158c726a3b98c1deeabf325be0639b7f',
+            't_conversion_prompt': '95d61f2a40d77e7f7281734a68c4ba9a3188e2ac6cbffebaf9f4d6feb241d42f',
+            'l3_ndt_prompt': '79e01fcc8fe31b883f419f47c7bc3e63577741ce2c64142d8f00c568ed71bb76',
+        }
+        for name, expected in legacy_hashes.items():
+            fn = getattr(ndt, name)
+            self.assertEqual(digest(fn()), expected)
+            self.assertNotIn('轻量通道 lw/0.1', fn())
+            selected = fn(view='lw/0.1')
+            self.assertIn('轻量通道 lw/0.1', selected)
+            self.assertIn('轻量通道 lw/0.1', fn(layered.load_role_template(
+                'L3' if name == 'l3_ndt_prompt' else 'L2', view='lw/0.1')))
+        self.assertIn('不得自行补写', ndt.t_conversion_prompt(view='lw/0.1'))
 
 
 if __name__ == '__main__':

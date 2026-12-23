@@ -40,6 +40,7 @@ from .common.feedback import failure
 from .common.schema import ROOT, SchemaError, canonical, digest, parse
 from .common.storage import Store, safe
 from .teacher_schema import bir_body, core_defs
+from . import lightweight as lw
 from .l2_behavior_plan import (
     BEHAVIOR_PLAN_KIND,
     behavior_plan_branch,
@@ -76,6 +77,9 @@ from .trace_ledger import (
 )
 
 LAYERED_VERSION = 'layered-demo-harness-0.1'
+LEGACY_VIEW = 'legacy'
+LIGHTWEIGHT_VIEW = lw.LIGHTWEIGHT_VIEW
+SUPPORTED_VIEWS = (LEGACY_VIEW, LIGHTWEIGHT_VIEW)
 ROLE_IDS = ('L0', 'L1', 'L2', 'L3')
 L0_TOOL_NAMES = ('repo_overview', 'find_symbol', 'read_region', 'find_references', 'ask_user')
 DEFAULT_TEMPLATE_DIR = ROOT / 'prompts' / 'layered_harness'
@@ -159,6 +163,15 @@ class LayeredSchemaError(ValueError):
 
 class LayeredAdaptationError(ValueError):
     """Mechanical format adaptation failed; no semantic guess is attempted."""
+
+
+def normalize_view(view=None):
+    """Select an explicit wire view; never guess from parse failure."""
+    if view is None:
+        return LEGACY_VIEW
+    if not isinstance(view, str) or view not in SUPPORTED_VIEWS:
+        raise ValueError('unknown layered harness view: ' + str(view))
+    return view
 
 
 def resolve_limits(limits=None):
@@ -307,28 +320,48 @@ def _set_echo_field(container, key, value, field, fills, *, replace_conflict=Tru
     return True
 
 
-def fill_role_context_defaults(role_id, value, projection=None, limits=None):
+def fill_role_context_defaults(role_id, value, projection=None, limits=None,
+                               view='legacy'):
     """Fill deterministic, context-owned echo fields before validation.
 
     Returns ``(filled_value, fills)``.  Semantic choices are never repaired.
+    In legacy mode existing replacement behaviour is retained byte-for-byte; in
+    lw/0.1 mode only missing deterministic echo fields are filled and any
+    conflicting echo is rejected instead of silently rewritten.
     """
+    view = normalize_view(view)
     projection = projection if isinstance(projection, Mapping) else {}
     if not isinstance(value, Mapping):
         return copy.deepcopy(value), []
     kind = value.get('kind')
     if role_id == 'L2' and kind == BEHAVIOR_PLAN_KIND:
+        if view != LEGACY_VIEW:
+            # A v1 plan under lw/0.1 is a version switch; do not fill or repair it.
+            return copy.deepcopy(dict(value)), []
         return fill_behavior_plan_context(value, projection=projection, limits=limits)
     filled = copy.deepcopy(dict(value))
     fills = []
     node_id = (projection.get('node_id')
                if isinstance(projection.get('node_id'), str) else None)
+
+    def echo(container, key, expected, field):
+        present = key in container
+        current = container.get(key)
+        if present and current == expected:
+            return
+        if present and view == LIGHTWEIGHT_VIEW:
+            raise LayeredSchemaError(
+                role_id, 'echo field conflicts with projection: ' + key,
+                code='LAYERED_ECHO_CONFLICT', field=field,
+                expected=expected, actual=current)
+        _set_echo_field(container, key, expected, field, fills,
+                        replace_conflict=True)
+
     if role_id in ('L2', 'L3') and node_id and kind in {
             'l2_natural_plan', 'l2_need_context', 'l3_local_edit', 'l3_need_context'}:
-        _set_echo_field(filled, 'target', node_id, '$.target', fills,
-                        replace_conflict=True)
+        echo(filled, 'target', node_id, '$.target')
     if role_id == 'L2' and kind == 'l2_natural_plan':
-        _set_echo_field(filled, 'schema_version', 'l2_natural_plan_v1',
-                        '$.schema_version', fills, replace_conflict=True)
+        echo(filled, 'schema_version', 'l2_natural_plan_v1', '$.schema_version')
     if role_id == 'L3' and kind == 'l3_local_edit':
         path = projection.get('path') if isinstance(projection.get('path'), str) else None
         base_hash = (projection.get('base_hash')
@@ -339,13 +372,10 @@ def fill_role_context_defaults(role_id, value, projection=None, limits=None):
             if isinstance(boundary, Mapping) and isinstance(boundary.get('base_hash'), str):
                 base_hash = boundary['base_hash']
         if path:
-            _set_echo_field(filled, 'path', path, '$.path', fills,
-                            replace_conflict=True)
+            echo(filled, 'path', path, '$.path')
         if base_hash:
-            _set_echo_field(filled, 'base_hash', base_hash, '$.base_hash', fills,
-                            replace_conflict=True)
+            echo(filled, 'base_hash', base_hash, '$.base_hash')
     return filled, fills
-
 
 def _context_fill_summary(fills):
     if not fills:
@@ -522,7 +552,89 @@ def _gap_message_schema(role_id, target_schema, limits):
     }, ['kind', 'target', 'status', 'gap'])
 
 
-def _l2_output_schema(projection=None, limits=None):
+def _lightweight_candidate_ids(projection):
+    if not isinstance(projection, Mapping):
+        return None
+    candidates = projection.get('candidates')
+    if not isinstance(candidates, Mapping):
+        return None
+    ids = []
+    for row in candidates.values():
+        if not isinstance(row, Mapping):
+            continue
+        permission = lw._permission_for(row)
+        if permission is None:
+            continue
+        if (permission['formal_candidate'] and not permission['reference_only']
+                and permission['plan_reference_allowed'] and not permission['conflict']):
+            identifier = row.get('id')
+            if isinstance(identifier, str) and identifier and identifier not in ids:
+                ids.append(identifier)
+    return ids
+
+
+def _l2_lightweight_output_schema(projection=None, limits=None):
+    limits = resolve_limits(limits)
+    has_projection = isinstance(projection, Mapping)
+    projection = projection if has_projection else {}
+    node_id = (projection.get('node_id')
+               if isinstance(projection.get('node_id'), str) and projection.get('node_id') else None)
+    symbol_scope = projection.get('symbol_scope') if isinstance(projection.get('symbol_scope'), Mapping) else None
+    bcs = projection.get('bcs') if isinstance(projection.get('bcs'), Mapping) else None
+    symbols = None
+    if symbol_scope is not None:
+        symbols = [row.get('id') for row in (symbol_scope.get('external') or [])
+                   if isinstance(row, Mapping) and isinstance(row.get('id'), str)]
+    elif bcs is not None and isinstance(bcs.get('inputs'), Mapping):
+        symbols = list(bcs['inputs'].keys())
+
+    bir = bir_body(symbols)
+    defs = bir.pop('$defs')
+    primitive_ids = _lightweight_candidate_ids(projection)
+    plan, workspace_defs = _workspace_plan_schema(primitive_ids)
+    for key, value in workspace_defs.items():
+        if key in defs and defs[key] != value:
+            raise RuntimeError('incompatible frozen schema definition: ' + key)
+        defs[key] = value
+    for key, value in lw.schema_defs(limits).items():
+        if key in defs and defs[key] != value:
+            raise RuntimeError('incompatible lightweight schema definition: ' + key)
+        defs[key] = value
+    profile_type = core_defs()['profile_type']
+    if 'profile_type' in defs and defs['profile_type'] != profile_type:
+        raise RuntimeError('incompatible frozen schema definition: profile_type')
+    defs.setdefault('profile_type', profile_type)
+
+    if node_id is not None:
+        bir['properties']['target'] = {'const': node_id}
+    if bcs is not None and isinstance(bcs.get('goal'), str) and bcs.get('goal'):
+        # Compact BCS carries the goal; no BIR function is inferred from it.
+        pass
+    target_schema = {'const': node_id} if node_id is not None else _target()
+    primitive_schema = ({'type': 'string', 'enum': sorted(set(primitive_ids))}
+                        if primitive_ids is not None
+                        else {'type': 'string', 'minLength': 1, 'maxLength': 256})
+    bind = _obj({
+        'kind': {'const': 'l2_primitive_bind'},
+        'target': copy.deepcopy(target_schema),
+        'primitive': copy.deepcopy(primitive_schema),
+    }, ['kind', 'target', 'primitive'])
+    plan_message = _obj({
+        'kind': {'const': 'l2_primitive_plan'},
+        'candidate_id': _identifier(),
+        'target': copy.deepcopy(target_schema),
+        'plan': plan,
+    }, ['kind', 'candidate_id', 'target', 'plan'])
+    compact_plan = lw.plan_branch(limits=limits)
+    gap_message = _gap_message_schema('L2', target_schema, limits)
+    return _schema_document({'oneOf': [bir, bind, plan_message, compact_plan, gap_message],
+                             '$defs': defs})
+
+
+def _l2_output_schema(projection=None, limits=None, view='legacy'):
+    view = normalize_view(view)
+    if view == LIGHTWEIGHT_VIEW:
+        return _l2_lightweight_output_schema(projection, limits)
     limits = resolve_limits(limits)
     has_projection = isinstance(projection, dict)
     projection = projection if has_projection else {}
@@ -576,7 +688,8 @@ def _l2_output_schema(projection=None, limits=None):
                              '$defs': defs})
 
 
-def _l3_output_schema(projection=None, limits=None):
+def _l3_output_schema(projection=None, limits=None, view='legacy'):
+    view = normalize_view(view)
     limits = resolve_limits(limits)
     projection = projection if isinstance(projection, dict) else {}
     node_id = projection.get('node_id') if isinstance(projection.get('node_id'), str) and projection.get('node_id') else None
@@ -611,7 +724,10 @@ def _l3_output_schema(projection=None, limits=None):
     patch_required = ['kind', 'target', 'path', 'mode', 'start_line', 'end_line', 'original', 'replacement']
     fim_required = ['kind', 'target', 'path', 'mode', 'start_line', 'end_line', 'prefix', 'suffix', 'replacement']
     plan_handoff = projection.get('plan_handoff')
-    if isinstance(plan_handoff, dict) and plan_handoff.get('require_fidelity') is True:
+    require_fidelity = (isinstance(plan_handoff, dict) and plan_handoff.get('require_fidelity') is True)
+    if view == LIGHTWEIGHT_VIEW:
+        require_fidelity = require_fidelity or projection.get('require_fidelity') is True
+    if require_fidelity:
         patch_required.append('plan_fidelity')
         fim_required.append('plan_fidelity')
     if base_hash is not None:
@@ -624,7 +740,6 @@ def _l3_output_schema(projection=None, limits=None):
                fim_required)
     gap_message = _gap_message_schema('L3', target_schema, limits)
     return _schema_document({'oneOf': [patch, fim, gap_message]})
-
 
 def _upstream_schema(source_role, limits):
     roles = (source_role,) if isinstance(source_role, str) else tuple(source_role)
@@ -876,8 +991,63 @@ def signature_parameters(signature):
     return [argument.arg for argument in function.args.args]
 
 
-def _projection_schema(role_id, limits):
+def _lightweight_candidates_schema(limits):
+    candidate = _primitive_candidate_schema(limits)
+    # Reuse the exact restricted field set from the retrieval projection, but
+    # only id is structurally mandatory; absent optional fields stay absent.
+    candidate['required'] = ['id']
+    return {
+        'type': 'object',
+        'propertyNames': lw.id_schema(),
+        'additionalProperties': candidate,
+        'maxProperties': min(64, limits['max_array_items']),
+    }
+
+
+def _lightweight_region_schema():
+    return _obj({
+        'start_line': {'type': 'integer', 'minimum': 1},
+        'end_line': {'type': 'integer', 'minimum': 1},
+    }, ['start_line', 'end_line'])
+
+
+def _projection_schema(role_id, limits, view='legacy'):
     limits = resolve_limits(limits)
+    view = normalize_view(view)
+    # L0/L1 input shapes are unchanged in both views.
+    if view == LIGHTWEIGHT_VIEW and role_id in ('L0', 'L1'):
+        view = LEGACY_VIEW
+    if view == LIGHTWEIGHT_VIEW and role_id == 'L2':
+        return _schema_document({
+            'type': 'object', 'additionalProperties': False,
+            'required': ['node_id', 'bcs', 'symbol_scope', 'candidates'],
+            'properties': {
+                'node_id': _target(),
+                'bcs': lw.bcs_branch(limits=limits),
+                'symbol_scope': _symbol_scope_schema(limits),
+                'candidates': _lightweight_candidates_schema(limits),
+                'feedback': _feedback_schema(limits),
+            },
+            '$defs': lw.schema_defs(limits),
+        })
+    if view == LIGHTWEIGHT_VIEW and role_id == 'L3':
+        return _schema_document({
+            'type': 'object', 'additionalProperties': False,
+            'required': ['node_id', 'bcs', 'plan'],
+            'properties': {
+                'node_id': _target(),
+                'bcs': lw.bcs_branch(limits=limits),
+                'plan': lw.plan_branch(limits=limits),
+                'symbol_scope': _symbol_scope_schema(limits),
+                'candidates': _lightweight_candidates_schema(limits),
+                'feedback': _feedback_schema(limits),
+                'path': _relpath(limits),
+                'region': _lightweight_region_schema(),
+                'base_hash': {'type': 'string', 'pattern': '^[a-f0-9]{64}$'},
+                'require_fidelity': {'type': 'boolean'},
+            },
+            '$defs': lw.schema_defs(limits),
+        })
     text = _text(limits)
     constraints = _arr(text, limits['max_array_items'])
     if role_id == 'L0':
@@ -948,32 +1118,33 @@ def _projection_schema(role_id, limits):
         })
     raise ValueError('unknown layered role: ' + str(role_id))
 
-
-def _role_output_schema(role_id, projection, limits):
+def _role_output_schema(role_id, projection, limits, view='legacy'):
+    view = normalize_view(view)
     if role_id == 'L0':
         return _l0_output_schema(limits)
     if role_id == 'L1':
         return _l1_output_schema(limits)
     if role_id == 'L2':
-        return _l2_output_schema(projection, limits)
+        return _l2_output_schema(projection, limits, view=view)
     if role_id == 'L3':
-        return _l3_output_schema(projection, limits)
+        return _l3_output_schema(projection, limits, view=view)
     raise ValueError('unknown layered role: ' + str(role_id))
 
 
-def role_output_schema(role_id, *, projection=None, limits=None):
+def role_output_schema(role_id, *, projection=None, limits=None, view='legacy'):
     """Return the narrow Draft 2020-12 schema for one role's structured output."""
     role_definition(role_id)
+    view = normalize_view(view)
     resolved = resolve_limits(limits)
     if projection is not None:
-        validate_role_projection(role_id, projection, limits=resolved)
-    return copy.deepcopy(_role_output_schema(role_id, projection, resolved))
+        validate_role_projection(role_id, projection, limits=resolved, view=view)
+    return copy.deepcopy(_role_output_schema(role_id, projection, resolved, view=view))
 
 
-def role_projection_schema(role_id, *, limits=None):
-    """Return the closed local-projection schema for one role."""
+def role_projection_schema(role_id, *, limits=None, view='legacy'):
+    """Return the closed local-projection schema for one role and view."""
     role_definition(role_id)
-    return copy.deepcopy(_projection_schema(role_id, resolve_limits(limits)))
+    return copy.deepcopy(_projection_schema(role_id, resolve_limits(limits), view=view))
 
 
 # ---------------------------------------------------------------------------
@@ -1031,20 +1202,26 @@ def _validate_l0_tool_call(tool, arguments, limits):
             raise LayeredSchemaError('L0', 'read_region line numbers must be integers')
 
 
-def validate_role_projection(role_id, projection, *, limits=None):
+def validate_role_projection(role_id, projection, *, limits=None, view='legacy'):
     """Validate one closed local projection and any upstream structured message."""
     profile = role_definition(role_id)
     resolved = resolve_limits(limits)
+    view = normalize_view(view)
     if not isinstance(projection, dict):
         raise LayeredSchemaError(role_id, 'local projection must be an object')
     public(projection)
-    _validate_against(profile['projection_schema'], _projection_schema(role_id, resolved), projection)
+    _validate_against(profile['projection_schema'], _projection_schema(role_id, resolved, view=view), projection)
     if len(canonical(projection).encode('utf-8')) > resolved['max_projection_chars']:
         raise LayeredSchemaError(role_id, 'local projection exceeds max_projection_chars')
     if isinstance(projection.get('upstream'), dict):
         upstream = projection['upstream']
         source = upstream.get('from_role')
-        validate_role_output(source, upstream.get('message'), limits=resolved)
+        validate_role_output(source, upstream.get('message'), limits=resolved, view=view)
+    if view == LIGHTWEIGHT_VIEW and role_id in ('L2', 'L3'):
+        snapshot = lw._projection_snapshot(projection)
+        lw.validate_links(projection['bcs'], snapshot)
+        if role_id == 'L3' and 'plan' in projection:
+            lw.validate_links(projection['plan'], snapshot)
     if role_id == 'L0':
         for path in (projection.get('repo') or {}).get('files', []):
             _safe_path(path, resolved, 'L0')
@@ -1060,7 +1237,7 @@ def validate_role_projection(role_id, projection, *, limits=None):
     return projection
 
 
-def validate_role_output(role_id, value, *, projection=None, limits=None):
+def validate_role_output(role_id, value, *, projection=None, limits=None, view='legacy'):
     """Validate a structured output against one layer's narrow schema only.
 
     This is a shape/formal-structure gate, not business verification and not a
@@ -1068,16 +1245,20 @@ def validate_role_output(role_id, value, *, projection=None, limits=None):
     """
     profile = role_definition(role_id)
     resolved = resolve_limits(limits)
+    view = normalize_view(view)
     if projection is not None:
-        validate_role_projection(role_id, projection, limits=resolved)
+        validate_role_projection(role_id, projection, limits=resolved, view=view)
     public(value)
-    document = _role_output_schema(role_id, projection, resolved)
+    document = _role_output_schema(role_id, projection, resolved, view=view)
     # Behavior plans have a richer deterministic validator below that preserves
     # concrete field/error codes; do not collapse that into a generic oneOf.
-    if not (role_id == 'L2' and isinstance(value, Mapping)
-            and value.get('kind') == BEHAVIOR_PLAN_KIND):
+    legacy_plan = (view == LEGACY_VIEW and role_id == 'L2'
+                   and isinstance(value, Mapping) and value.get('kind') == BEHAVIOR_PLAN_KIND)
+    if not legacy_plan:
         _validate_against(profile['output_schema'], document, value)
-    if projection is not None and value.get('kind') != 'l0_tool_call':
+    compact_plan = (view == LIGHTWEIGHT_VIEW and role_id == 'L2'
+                    and isinstance(value, Mapping) and value.get('kind') == lw.PLAN_KIND)
+    if projection is not None and value.get('kind') != 'l0_tool_call' and not compact_plan:
         if value.get('target') != projection['node_id']:
             raise LayeredSchemaError(role_id, 'output target differs from projected node_id')
     if role_id == 'L0':
@@ -1094,7 +1275,7 @@ def validate_role_output(role_id, value, *, projection=None, limits=None):
     elif role_id == 'L1':
         _validate_l1_holes(value)
     elif role_id == 'L2':
-        if value['kind'] == BEHAVIOR_PLAN_KIND:
+        if legacy_plan:
             try:
                 validate_behavior_plan(value, projection=projection, limits=resolved)
             except ValueError as error:
@@ -1109,6 +1290,20 @@ def validate_role_output(role_id, value, *, projection=None, limits=None):
                 raise LayeredSchemaError(
                     'L2', str(error), code=code, field=field,
                     error_class=error_class, **details) from error
+        elif compact_plan and projection is not None:
+            # First wire validation happened above; now expand and check all
+            # cross-object links.  A Plan is never passed to the strict BIR
+            # Validator or presented as a formal proof.
+            try:
+                lw.expand_plan(value, projection)
+            except ValueError as error:
+                details = copy.deepcopy(getattr(error, 'details', {}) or {})
+                code = details.pop('code', None) or getattr(error, 'code', 'LIGHTWEIGHT_INVALID')
+                field = details.pop('field', None) or getattr(error, 'field', None)
+                details.pop('role', None)
+                details.pop('reason', None)
+                raise LayeredSchemaError('L2', str(error), code=code, field=field,
+                                         error_class='FORMAT', **details) from error
     elif role_id == 'L3':
         if value['kind'] == 'l3_need_context':
             return value
@@ -1119,8 +1314,14 @@ def validate_role_output(role_id, value, *, projection=None, limits=None):
         if end - start + 1 > resolved['max_edit_region_lines']:
             raise LayeredSchemaError('L3', 'edit span exceeds max_edit_region_lines')
         plan_handoff = projection.get('plan_handoff') if isinstance(projection, dict) else None
-        if (isinstance(plan_handoff, dict) and plan_handoff.get('require_fidelity') is True
-                and 'plan_fidelity' not in value):
+        require_fidelity = (
+            (isinstance(plan_handoff, dict) and plan_handoff.get('require_fidelity') is True)
+            or (view == LIGHTWEIGHT_VIEW and isinstance(projection, dict)
+                and projection.get('require_fidelity') is True)
+        )
+        if view == LIGHTWEIGHT_VIEW and require_fidelity and plan_handoff is None:
+            plan_handoff = {'require_fidelity': True}
+        if require_fidelity and 'plan_fidelity' not in value:
             raise LayeredSchemaError('L3', 'plan_fidelity is required by plan_handoff')
         if 'plan_fidelity' in value:
             try:
@@ -1143,6 +1344,61 @@ def validate_role_output(role_id, value, *, projection=None, limits=None):
             if region and (start < region['start_line'] or end > region['end_line']):
                 raise LayeredSchemaError('L3', 'edit lies outside projected region')
     return value
+
+
+# ---------------------------------------------------------------------------
+# Gap helpers, L1 hole integrity and L0 tool-call checks
+
+
+def is_gap_output(role_id, value):
+    """Return True when a role output is its explicit insufficient-information branch."""
+    if not isinstance(value, dict):
+        return False
+    return (role_id == 'L2' and value.get('kind') == 'l2_need_context') or (
+        role_id == 'L3' and value.get('kind') == 'l3_need_context')
+
+
+def l0_is_terminal(value):
+    """Return True for L0 lightweight interaction terminals that bypass professional layers."""
+    return isinstance(value, dict) and value.get('kind') in L0_TERMINAL_KINDS
+
+
+def _collect_hole_refs(node, refs):
+    if isinstance(node, dict):
+        if set(node.keys()) == {'hole'} and isinstance(node['hole'], str):
+            refs.append(node['hole'])
+            return
+        for child in node.values():
+            _collect_hole_refs(child, refs)
+    elif isinstance(node, list):
+        for child in node:
+            _collect_hole_refs(child, refs)
+
+
+def _validate_l1_holes(value):
+    declared = [row['id'] for row in value['holes']]
+    if len(declared) != len(set(declared)):
+        raise LayeredSchemaError('L1', 'hole declarations must have unique IDs')
+    refs = []
+    _collect_hole_refs(value['goal'], refs)
+    _collect_hole_refs(value['contract'], refs)
+    missing = sorted(set(refs) - set(declared))
+    if missing:
+        raise LayeredSchemaError('L1', 'hole reference is not declared in holes', missing=missing)
+
+
+def _validate_l0_tool_call(tool, arguments, limits):
+    if tool not in L0_TOOL_NAMES:
+        raise PermissionError('tool is not in the L0 read-only tool set: ' + str(tool))
+    if tool == 'read_region':
+        _safe_path(arguments['path'], limits, 'L0')
+        start, end = arguments['start_line'], arguments['end_line']
+        if start > end:
+            raise LayeredSchemaError('L0', 'read_region start_line must not exceed end_line')
+        if end - start + 1 > limits['max_tool_region_lines']:
+            raise LayeredSchemaError('L0', 'read_region span exceeds max_tool_region_lines')
+        if type(start) is not int or type(end) is not int:
+            raise LayeredSchemaError('L0', 'read_region line numbers must be integers')
 
 
 # ---------------------------------------------------------------------------
@@ -1186,7 +1442,7 @@ def _remove_trailing_commas(text):
     return ''.join(output), changed
 
 
-def adapt_role_output(raw):
+def adapt_role_output(raw, *, max_bytes=None, max_depth=None):
     """Mechanically normalize JSON transport format; never change semantics.
 
     Allowed repairs: BOM removal, outer whitespace trim, one outer Markdown JSON
@@ -1199,8 +1455,22 @@ def adapt_role_output(raw):
         if step not in applied:
             applied.append(step)
 
+    bounded = max_bytes is not None or max_depth is not None
+    if bounded and isinstance(raw, (str, bytes)):
+        raw_bytes = raw if isinstance(raw, bytes) else raw.encode('utf-8')
+        limit = max_bytes if max_bytes is not None else lw.DEFAULT_JSON_MAX_BYTES
+        if len(raw_bytes) > limit:
+            raise LayeredAdaptationError('mechanical JSON parse failed: JSON exceeds byte limit before decode')
     if isinstance(raw, dict):
         value = copy.deepcopy(raw)
+        if bounded:
+            try:
+                lw.validate_json_limits(
+                    value,
+                    max_bytes=(max_bytes if max_bytes is not None else lw.DEFAULT_JSON_MAX_BYTES),
+                    max_depth=(max_depth if max_depth is not None else lw.DEFAULT_JSON_MAX_DEPTH))
+            except (ValueError, TypeError) as error:
+                raise LayeredAdaptationError('mechanical JSON parse failed: ' + str(error)) from error
     elif isinstance(raw, str):
         text = raw
         if text.startswith('\ufeff'):
@@ -1223,7 +1493,13 @@ def adapt_role_output(raw):
             text = repaired
             note('remove_trailing_commas')
         try:
-            value = parse(text)
+            if bounded:
+                value = lw.parse_json(
+                    text,
+                    max_bytes=(max_bytes if max_bytes is not None else lw.DEFAULT_JSON_MAX_BYTES),
+                    max_depth=(max_depth if max_depth is not None else lw.DEFAULT_JSON_MAX_DEPTH))
+            else:
+                value = parse(text)
         except (ValueError, TypeError) as error:
             raise LayeredAdaptationError('mechanical JSON parse failed: ' + str(error)) from error
     else:
@@ -1243,14 +1519,34 @@ def adapt_role_output(raw):
 # Role prompt templates
 
 
-def load_role_template(role_id, *, template_dir=None, templates=None):
-    """Load an injectable role template file (or an explicit text override)."""
+def _select_prompt_view(text, view):
+    """Select legacy or explicit lw/0.1 section from a versioned template.
+
+    Legacy selection removes all ``<!-- minari:view ... begin/end -->`` blocks;
+    because the blocks are appended after the original prompt, the legacy text
+    (and its digest) stays identical to the pre-versioned file.
+    """
+    view = normalize_view(view)
+    pattern = re.compile(
+        r'<!--\s*minari:view\s+([^\s]+)\s+begin\s*-->(.*?)<!--\s*minari:view\s+\1\s+end\s*-->\n?',
+        re.DOTALL)
+
+    def replace(match):
+        if match.group(1) == view:
+            return match.group(2)
+        return ''
+    return pattern.sub(replace, text)
+
+
+def load_role_template(role_id, *, template_dir=None, templates=None, view='legacy'):
+    """Load one injectable role template for the explicitly selected view."""
     profile = role_definition(role_id)
+    view = normalize_view(view)
     if templates is not None and role_id in templates:
         text = templates[role_id]
         if not isinstance(text, str) or not text.strip():
             raise ValueError('injected role template must be nonempty text: ' + role_id)
-        return text
+        return _select_prompt_view(text, view)
     directory = Path(template_dir) if template_dir is not None else DEFAULT_TEMPLATE_DIR
     path = directory / profile['template_file']
     if not path.is_file():
@@ -1258,15 +1554,15 @@ def load_role_template(role_id, *, template_dir=None, templates=None):
     text = path.read_text(encoding='utf-8')
     if not text.strip():
         raise ValueError('role template is empty: ' + str(path))
-    return text
+    return _select_prompt_view(text, view)
 
-
-def _load_templates(role_templates=None, template_dir=None):
+def _load_templates(role_templates=None, template_dir=None, view='legacy'):
     overrides = dict(role_templates or {})
     unknown = set(overrides) - set(ROLE_IDS)
     if unknown:
         raise ValueError('unknown role template override: ' + ', '.join(sorted(unknown)))
-    return {role: load_role_template(role, template_dir=template_dir, templates=overrides) for role in ROLE_IDS}
+    return {role: load_role_template(role, template_dir=template_dir, templates=overrides,
+                                     view=view) for role in ROLE_IDS}
 
 
 # ---------------------------------------------------------------------------
@@ -1655,7 +1951,8 @@ class LayeredTrajectory:
                           adaptation=None, transport=None, template_digest=None,
                           schema_digest=None, error=None, repair=None,
                           harness_context_fill=None,
-                          run_id=None, attempt=None, call_kind=None):
+                          run_id=None, attempt=None, call_kind=None,
+                          view=None, expanded_summary=None):
         profile = role_definition(role_id)
         entry = dict(
             version=LAYERED_VERSION, kind='layered-role-trajectory',
@@ -1677,6 +1974,14 @@ class LayeredTrajectory:
             entry['attempt'] = int(attempt)
         if call_kind is not None:
             entry['call_kind'] = str(call_kind)
+        if view is not None:
+            entry['view'] = str(view)
+        if expanded_summary is not None:
+            entry['expanded_summary'] = copy.deepcopy(expanded_summary)
+            if isinstance(expanded_summary.get('original_digest'), str):
+                entry.setdefault('original_digest', expanded_summary['original_digest'])
+            if isinstance(expanded_summary.get('expanded_digest'), str):
+                entry.setdefault('expanded_digest', expanded_summary['expanded_digest'])
         if error is not None:
             entry['error'] = _trajectory_error(error)
         if repair is not None:
@@ -1761,12 +2066,15 @@ class StatelessRoleInvoker:
     """Invoke one role at a time with a fresh request; keep no conversation history."""
 
     def __init__(self, producer, *, template_dir=None, role_templates=None, limits=None,
-                 trajectory=None, repair_adapter=None, store=None, run_id=None, ledger=None):
+                 trajectory=None, repair_adapter=None, store=None, run_id=None, ledger=None,
+                 view='legacy'):
         if not (callable(getattr(producer, 'propose', None)) or callable(producer)):
             raise TypeError('producer must provide propose(request) or be callable')
         self.producer = producer
         self.limits = resolve_limits(limits)
-        self.templates = _load_templates(role_templates=role_templates, template_dir=template_dir)
+        self.view = normalize_view(view)
+        self.templates = _load_templates(role_templates=role_templates,
+                                         template_dir=template_dir, view=self.view)
         self.trajectory = trajectory
         self.repair_adapter = repair_adapter
         self._repair_bridge = None
@@ -1808,10 +2116,10 @@ class StatelessRoleInvoker:
 
     def build_request(self, role_id, projection, *, response_schema=None, system_prompt=None):
         profile = role_definition(role_id)
-        validate_role_projection(role_id, projection, limits=self.limits)
+        validate_role_projection(role_id, projection, limits=self.limits, view=self.view)
         projection_copy = copy.deepcopy(projection)
         schema = (copy.deepcopy(response_schema) if response_schema is not None
-                  else _role_output_schema(role_id, projection_copy, self.limits))
+                  else _role_output_schema(role_id, projection_copy, self.limits, view=self.view))
         request = dict(
             version=LAYERED_VERSION,
             role=dict((key, copy.deepcopy(list(profile[key]) if key == 'allowed_tools' else profile[key])) for key in
@@ -1827,6 +2135,25 @@ class StatelessRoleInvoker:
         # scan only the structured payload/schema/projection for private fields.
         public({key: value for key, value in request.items() if key != 'system_prompt'})
         return request
+
+    def _expanded_summary(self, role_id, message, projection):
+        if self.view != LIGHTWEIGHT_VIEW or role_id != 'L2':
+            return None
+        if not isinstance(message, Mapping) or message.get('kind') != lw.PLAN_KIND:
+            return None
+        expanded = lw.expand_plan(message, projection)
+        return dict(
+            view=LIGHTWEIGHT_VIEW,
+            original_digest=digest(message),
+            expanded_digest=digest(expanded),
+            lossless_v1=bool(expanded.get('lossless_v1')),
+            non_lossless_reasons=list(expanded.get('non_lossless_reasons') or []),
+            strict_validation='NOT_APPLIED',
+            formal_pass=False,
+            binding_authorized=False,
+            executable=False,
+            training_eligible=False,
+        )
 
     def _call_producer(self, request):
         method = getattr(self.producer, 'propose', None)
@@ -1999,16 +2326,24 @@ class StatelessRoleInvoker:
             safe(raw)
             public(raw)
             raw_safe = True
-            adapted = adapt_role_output(raw)
+            if self.view == LIGHTWEIGHT_VIEW:
+                adapted = adapt_role_output(
+                    raw, max_bytes=self.limits['max_projection_chars'],
+                    max_depth=lw.DEFAULT_JSON_MAX_DEPTH)
+            else:
+                adapted = adapt_role_output(raw)
             filled_value, context_fills = fill_role_context_defaults(
-                role_id, adapted['value'], request['projection'], self.limits)
+                role_id, adapted['value'], request['projection'], self.limits,
+                view=self.view)
             adapted = copy.deepcopy(adapted)
             adapted['value'] = filled_value
             public(adapted['value'])
             if validator is not None:
                 message = validator(adapted['value'])
             else:
-                message = validate_role_output(role_id, adapted['value'], projection=request['projection'], limits=self.limits)
+                message = validate_role_output(role_id, adapted['value'],
+                                               projection=request['projection'],
+                                               limits=self.limits, view=self.view)
         except Exception as error:
             decision = classify_failure(error)
             if ledger_active and not ledger_already_recorded:
@@ -2052,14 +2387,15 @@ class StatelessRoleInvoker:
 
                         def validate_repaired(value):
                             repaired_filled, fills = fill_role_context_defaults(
-                                role_id, value, request['projection'], self.limits)
+                                role_id, value, request['projection'], self.limits,
+                                view=self.view)
                             repair_context_fills.extend(fills)
                             public(repaired_filled)
                             if validator is not None:
                                 return validator(repaired_filled)
                             return validate_role_output(role_id, repaired_filled,
                                                         projection=request['projection'],
-                                                        limits=self.limits)
+                                                        limits=self.limits, view=self.view)
 
                         ledger_context = None
                         if ledger_active:
@@ -2098,13 +2434,16 @@ class StatelessRoleInvoker:
                             )
                         if outcome.get('verified') and outcome.get('output') is not None:
                             repaired_value, extra_fills = fill_role_context_defaults(
-                                role_id, outcome['output'], request['projection'], self.limits)
+                                role_id, outcome['output'], request['projection'], self.limits,
+                                view=self.view)
                             if extra_fills:
                                 repair_context_fills.extend(extra_fills)
                             if validator is not None:
                                 message = validator(repaired_value)
                             else:
-                                message = validate_role_output(role_id, repaired_value, projection=request['projection'], limits=self.limits)
+                                message = validate_role_output(role_id, repaired_value,
+                                                               projection=request['projection'],
+                                                               limits=self.limits, view=self.view)
                             adaptation_report = copy.deepcopy(outcome.get('adaptation') or {'applied': [], 'semantic_repairs': False})
                             repair_fill_summary = _context_fill_summary(
                                 list(context_fills) + list(repair_context_fills))
@@ -2118,6 +2457,12 @@ class StatelessRoleInvoker:
                             )
                             if repair_fill_summary is not None:
                                 envelope['harness_context_fill'] = copy.deepcopy(repair_fill_summary)
+                            expanded_summary = self._expanded_summary(
+                                role_id, message, request['projection'])
+                            if self.view != LEGACY_VIEW:
+                                envelope['view'] = self.view
+                            if expanded_summary is not None:
+                                envelope['expanded_summary'] = copy.deepcopy(expanded_summary)
                             public(envelope)
                             self._remember(role_id=role_id, trajectory_id=trajectory_id, invocation_id=invocation_id,
                                            node_id=node_id, status='ACCEPTED', projection=request['projection'],
@@ -2126,7 +2471,9 @@ class StatelessRoleInvoker:
                                            template_digest=template_digest, schema_digest=schema_digest,
                                            repair=copy.deepcopy(repair_summary),
                                            harness_context_fill=repair_fill_summary,
-                                           run_id=effective_run_id, attempt=attempt, call_kind=call_kind)
+                                           run_id=effective_run_id, attempt=attempt, call_kind=call_kind,
+                                           view=(self.view if self.view != LEGACY_VIEW else None),
+                                           expanded_summary=expanded_summary)
                             return envelope
                     except Exception as repair_error:
                         repair_summary = dict(status='REPAIR_ERROR', verified=False,
@@ -2216,6 +2563,11 @@ class StatelessRoleInvoker:
         )
         if fill_summary is not None:
             envelope['harness_context_fill'] = copy.deepcopy(fill_summary)
+        expanded_summary = self._expanded_summary(role_id, message, request['projection'])
+        if self.view != LEGACY_VIEW:
+            envelope['view'] = self.view
+        if expanded_summary is not None:
+            envelope['expanded_summary'] = copy.deepcopy(expanded_summary)
         public(envelope)
         self._remember(role_id=role_id, trajectory_id=trajectory_id, invocation_id=invocation_id,
                        node_id=node_id, status='ACCEPTED', projection=request['projection'],
@@ -2223,7 +2575,9 @@ class StatelessRoleInvoker:
                        adaptation=adapted['report'], transport=transport,
                        template_digest=template_digest, schema_digest=schema_digest,
                        harness_context_fill=fill_summary,
-                       run_id=effective_run_id, attempt=attempt, call_kind=call_kind)
+                       run_id=effective_run_id, attempt=attempt, call_kind=call_kind,
+                       view=(self.view if self.view != LEGACY_VIEW else None),
+                       expanded_summary=expanded_summary)
         recorded = True
         return envelope
 
@@ -2531,14 +2885,15 @@ class L3PatchVerifier:
         return result
 
     def verify(self, edit, *, projection=None, base_hash=None, test_runner=None,
-               trajectory_id=None, attempt_id=None):
+               trajectory_id=None, attempt_id=None, view='legacy'):
         trajectory_id = trajectory_id or ('trajectory-' + uuid.uuid4().hex)
         attempt_id = attempt_id or ('verify-' + uuid.uuid4().hex)
         target = projection.get('node_id') if isinstance(projection, dict) else None
         if target is None and isinstance(edit, dict) and isinstance(edit.get('target'), str):
             target = edit['target']
         try:
-            validate_role_output('L3', edit, projection=projection, limits=self.limits)
+            validate_role_output('L3', edit, projection=projection,
+                                 limits=self.limits, view=view)
         except Exception as error:
             detail = failure(error, 'layered.l3.verify', 'SCHEMA_ERROR')
             reason = detail['reason']
@@ -2697,8 +3052,9 @@ class LayeredRuntime:
     def __init__(self, producer, *, store=None, store_path=None, run_id=None,
                  template_dir=None, role_templates=None, limits=None, repo=None,
                  repair_adapter=None, ledger=None, routing_mode='legacy',
-                 evidence_routing=None):
+                 evidence_routing=None, view='legacy'):
         self.limits = resolve_limits(limits)
+        self.view = normalize_view(view)
         if store is None and store_path is not None:
             store = Store(store_path)
         self.store = store
@@ -2714,7 +3070,8 @@ class LayeredRuntime:
                                             role_templates=role_templates,
                                             limits=self.limits, trajectory=self.trajectory,
                                             repair_adapter=repair_adapter, store=store,
-                                            run_id=run_id, ledger=self.ledger)
+                                            run_id=run_id, ledger=self.ledger,
+                                            view=self.view)
 
     def _artifact_ref(self, content):
         if self.store is not None:
@@ -2955,14 +3312,29 @@ class LayeredRuntime:
         if message.get('role') != 'L2':
             raise PermissionError('only L2 behavior plans may stage capability suggestions')
         content = message.get('content')
-        if not isinstance(content, dict) or content.get('kind') != BEHAVIOR_PLAN_KIND:
+        if not isinstance(content, dict):
+            raise ValueError('L2 message lacks content')
+        compact = self.view == LIGHTWEIGHT_VIEW and content.get('kind') == lw.PLAN_KIND
+        if not compact and content.get('kind') != BEHAVIOR_PLAN_KIND:
             raise ValueError('L2 message is not a lightweight behavior plan')
         if projection is not None:
-            validate_role_output('L2', content, projection=projection, limits=self.limits)
+            validation_projection = projection
+            if compact and isinstance(projection, Mapping):
+                # Staging may receive an internal projection carrying proposals
+                # or a snapshot; the model-facing wire remains the closed five
+                # field lw projection.
+                allowed = ('node_id', 'bcs', 'symbol_scope', 'candidates', 'feedback')
+                if set(projection) - set(allowed):
+                    validation_projection = {key: copy.deepcopy(projection[key])
+                                             for key in allowed if key in projection}
+            validate_role_output('L2', content, projection=validation_projection,
+                                 limits=self.limits, view=self.view)
         else:
-            validate_role_output('L2', content, limits=self.limits)
+            validate_role_output('L2', content, limits=self.limits, view=self.view)
         if self.store is None:
             raise ValueError('a Store is required to stage behavior-plan proposals')
+        if compact and projection is None:
+            raise ValueError('lw/0.1 staging requires the compact projection/snapshot')
         effective_trajectory = trajectory_id or message.get('trajectory_id')
         return stage_plan_proposals(
             self.store, content, projection=projection,
@@ -2981,7 +3353,8 @@ class LayeredRuntime:
             raise ValueError('training_eligible must always be False')
         if (origin, to_role) not in ALLOWED_HANDOFFS:
             raise PermissionError('role handoff is not allowed: ' + str(origin) + ' -> ' + str(to_role))
-        content = validate_role_output(origin, message.get('content'), limits=self.limits)
+        content = validate_role_output(origin, message.get('content'),
+                                       limits=self.limits, view=self.view)
         direction = 'upward' if (origin, to_role) in UPWARD_HANDOFFS else 'downward'
         evidence_mode = self.routing_mode == gaps.ROUTING_MODE_EVIDENCE
         event = None
@@ -3026,8 +3399,19 @@ class LayeredRuntime:
         projection.setdefault('node_id', message.get('node_id'))
         if projection.get('node_id') != message.get('node_id'):
             raise ValueError('handoff node_id differs from the structured message node_id')
-        projection['upstream'] = dict(from_role=origin, message=copy.deepcopy(content))
-        validate_role_projection(to_role, projection, limits=self.limits)
+        if self.view == LIGHTWEIGHT_VIEW and to_role in ('L2', 'L3'):
+            # The compact projection replaces the full upstream/handoff blob.
+            # L2->L3 carries the compact Plan itself; BCS/candidates/region are
+            # supplied by the Runtime's compact local projection.
+            if to_role == 'L3' and isinstance(content, Mapping) and content.get('kind') == lw.PLAN_KIND:
+                existing = projection.get('plan')
+                if existing is None:
+                    projection['plan'] = copy.deepcopy(content)
+                elif existing != content:
+                    raise ValueError('L3 projection plan differs from the L2 compact Plan')
+        else:
+            projection['upstream'] = dict(from_role=origin, message=copy.deepcopy(content))
+        validate_role_projection(to_role, projection, limits=self.limits, view=self.view)
         trajectory_id = trajectory_id or message.get('trajectory_id') or ('trajectory-' + uuid.uuid4().hex)
         self.trajectory.record_handoff(
             trajectory_id=trajectory_id, from_role=origin, to_role=to_role,
@@ -3117,7 +3501,7 @@ class LayeredRuntime:
         if message.get('kind') != 'layered_role_message':
             raise ValueError('L0 tool call requires a layered_role_message envelope')
         content = message.get('content')
-        validate_role_output('L0', content, limits=self.limits)
+        validate_role_output('L0', content, limits=self.limits, view=self.view)
         if content.get('kind') != 'l0_tool_call':
             raise ValueError('L0 message is not an l0_tool_call')
         return self.l0_tools.call(content['tool'], content['arguments'])
@@ -3137,7 +3521,8 @@ class LayeredRuntime:
         verifier = L3PatchVerifier(snapshot, limits=self.limits)
         result = verifier.verify(
             message.get('content'), projection=projection, base_hash=base_hash,
-            test_runner=test_runner, trajectory_id=trajectory_id, attempt_id=attempt_id)
+            test_runner=test_runner, trajectory_id=trajectory_id, attempt_id=attempt_id,
+            view=self.view)
         return self.trajectory.record_verification(result)
 
     def return_verification_to_l2(self, verification, *, local_projection=None, trajectory_id=None):

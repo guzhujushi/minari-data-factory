@@ -156,10 +156,33 @@ PROBE_GATE_POLICY = {
 # Prompts and narrow output schemas
 
 
-def n_l2_prompt(base_prompt=None):
+def _selected_prompt_view(base_prompt=None, view=None):
+    if view is not None:
+        return layered.normalize_view(view)
+    if isinstance(base_prompt, str) and '轻量通道 lw/0.1' in base_prompt:
+        return layered.LIGHTWEIGHT_VIEW
+    return layered.LEGACY_VIEW
+
+
+def _lw_prompt_suffix(kind, view):
+    if view != layered.LIGHTWEIGHT_VIEW:
+        return ''
+    return {
+        'N': ('\n- 轻量通道 lw/0.1：按投影中的 bcs/terms 写自然语言计划，不重复下发整份契约；'
+              '样例不是必要约束。'),
+        'D': ('\n- 轻量通道 lw/0.1：输出 l2_behavior_plan_v2，use 只用 candidates 别名，do 可无 suggest；'
+              '单块循环写一个 do，when 必须给同型 otherwise，不写 target/goal_ref/contract_ref/schema_version。'),
+        'T': ('\n- 轻量通道 lw/0.1：仅编码 N 计划已写出的语义；N 未提及的义务、分支、异常、数据依赖、'
+              '状态或副作用不得自行补写，必要时返回 l2_need_context。'),
+        'L3': ('\n- 轻量通道 lw/0.1：逐条按 bcs terms 与 plan steps 回应偏差，保留原路径和 '
+               'original/prefix/suffix 锚点，禁止先规范化路径。'),
+    }.get(kind, '')
+
+
+def n_l2_prompt(base_prompt=None, *, view=None):
     """Natural-language planning prompt for group N (no BIR/Python code)."""
-    del base_prompt
-    return (
+    selected = _selected_prompt_view(base_prompt, view)
+    legacy = (
         '你是 Minari N 组自然语言行为规划教师。只输出一个 JSON 对象：l2_natural_plan 或 l2_need_context；'
         '不要输出 BIR、Python 代码、解释或私有推理。\n'
         '- target 复制投影 node_id；schema_version 可由 Harness 补齐。\n'
@@ -177,12 +200,13 @@ def n_l2_prompt(base_prompt=None):
         '- 若任务与可见上下文已充分指定，不要以询问用户或缺少需求为由停止；'
         '若确实缺少仅凭可见上下文无法得到的外部事实，返回 l2_need_context 并写明缺失事实。'
     )
+    return legacy + _lw_prompt_suffix('N', selected)
 
 
-def d_l2_prompt(base_prompt=None):
+def d_l2_prompt(base_prompt=None, *, view=None):
     """Direct lightweight-BIR prompt for group D (same visible projection)."""
-    del base_prompt
-    return (
+    selected = _selected_prompt_view(base_prompt, view)
+    legacy = (
         '你是 Minari D 组轻量 BIR 行为规划教师。只输出一个 JSON 对象：l2_behavior_plan 或 l2_need_context；'
         '不要输出 Python 代码、解释或私有推理。\n'
         '- target 复制投影 node_id；schema_version、提案常规样板字段、授权目录 revision 可由 Harness 确定性填充并记录。\n'
@@ -195,12 +219,13 @@ def d_l2_prompt(base_prompt=None):
         '- 省略空可选字段；不要重复描述同一约束。若任务与可见上下文已充分指定，不要以询问用户或缺少需求为由停止；'
         '若确实缺少仅凭可见上下文无法得到的外部事实，返回 l2_need_context 并写明缺失事实。'
     )
+    return legacy + _lw_prompt_suffix('D', selected)
 
 
-def t_conversion_prompt(base_prompt=None):
+def t_conversion_prompt(base_prompt=None, *, view=None):
     """Conversion prompt for group T: only encode the given NL plan into BIR."""
-    del base_prompt
-    return (
+    selected = _selected_prompt_view(base_prompt, view)
+    legacy = (
         '你是 Minari T 组形式转换教师：只把 task 中给出的 N 组自然语言计划转换为 l2_behavior_plan，'
         '或仅在原计划本身要求缺失事实时返回 l2_need_context。\n'
         '- 只依据任务、L1 契约、原 NL 计划和可见候选进行编码；不得读取或猜测隐藏测试、目标补丁或原函数答案。\n'
@@ -212,6 +237,7 @@ def t_conversion_prompt(base_prompt=None):
         '不得声称绑定或执行。外部符号只能来自 bcs/symbol_scope。\n'
         '- 省略空可选字段；不要输出 Python 代码、解释或私有推理。'
     )
+    return legacy + _lw_prompt_suffix('T', selected)
 
 
 def t_equivalence_review_prompt(base_prompt=None):
@@ -229,10 +255,11 @@ def t_equivalence_review_prompt(base_prompt=None):
     )
 
 
-def l3_ndt_prompt(base_prompt=None, group=None):
+def l3_ndt_prompt(base_prompt=None, group=None, *, view=None):
     """Unified L3 prompt for all three groups (same obligations and oracle)."""
-    del base_prompt, group
-    return old_exp.l3_prompt_for_group('', 'N')
+    del group
+    selected = _selected_prompt_view(base_prompt, view)
+    return old_exp.l3_prompt_for_group('', 'N') + _lw_prompt_suffix('L3', selected)
 
 
 def ndt_equivalence_review_schema(projection=None, limits=None):
@@ -3475,7 +3502,8 @@ def _run_task_group(ctx, task, l1_outcome, n_outcome=None):
         conv_validator = old_exp.lightweight_l2_validator(conv_proj)
         stage = _run_plan_stage(
             ctx, task, group=group, l1_content=l1_content, projection_for_call=conv_proj,
-            schema=conv_schema, validator=conv_validator, prompt=t_conversion_prompt(),
+            schema=conv_schema, validator=conv_validator,
+            prompt=t_conversion_prompt(runtime.invoker.template('L2')),
             trajectory_id=trajectory_id, first_pass=first_pass,
             repair_events=repair_events, l2_summary=l2_summary,
             gap_decisions=gap_decisions, call_label='convert')

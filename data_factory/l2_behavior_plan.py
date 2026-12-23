@@ -262,6 +262,22 @@ def behavior_plan_schema(*, target=None, allowed_primitives=None, limits=None):
     return document
 
 
+def plan_branch(view='legacy', *, target=None, allowed_primitives=None, limits=None):
+    """Dispatch the closed plan branch by explicit Runtime view.
+
+    ``legacy`` keeps l2_behavior_plan_v1 byte-for-byte.  ``lw/0.1`` returns the
+    compact §6 Plan (l2_behavior_plan_v2); callers must merge
+    ``lightweight.schema_defs()`` into the enclosing schema's root ``$defs``.
+    Unknown views are rejected; parsing failure never guesses a version.
+    """
+    from . import lightweight
+    selected = lightweight.normalize_view(view)
+    if selected == lightweight.LEGACY_VIEW:
+        return behavior_plan_branch(target=target, allowed_primitives=allowed_primitives,
+                                    limits=limits)
+    return lightweight.plan_branch(limits=limits)
+
+
 def _best_jsonschema_error(document, value):
     errors = sorted(Draft202012Validator(document).iter_errors(value),
                     key=lambda error: (-len(list(error.absolute_path)),
@@ -936,13 +952,111 @@ def _capability_id(suggestion):
     return digest(capability)
 
 
+def _stage_compact_plan_proposals(store, plan, *, projection, scope, occurrence_id,
+                                   visible, failure_ids, trajectory_id):
+    """Stage only complete primitive_suggestion records for a lw/0.1 Plan."""
+    from . import lightweight
+    if not isinstance(projection, Mapping):
+        raise ValueError('a compact projection/snapshot is required for lw/0.1 staging')
+    snapshot = lightweight._projection_snapshot(projection)
+    lightweight.validate_links(plan, snapshot)
+    target = projection.get('node_id') or snapshot.get('node_id') or snapshot.get('target')
+    if not isinstance(target, str) or not target:
+        raise ValueError('compact projection lacks a node_id target')
+    raw_proposals = projection.get('proposals') if isinstance(projection, Mapping) else None
+    provided = {}
+    if isinstance(raw_proposals, Mapping):
+        for key, row in raw_proposals.items():
+            if isinstance(row, Mapping):
+                provided[str(key)] = copy.deepcopy(dict(row))
+                if isinstance(row.get('name'), str):
+                    provided[row['name']] = copy.deepcopy(dict(row))
+    elif isinstance(raw_proposals, list):
+        for row in raw_proposals:
+            if isinstance(row, Mapping) and isinstance(row.get('name'), str):
+                provided[row['name']] = copy.deepcopy(dict(row))
+    visible_obj = {'nodes': {target: {}}} if visible is None else copy.deepcopy(dict(visible))
+    outcomes = []
+    for step in plan.get('steps') or []:
+        if not isinstance(step, Mapping) or not step.get('do'):
+            continue
+        suggestion_name = step.get('suggest')
+        if not isinstance(suggestion_name, str) or suggestion_name not in provided:
+            continue
+        proposal = provided[suggestion_name]
+        try:
+            validate('primitive_suggestion_v012', proposal)
+        except SchemaError:
+            continue
+        if proposal.get('related_task') != target:
+            continue
+        staged = stage_suggestion(
+            store, copy.deepcopy(proposal), scope=scope,
+            occurrence_id=occurrence_id + ':' + suggestion_name,
+            visible=visible_obj, failure_ids=failure_ids)
+        prior = store.get('raw', 'teacher-suggestion:' + staged['capability_id']) or {}
+        ingest_outcome = prior.get('ingest') if isinstance(prior.get('ingest'), Mapping) else {}
+        stop = ':' + suggestion_name
+        outcome = {
+            'kind': PLAN_SUGGESTION_LINK_KIND,
+            'schema_version': lightweight.PLAN_KIND,
+            'view': lightweight.LIGHTWEIGHT_VIEW,
+            'plan_kind': lightweight.PLAN_KIND,
+            'task_id': target,
+            'trajectory_id': trajectory_id,
+            'scope': scope,
+            'occurrence_id': occurrence_id + stop,
+            'plan_ref': store.artifact(plan),
+            'plan_digest': digest(plan),
+            'proposal_ref': 'proposal:' + suggestion_name,
+            'proposal_name': suggestion_name,
+            'proposal_digest': digest(proposal),
+            'normalized_proposal_digest': digest(proposal),
+            'suggestion_ref': store.artifact(proposal),
+            'capability_id': staged['capability_id'],
+            'state': staged['state'],
+            'stored': ingest_outcome.get('stored'),
+            'ingest_state': ingest_outcome.get('state'),
+            'candidate_id': staged['candidate_id'],
+            'approval': 'pending',
+            'available_for_bind': False,
+            'installed': False,
+            'formal_verification': False,
+            'training_eligible': False,
+            'binding_authorized': False,
+            'validation_level': 'structural_and_referential_only',
+            'formal_pass': False,
+        }
+        if ingest_outcome.get('diagnostic') is not None:
+            outcome['ingest_diagnostic'] = copy.deepcopy(ingest_outcome['diagnostic'])
+        public(outcome)
+        safe(outcome)
+        record_id = 'l2-behavior-plan-suggestion:' + digest(
+            [scope, occurrence_id, target, suggestion_name, digest(plan), trajectory_id])
+        store.append('raw', record_id, outcome)
+        outcomes.append(copy.deepcopy(outcome))
+    return outcomes
+
+
 def stage_plan_proposals(store, plan, *, projection=None, scope, occurrence_id,
                          visible=None, failure_ids=(), trajectory_id=None):
     """Stage proposals from one behavior plan through the existing suggestion lane.
 
     This never binds, installs, promotes or writes a trusted catalog entry.
-    Unsupported signatures remain pending suggestions via stage_suggestion.
+    Legacy v1 plans keep their existing normalization lane.  Compact lw/0.1
+    plans stage only complete primitive_suggestion records, never boilerplate.
     """
+    if isinstance(plan, Mapping) and plan.get('kind') == 'l2_behavior_plan_v2':
+        if store is None:
+            raise ValueError('a Store is required to stage behavior-plan proposals')
+        if not isinstance(scope, str) or not scope:
+            raise ValueError('scope must be a nonempty string')
+        if not isinstance(occurrence_id, str) or not occurrence_id:
+            raise ValueError('occurrence_id must be a nonempty string')
+        return _stage_compact_plan_proposals(
+            store, plan, projection=projection, scope=scope,
+            occurrence_id=occurrence_id, visible=visible,
+            failure_ids=failure_ids, trajectory_id=trajectory_id)
     validate_behavior_plan(plan, projection=projection)
     if store is None:
         raise ValueError('a Store is required to stage behavior-plan proposals')
