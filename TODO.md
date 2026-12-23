@@ -271,7 +271,7 @@ Codex 在已批准工程范围内可自主连续开发/测试/诊断/修复，�
 - [x] A 先修 CP 来源错配（_safe_relative/_longest_common_run 哈希错配隔离、verify_source、sidecar）
 - [x] B 证据路由（decide_gap、claimed/confirmed 分离、L1 过度阻塞修复）
 - [x] C 紧凑视图 lightweight.py（依赖 B）
-- [ ] C.1 最小跨语言验证（依赖 C，离线协议试验）
+- [x] C.1 最小跨语言验证（离线协议试验已落地；跨语言定型 BLOCKED：缺 rustc、S1–S6 全套与 E 真交接复验待补，不阻断 D/E）
 - [ ] D 检索与冷启动（依赖 C 投影接口）
 - [ ] E 交接与验证（依赖 C）
 - [ ] F 轨迹和导出（依赖 A-E，生产前启用）
