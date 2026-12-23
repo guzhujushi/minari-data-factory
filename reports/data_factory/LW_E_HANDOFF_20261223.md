@@ -74,4 +74,4 @@
 
 ## 守夜沙箱外复核（2026-12-23 14:35）
 
-守夜在天逸沙箱外复跑 ：常模 8/8 OK、 8/8 OK（含全量中 6 项 socket 环境错误）。BLOCKED 范围解除，E 终局 **PASS**（ds 实现）。
+守夜在天逸沙箱外复跑 tests.test_supervisor_web.HttpServerTests：常模 8/8 OK、-O 8/8 OK（含全量中 6 项 socket 环境错误）。BLOCKED 范围解除，E 终局 **PASS**（ds 实现）。
