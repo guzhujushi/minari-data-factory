@@ -709,6 +709,29 @@ class NDTExperimentOfflineTests(unittest.TestCase):
                 self.assertIs(row['primitive_permissions']['binding_authorized'], False)
                 self.assertIs(row['primitive_permissions']['executable'], False)
 
+    def test_large_core_terms_bound_only_handoff_and_preserve_frozen_evidence(self):
+        task = _tiny_task('large-query')
+        task['task'] = ' '.join('term%03d' % index for index in range(130))
+        frozen = ndt._build_frozen_l2_projection(task, l1_content=None)
+        original = frozen['primitive_projection']['evidence']['query']['core_terms']
+        self.assertGreaterEqual(len(original), 122)
+        record = ndt._freeze_projection_record(task, frozen, l1_digest='a' * 64)
+        bounded = ndt._bounded_retrieval_projection(frozen)
+        again = ndt._bounded_retrieval_projection(frozen)
+        maximum = layered.resolve_limits()['max_array_items']
+        projected = bounded['primitive_projection']['evidence']['query']
+        self.assertEqual(projected['core_terms'], original[:maximum])
+        self.assertEqual(bounded, again)
+        self.assertTrue(projected['truncated'])
+        layered.validate_role_projection('L2', bounded)
+        self.assertEqual(record['query_core_terms_total'], len(original))
+        self.assertEqual(record['query_core_terms'], original)
+        self.assertEqual(record['projection']['primitive_projection']['evidence']['query']['core_terms'],
+                         original)
+        self.assertFalse(record['training_eligible'])
+        self.assertEqual(ndt._projection_summary(frozen)['query_core_terms_total'], len(original))
+        self.assertEqual(ndt._projection_summary(frozen)['query_core_terms_projected'], maximum)
+
     def test_l3_stage_receives_checks_and_sanitized_counterexamples_and_stops_after_failed_repair(self):
         tasks = [_tiny_task('probe-a'), _tiny_task('probe-b')]
         with TemporaryDirectory() as tmp:

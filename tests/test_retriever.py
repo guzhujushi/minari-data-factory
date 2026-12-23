@@ -23,6 +23,15 @@ class BM25RetrievalTests(unittest.TestCase):
         self.assertEqual(meta['policy'], 'core_v1')
         self.assertEqual(build_retrieval_query(task='sum')[0], 'sum')
 
+    def test_core_query_keeps_bilingual_phrases_without_accidental_bigrams(self):
+        query, meta = build_retrieval_query(
+            policy='core_v1', task='对整数列表求和，其他描述文字只用于说明边界')
+        self.assertIn('求和', meta['core_terms'])
+        self.assertIn('列表', meta['core_terms'])
+        self.assertNotIn('数列', meta['core_terms'])
+        self.assertNotIn('述文', meta['core_terms'])
+        self.assertEqual(query, ' '.join(meta['core_terms']))
+
     def test_d1_style_description_retrieves_sum_and_clamp(self):
         candidates = retrieve(D1_QUERY, limit=5)
         top_ids = [row["id"] for row in candidates[:2]]

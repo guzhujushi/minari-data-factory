@@ -10,7 +10,7 @@ from collections.abc import Mapping
 from behavior_proto.profile import compatible
 
 from .common.schema import canonical, digest
-from .retriever import BM25Retriever, document_tokens, tokenize
+from .retriever import BM25Retriever, DEFAULT_QUERY_EXPANSIONS, document_tokens, tokenize
 
 
 PROJECTION_SCHEMA = 'primitive_projection_v1'
@@ -136,8 +136,15 @@ def build_retrieval_query(*, task=None, l1=None, sub_behaviors=(), environment=N
                     for clause in contract.get(field, ()):
                         if isinstance(clause, Mapping) and clause.get('verified') is True:
                             add('l1:contract.' + field, clause.get('text'), 800)
-        core_terms = sorted(set(tokenize(' '.join(s['text'] for s in segments)))
-                            - GENERIC_QUERY_TERMS)
+        source_text = ' '.join(s['text'] for s in segments)
+        # CJK bigrams from ordinary prose include many accidental cross-word
+        # pairs.  Keep only known bilingual retrieval phrases; Latin tokens
+        # retain the existing core_v1 generic-word filter.
+        core_terms = sorted(
+            {term for term in tokenize(source_text)
+             if term.isascii() and term not in GENERIC_QUERY_TERMS}
+            | {phrase for phrase in DEFAULT_QUERY_EXPANSIONS
+               if phrase in source_text and phrase not in GENERIC_QUERY_TERMS})
         segments = [dict(kind='core_terms', text=' '.join(core_terms),
                          original_length=len(' '.join(core_terms)), truncated=False)] if core_terms else []
     elif explicit_query is not None:

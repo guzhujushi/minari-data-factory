@@ -2221,6 +2221,7 @@ def _freeze_projection_record(task, projection, *, l1_digest=None):
         provider_digest=providers.get('digest'),
         query_digest=query.get('digest'),
         query_core_terms=list(query.get('core_terms') or []),
+        query_core_terms_total=len(query.get('core_terms') or []),
         raw_count=ranking.get('raw_count'),
         filtered_reasons=copy.deepcopy(ranking.get('filtered_reasons') or {}),
         returned_count=injection.get('returned_count'),
@@ -3627,7 +3628,22 @@ def _run_l3_stage(ctx, task, *, l1_content, l2_message, l2_content, l2_local,
         failure_category=FAILURE_BUSINESS_SEMANTIC, counts_as_reasoning_error=True))
 
 
-def _projection_summary(projection, call_projection=None, *, retrieval_policy=None):
+def _bounded_retrieval_projection(projection, *, limits=None):
+    """Bound only the local L2 copy; frozen retrieval evidence stays complete."""
+    bounded = copy.deepcopy(projection)
+    query = (((bounded.get('primitive_projection') or {}).get('evidence') or {})
+             .get('query') or {})
+    terms = query.get('core_terms')
+    if isinstance(terms, list):
+        maximum = layered.resolve_limits(limits)['max_array_items']
+        if len(terms) > maximum:
+            query['core_terms'] = terms[:maximum]
+            query['truncated'] = True
+    return bounded
+
+
+def _projection_summary(projection, call_projection=None, *, retrieval_policy=None,
+                        limits=None):
     projection = projection if isinstance(projection, dict) else {}
     pp = projection.get('primitive_projection') or {}
     evidence = pp.get('evidence') if isinstance(pp.get('evidence'), dict) else {}
@@ -3638,6 +3654,9 @@ def _projection_summary(projection, call_projection=None, *, retrieval_policy=No
         frozen_projection_digest=digest(projection),
         call_projection_digest=(digest(call_projection) if isinstance(call_projection, dict) else None),
         retrieval_policy=query.get('policy') or retrieval_policy or 'legacy',
+        query_core_terms_total=len(query.get('core_terms') or []),
+        query_core_terms_projected=min(len(query.get('core_terms') or []),
+                                       layered.resolve_limits(limits)['max_array_items']),
         raw_count=ranking.get('raw_count'),
         filtered_reasons=copy.deepcopy(ranking.get('filtered_reasons') or {}),
         returned_count=injection.get('returned_count'),
@@ -3929,7 +3948,8 @@ def _run_task_group(ctx, task, l1_outcome, n_outcome=None):
 
     task_projection = ctx['task_projection']
     l2_summary['projection'] = _projection_summary(
-        task_projection, retrieval_policy=ctx.get('retrieval_policy'))
+        task_projection, retrieval_policy=ctx.get('retrieval_policy'),
+        limits=runtime.limits)
     l2_summary['frozen_projection_digest'] = digest(task_projection)
 
     # ---- Group T: reuse N's NL plan and convert it to lightweight BIR ----
@@ -4082,10 +4102,12 @@ def _run_task_group(ctx, task, l1_outcome, n_outcome=None):
 
     # ---- Groups N and D: L2 plan from shared L1 + frozen projection ----
     l2_call_proj = runtime.handoff(
-        l1_message, 'L2', local_projection=copy.deepcopy(task_projection),
+        l1_message, 'L2', local_projection=_bounded_retrieval_projection(
+            task_projection, limits=runtime.limits),
         trajectory_id=trajectory_id, trusted_event=l1_event)
     l2_summary['call_projection'] = _projection_summary(
-        task_projection, l2_call_proj, retrieval_policy=ctx.get('retrieval_policy'))
+        task_projection, l2_call_proj, retrieval_policy=ctx.get('retrieval_policy'),
+        limits=runtime.limits)
     if group == 'N':
         schema = old_exp.nl_plan_output_schema(l2_call_proj)
         validator = old_exp.nl_plan_validator(l2_call_proj)
@@ -5205,6 +5227,7 @@ def run_experiment(*, environ=None, transport=None, store_root=None, config_path
                 catalog_digest=record['catalog_digest'],
                 provider_digest=record['provider_digest'],
                 query_digest=record['query_digest'],
+                query_core_terms_total=record['query_core_terms_total'],
                 raw_count=record['raw_count'],
                 filtered_reasons=copy.deepcopy(record['filtered_reasons']),
                 returned_count=record['returned_count'], abstained=record['abstained'],
@@ -5231,6 +5254,7 @@ def run_experiment(*, environ=None, transport=None, store_root=None, config_path
                 catalog_digest=record['catalog_digest'],
                 provider_digest=record['provider_digest'],
                 query_digest=record['query_digest'],
+                query_core_terms_total=record['query_core_terms_total'],
                 raw_count=record['raw_count'],
                 filtered_reasons=copy.deepcopy(record['filtered_reasons']),
                 returned_count=record['returned_count'], abstained=record['abstained'],
