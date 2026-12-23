@@ -295,6 +295,45 @@ class LightweightNDTEntryTests(unittest.TestCase):
                             for row in missing['task_results']))
         self.assertFalse(any(row['role'] == 'L3' for row in missing_requests))
 
+    def test_l1_missing_fact_does_not_stop_next_task(self):
+        first = _tiny_task('missing-first', missing=True)
+        second = _tiny_task('normal-second')
+        summary, requests, stores, _, shared = self._run(
+            [first, second], handler_options={'l1_gap_nodes': [first['id']]})
+        results = {(row['task_id'], row['group']): row
+                   for row in summary['task_results']}
+        for group in ('N', 'D', 'T'):
+            missing = results[(first['id'], group)]
+            self.assertEqual(missing['state'], 'MISSING_FACT_REQUESTED_L1')
+            self.assertTrue(missing['correct_handling'])
+            self.assertTrue(missing['gap_decisions'])
+            self.assertIs(missing['training_eligible'], False)
+            self.assertEqual(results[(second['id'], group)]['state'], 'COMPLETED')
+            self.assertIs(results[(second['id'], group)]['training_eligible'], False)
+        self.assertIsNone(summary['stop_reason'])
+        self.assertTrue(summary['probe_gate']['passed'])
+        self.assertIsNone(summary['frozen_projections'][first['id']]['model_projection_digest'])
+        self.assertIsNotNone(summary['frozen_projections'][second['id']]['model_projection_digest'])
+        self.assertFalse(any(row['role'] != 'L1' and
+                             row['projection'].get('node_id') == first['id']
+                             for row in requests))
+        self.assertTrue(any(row['role'] == 'L3' and
+                            row['projection'].get('node_id') == second['id']
+                            for row in requests))
+        resolution = [row for row in shared
+                      if row.get('kind') == 'layered-l1-resolution'
+                      and row.get('node_id') == first['id']]
+        self.assertTrue(resolution)
+        self.assertIsNone(resolution[-1]['accepted_content_ref'])
+        frozen = [row for row in shared
+                  if row.get('kind') == ndt.FROZEN_PROJECTION_KIND
+                  and row.get('task_id') == first['id']]
+        self.assertEqual(len(frozen), 1)
+        self.assertEqual(frozen[0]['retrieval_policy'], 'core_v1')
+        self.assertIs(frozen[0]['training_eligible'], False)
+        for rows in stores.values():
+            self.assertFalse(any(row.get('kind') == 'training-export' for row in rows))
+
     def test_lightweight_preflight_zero_http_and_explicit_three_variables(self):
         def forbidden(request):
             raise AssertionError('preflight must not send HTTP requests')

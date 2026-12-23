@@ -5172,6 +5172,11 @@ def run_experiment(*, environ=None, transport=None, store_root=None, config_path
         # ---- frozen retrieval projection (same for N/D/T) ----
         l1_content = ((outcome.get('message') or {}).get('content')
                       if isinstance(outcome.get('message'), dict) else None)
+        l1_resolution = outcome.get('l1_resolution')
+        l1_accepted = (l1_resolution.get('accepted_content_ref') is not None
+                       if isinstance(l1_resolution, dict) else
+                       isinstance(l1_content, dict)
+                       and not ablation._l1_has_blocking_holes(l1_content))
         frozen = None
         legacy_frozen = None
         try:
@@ -5183,10 +5188,12 @@ def run_experiment(*, environ=None, transport=None, store_root=None, config_path
                 task, l1_content=l1_content, retrieval_top_n=retrieval_top_n,
                 retrieval_max_chars=retrieval_max_chars,
                 retrieval_policy=retrieval_policy, view=view)
-                if view == layered.LIGHTWEIGHT_VIEW else legacy_frozen)
+                if view == layered.LIGHTWEIGHT_VIEW and l1_accepted else legacy_frozen)
             record = _freeze_projection_record(
                 task, legacy_frozen, l1_digest=(digest(l1_content) if isinstance(l1_content, dict) else None))
-            record['model_projection_digest'] = digest(frozen)
+            record['model_projection_digest'] = (digest(frozen)
+                                                 if view != layered.LIGHTWEIGHT_VIEW or l1_accepted
+                                                 else None)
             record['view'] = view
             frozen_projections[task['id']] = frozen
             frozen_metadata[task['id']] = dict(
