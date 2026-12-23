@@ -7,7 +7,7 @@ from pathlib import Path
 
 from .common.schema import canonical, digest, validate
 from .common.storage import safe
-from .training_admission import lineage_key
+from .training_admission import admit_view, lineage_key
 
 FEATURES = ("sample_id", "task_type", "trajectory_id", "step", "prompt", "completion", "metadata_json")
 VERSION_KEYS = ("profile", "validator", "catalog", "provider", "prompt", "schema", "scorer")
@@ -76,12 +76,77 @@ def lineage_index(records):
     return index
 
 
+def _resolve_source_index(admission, source_index, view_index, view_manifest=None):
+    candidates = []
+    for name, value in (("source_index", source_index), ("view_index", view_index),
+                        ("view_manifest", view_manifest)):
+        if value is not None:
+            candidates.append((name, value))
+    for attr in ("source_index", "view_index", "view_manifest"):
+        if admission is None:
+            continue
+        value = getattr(admission, attr, None)
+        if value is not None:
+            candidates.append((attr, value))
+    if not candidates:
+        return None
+    first_name, first = candidates[0]
+    for name, value in candidates[1:]:
+        if value != first:
+            raise ValueError(f"conflicting source indexes: {first_name} vs {name}")
+    return first
+
+
+def _record_view_markers(record):
+    """Detect records that declare an experiment/view origin without an index.
+
+    The task_record schema stays closed, so this is a conservative fallback
+    for obvious cross-language/view identifiers; the trusted source index is
+    the primary gate.
+    """
+    values = []
+    for field in ("record_id", "label_scope", "task_family"):
+        value = record.get(field)
+        if isinstance(value, str):
+            values.append(value)
+    for field in ("lineage", "clone_hashes"):
+        value = record.get(field)
+        if isinstance(value, (list, tuple, set)):
+            values.extend(item for item in value if isinstance(item, str))
+    for ref in record.get("source_refs") or []:
+        if isinstance(ref, dict):
+            values.extend(str(ref.get(key)) for key in
+                          ("repo", "path", "task_family", "purpose") if ref.get(key))
+        elif isinstance(ref, str):
+            values.append(ref)
+    return any(
+        "cross_language_probe" in value
+        or "cross-language-probe" in value
+        or value.startswith("lw-view:")
+        for value in values
+    )
+
+
 def export(records, destination, *, debug=False, current_versions, exclusions_verified=False,
-           excluded_lineages=(), parquet=False, admission=None, lineage_index_output=None):
+           excluded_lineages=(), parquet=False, admission=None, lineage_index_output=None,
+           source_index=None, view_index=None, view_manifest=None,
+           require_source_index=False):
     records = list(records)
     for record in records:
         validate("task_record", record)
     mapping = groups(records)  # Build before filtering so alternate views remain in the same split.
+    trusted_index = _resolve_source_index(admission, source_index, view_index, view_manifest)
+    if getattr(admission, "requires_source_index", False):
+        require_source_index = True
+    view_reasons = {}
+    group_view_reasons = {}
+    if trusted_index is not None:
+        for row in records:
+            reasons = admit_view(row, trusted_index)
+            if reasons:
+                view_reasons[row["record_id"]] = reasons
+                group = mapping[row["record_id"]]
+                group_view_reasons.setdefault(group, reasons[0])
     if lineage_index_output is None:
         lineage_index_output = bool(getattr(admission, "lineage_index_enabled", False))
     lineage = lineage_index(records) if lineage_index_output else None
@@ -102,6 +167,14 @@ def export(records, destination, *, debug=False, current_versions, exclusions_ve
             safe(row)
         except ValueError:
             reason = "sensitive"
+        if reason is None and not debug:
+            view_rejection = view_reasons.get(row["record_id"])
+            if view_rejection:
+                reason = view_rejection[0]
+            elif group in group_view_reasons:
+                reason = "cross_arm_same_group"
+            elif trusted_index is None and (require_source_index or _record_view_markers(row)):
+                reason = "missing_source_index"
         if reason is None and group in blocked_groups:
             reason = "evaluation_lineage"
         if reason is None and row["versions"] != current_versions:

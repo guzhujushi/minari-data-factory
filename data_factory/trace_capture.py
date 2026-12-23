@@ -15,8 +15,10 @@ from typing import Any
 
 try:  # support both package and data_factory-on-sys.path imports
     from .common.schema import canonical, digest
+    from .common.storage import safe as _store_safe
 except ImportError:  # pragma: no cover - exercised by script-style imports
     from common.schema import canonical, digest
+    from common.storage import safe as _store_safe
 
 
 REDACTION_RULES_VERSION = "ara-trace-redaction-v2"
@@ -24,6 +26,26 @@ REDACTION_RULES_VERSION = "ara-trace-redaction-v2"
 MANIFEST_KIND = "ara-trace-run-manifest"
 MANIFEST_SCHEMA_VERSION = "ara-trace-manifest-v1"
 MANIFEST_RECORD_PREFIX = "ara-trace-manifest:"
+
+VIEW_RECORD_KIND = "lw-view-record"
+VIEW_RECORD_SCHEMA_VERSION = "lw-view-01"
+VIEW_SOURCE_INDEX_SCHEMA = "df-view-source-index-0.1"
+VIEW_REQUIRED_FIELDS = (
+    "run", "node", "origin", "parent", "arm", "invocation",
+    "projection_ref", "raw_ref", "expanded_ref", "event_ref",
+    "check_refs", "source_refs", "versions", "purpose", "training_eligible",
+)
+VIEW_VERSION_FIELDS = ("mode", "profile", "template", "policy", "catalog", "code")
+_VIEW_DERIVED_FIELDS = frozenset({"record_id", "view_ref", "view_digest", "record_digest"})
+_VIEW_VERSION_ALIASES = {
+    "mode": ("mode", "view"),
+    "profile": ("profile", "profile_id"),
+    "template": ("template", "template_digest", "prompt_template"),
+    "policy": ("policy", "policy_digest"),
+    "catalog": ("catalog", "catalog_digest"),
+    "code": ("code", "code_digest"),
+}
+_HEX64 = re.compile(r"^[0-9a-f]{64}$")
 
 _PLACEHOLDER_CREDENTIAL_KEY = "[REDACTED:credential_key]"
 _PLACEHOLDER_BEARER = "[REDACTED:bearer_token]"
@@ -928,3 +950,328 @@ def verify_trace_completeness(store: Any, *, run_id: str) -> dict:
         "gaps": gaps,
         "training_eligible": False,
     }
+
+
+def _is_hex_ref(value: Any) -> bool:
+    return isinstance(value, str) and _HEX64.fullmatch(value) is not None
+
+
+def _version_value(value: Any) -> str | None:
+    if isinstance(value, str) and value.strip():
+        return value
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return str(value)
+    if isinstance(value, Mapping):
+        for key in ("digest", "sha256", "version", "id", "revision"):
+            candidate = value.get(key)
+            if isinstance(candidate, str) and candidate.strip():
+                return candidate
+    return None
+
+
+def _canonical_view_versions(versions: Any) -> dict:
+    if not isinstance(versions, Mapping):
+        raise ValueError("record_view versions must be a mapping")
+    normalized = {}
+    missing = []
+    for key, aliases in _VIEW_VERSION_ALIASES.items():
+        for alias in aliases:
+            value = _version_value(versions.get(alias))
+            if value is not None:
+                normalized[key] = value
+                break
+        else:
+            missing.append(key)
+    if missing:
+        raise ValueError("record_view versions missing: " + ", ".join(missing))
+    # Keep the explicit code-digest spelling alongside the proposal's labels.
+    normalized["code_digest"] = normalized["code"]
+    alias_names = {alias for aliases in _VIEW_VERSION_ALIASES.values() for alias in aliases}
+    for key, value in versions.items():
+        if key not in normalized and key not in alias_names:
+            normalized[key] = copy.deepcopy(value)
+    return normalized
+
+
+def view_record_digest(record: Any) -> str:
+    """Return the content digest of a view record body without derived refs."""
+    if not isinstance(record, Mapping):
+        raise ValueError("view record must be a mapping")
+    body = {key: copy.deepcopy(value) for key, value in record.items()
+            if key not in _VIEW_DERIVED_FIELDS}
+    return _digest_value(body)
+
+
+def _lookup_raw_record(store: Any, record_id: str) -> Any:
+    getter = getattr(store, "get", None)
+    if callable(getter):
+        try:
+            found = getter("raw", record_id)
+            if found is not None:
+                return found
+        except Exception:
+            pass
+    reader = getattr(store, "records", None)
+    if callable(reader):
+        try:
+            for row in reader("raw"):
+                if (isinstance(row, Mapping)
+                        and (row.get("record_id") == record_id or row.get("id") == record_id)):
+                    return row
+        except Exception:
+            pass
+    return None
+
+
+def _artifact_ref_reasons(store: Any, field: str, value: Any) -> list[str]:
+    if value is None:
+        return []
+    if not isinstance(value, str) or not value.strip():
+        return [f"invalid_artifact_ref:{field}"]
+    if not _is_hex_ref(value):
+        # Opaque references (for example a domain event ID) are not content
+        # addressed and cannot be digest-verified here.
+        return []
+    reader = getattr(store, "read", None)
+    if not callable(reader):
+        return [f"artifact_reader_unavailable:{field}"]
+    try:
+        reader(value)
+    except FileNotFoundError:
+        return [f"missing_artifact:{field}"]
+    except ValueError:
+        return [f"digest_mismatch:{field}"]
+    except OSError:
+        return [f"missing_artifact:{field}"]
+    except Exception:
+        return [f"artifact_unreadable:{field}"]
+    return []
+
+
+def _parent_reasons(store: Any, parent: Any, seen: set[str] | None = None,
+                    depth: int = 0) -> list[str]:
+    if parent is None:
+        return []
+    if depth > 64:
+        return ["parent_cycle"]
+    if not isinstance(parent, str) or not parent.strip():
+        return ["invalid_parent"]
+    seen = set() if seen is None else seen
+    if parent in seen:
+        return ["parent_cycle"]
+    seen.add(parent)
+    if _is_hex_ref(parent):
+        reader = getattr(store, "read", None)
+        if not callable(reader):
+            return ["missing_parent"]
+        try:
+            value = reader(parent)
+        except FileNotFoundError:
+            return ["missing_parent"]
+        except ValueError:
+            return ["parent_digest_mismatch"]
+        except Exception:
+            return ["missing_parent"]
+    else:
+        value = _lookup_raw_record(store, parent)
+        if value is None:
+            return ["missing_parent"]
+    if not isinstance(value, Mapping):
+        return ["invalid_parent"]
+    if value.get("training_eligible") is True:
+        return ["parent_training_eligible"]
+    expected = value.get("view_digest") or value.get("record_digest")
+    if expected is not None:
+        actual = view_record_digest(value) if (
+            value.get("kind") == VIEW_RECORD_KIND or "view_digest" in value
+        ) else _digest_value(value)
+        if expected != actual:
+            return ["parent_digest_mismatch"]
+    nested = value.get("parent")
+    if nested is not None:
+        reasons = _parent_reasons(store, nested, seen, depth + 1)
+        if reasons:
+            return reasons
+    return []
+
+
+def _append_once(store: Any, channel: str, record_id: str, payload: Any) -> str:
+    getter = getattr(store, "get", None)
+    existing = None
+    if callable(getter):
+        try:
+            existing = getter(channel, record_id)
+        except Exception:
+            existing = None
+    if existing is not None:
+        if _payload_equal(existing, payload):
+            return "duplicate"
+        raise ValueError(
+            f"conflicting immutable record ID: channel={channel}, id={record_id}"
+        )
+    result = store.append(channel, record_id, payload)
+    if result == "duplicate" and callable(getter):
+        existing = getter(channel, record_id)
+        if existing is not None and not _payload_equal(existing, payload):
+            raise ValueError(
+                f"conflicting immutable record ID: channel={channel}, id={record_id}"
+            )
+    return result
+
+
+def record_view(store: Any, row: dict) -> str:
+    """Persist one redacted lw view-lineage association record.
+
+    Required association fields are ``run``, ``node``, ``origin``, ``parent``,
+    ``arm``, ``invocation``, ``projection_ref``, ``raw_ref``, ``expanded_ref``,
+    ``event_ref``, ``check_refs``, ``source_refs``, ``versions``, ``purpose``
+    and ``training_eligible``.  A root may set ``parent`` to ``None``.  Every
+    null or empty artifact slot must carry an explicit reason in
+    ``null_reasons``.  Records are redacted before storage; a missing parent or
+    a mismatched parent/artifact digest is isolated in the Store quarantine
+    channel instead of the raw channel.
+    """
+
+    if store is None or not callable(getattr(store, "append", None)) or not callable(
+            getattr(store, "artifact", None)):
+        raise ValueError("record_view requires a Store with artifact/append")
+    if not isinstance(row, Mapping):
+        raise ValueError("record_view row must be a mapping")
+    missing = [field for field in VIEW_REQUIRED_FIELDS if field not in row]
+    if missing:
+        raise ValueError("record_view missing required fields: " + ", ".join(missing))
+    if row.get("training_eligible") is not False:
+        raise ValueError("record_view training_eligible must remain False")
+    for field in ("run", "node", "origin", "arm", "invocation", "purpose"):
+        value = row.get(field)
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"record_view {field} must be a nonempty string")
+    if not isinstance(row.get("versions"), Mapping):
+        raise ValueError("record_view versions must be a mapping")
+    versions = _canonical_view_versions(row["versions"])
+    check_refs = row.get("check_refs")
+    source_refs = row.get("source_refs")
+    if not isinstance(check_refs, list):
+        raise ValueError("record_view check_refs must be a list")
+    if not isinstance(source_refs, list):
+        raise ValueError("record_view source_refs must be a list")
+
+    supplied_reasons = row.get("null_reasons")
+    if supplied_reasons is None:
+        supplied_reasons = row.get("artifact_reasons")
+    if supplied_reasons is None:
+        supplied_reasons = row.get("reasons")
+    if supplied_reasons is None:
+        supplied_reasons = {}
+    if not isinstance(supplied_reasons, Mapping):
+        raise ValueError("record_view null_reasons must be a mapping")
+    null_reasons = {
+        str(key): str(value) for key, value in supplied_reasons.items()
+        if isinstance(value, str) and value.strip()
+    }
+
+    quarantine_reasons: list[str] = []
+    parent = row.get("parent")
+    quarantine_reasons.extend(_parent_reasons(store, parent))
+    if parent is None:
+        null_reasons.setdefault("parent", "root")
+    for field in ("projection_ref", "raw_ref", "expanded_ref", "event_ref"):
+        value = row.get(field)
+        if value is None:
+            null_reasons.setdefault(field, "not_produced")
+        elif field in {"projection_ref", "raw_ref", "expanded_ref"} and not _is_hex_ref(value):
+            quarantine_reasons.append(f"invalid_artifact_ref:{field}")
+        else:
+            quarantine_reasons.extend(_artifact_ref_reasons(store, field, value))
+    if not check_refs:
+        null_reasons.setdefault("check_refs", "not_applicable")
+    else:
+        for index, ref in enumerate(check_refs):
+            if not isinstance(ref, str) or not ref.strip():
+                quarantine_reasons.append(f"invalid_check_ref:{index}")
+            else:
+                quarantine_reasons.extend(
+                    _artifact_ref_reasons(store, f"check_refs[{index}]", ref)
+                )
+    if not source_refs:
+        null_reasons.setdefault("source_refs", "not_applicable")
+    else:
+        for index, ref in enumerate(source_refs):
+            if isinstance(ref, str):
+                if not ref.strip():
+                    quarantine_reasons.append(f"invalid_source_ref:{index}")
+            elif isinstance(ref, Mapping):
+                sha = ref.get("sha256")
+                if sha is not None and not _is_hex_ref(sha):
+                    quarantine_reasons.append(f"invalid_source_digest:{index}")
+                artifact_ref = ref.get("artifact_ref") or ref.get("ref")
+                if artifact_ref is not None:
+                    quarantine_reasons.extend(
+                        _artifact_ref_reasons(store, f"source_refs[{index}]", artifact_ref)
+                    )
+            else:
+                quarantine_reasons.append(f"invalid_source_ref:{index}")
+
+    claimed_digest = row.get("record_digest") or row.get("payload_digest")
+    if claimed_digest is not None:
+        unsigned = {
+            key: value for key, value in row.items()
+            if key not in {"record_digest", "payload_digest", "view_ref", "view_digest"}
+        }
+        if not isinstance(claimed_digest, str) or claimed_digest != _digest_value(unsigned):
+            quarantine_reasons.append("record_digest_mismatch")
+
+    redacted, redactions, replay_exact = redact_payload(dict(row))
+    redacted, _ = _store_safe_manifest_view(redacted)
+    if not isinstance(redacted, Mapping):
+        raise ValueError("record_view redaction did not produce an object")
+    _store_safe(redacted)
+
+    body = copy.deepcopy(dict(redacted))
+    for derived in _VIEW_DERIVED_FIELDS | {"payload_digest"}:
+        body.pop(derived, None)
+    body["version"] = VIEW_RECORD_SCHEMA_VERSION
+    body["kind"] = VIEW_RECORD_KIND
+    body["versions"] = versions
+    body["training_eligible"] = False
+    body["null_reasons"] = null_reasons
+    body["redactions"] = redactions
+    body["replay_exact"] = replay_exact
+    body["redaction_rules_version"] = REDACTION_RULES_VERSION
+    body["parent"] = copy.deepcopy(redacted.get("parent"))
+    for field in ("projection_ref", "raw_ref", "expanded_ref", "event_ref"):
+        body[field] = copy.deepcopy(redacted.get(field))
+    body["check_refs"] = copy.deepcopy(redacted.get("check_refs"))
+    body["source_refs"] = copy.deepcopy(redacted.get("source_refs"))
+    _store_safe(body)
+
+    view_ref = store.artifact(body)
+    body_digest = _digest_value(body)
+    if view_ref != body_digest:
+        raise ValueError("record_view artifact digest mismatch")
+    identity = {
+        "run": body["run"], "node": body["node"], "origin": body["origin"],
+        "arm": body["arm"], "invocation": body["invocation"], "purpose": body["purpose"],
+    }
+    record_id = "lw-view:" + _digest_value(identity)
+
+    if quarantine_reasons:
+        qreasons = sorted(set(quarantine_reasons))
+        quarantined = dict(
+            body, record_id=record_id, attempted_record_id=record_id,
+            view_ref=view_ref, view_digest=body_digest, record_digest=body_digest,
+            kind="lw-view-quarantine", quarantine_reasons=qreasons,
+            training_eligible=False,
+        )
+        quarantine_id = "lw-view-quarantine:" + _digest_value(
+            [record_id, qreasons, body_digest]
+        )
+        _append_once(store, "quarantine", quarantine_id, quarantined)
+        return quarantine_id
+
+    stored = dict(
+        body, record_id=record_id, view_ref=view_ref, view_digest=body_digest,
+        record_digest=body_digest,
+    )
+    _append_once(store, "raw", record_id, stored)
+    return record_id

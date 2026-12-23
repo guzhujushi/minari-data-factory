@@ -31,6 +31,7 @@ from typing import Any, Mapping
 from .common.feedback import ConstraintError
 from .common.schema import SchemaError, canonical, digest
 from .teacher_tools import public
+from .trace_capture import record_view  # re-exported trace/export gate entry point
 
 TRACE_LEDGER_VERSION = "trace-ledger-0.1"
 CALL_RECORD_KIND = "trace-ledger-call"

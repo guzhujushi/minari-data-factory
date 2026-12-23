@@ -19,7 +19,13 @@ from data_factory.primitive_ingest import (
 )
 from data_factory.reverse_translate import analyze_slices
 from data_factory.runner import M3Runner, ScriptedTeacher
-from data_factory.training_admission import D2Admission, M3Admission, make_admission
+from data_factory.training_admission import (
+    D2Admission,
+    M3Admission,
+    admit_view,
+    build_view_source_index,
+    make_admission,
+)
 from tests.test_m3_runner import (
     SOURCE,
     TOP_CANDIDATE,
@@ -433,6 +439,168 @@ class M3ExportTests(StoreCase):
                admission=admission)
 
         self.assertFalse((self.root / "d2-debug" / "lineage_index.json").exists())
+
+
+class ViewLineageGateTests(StoreCase):
+    """Work-order F: trusted view/source index blocks experiments and derivatives."""
+
+    VIEW_VERSIONS = {
+        "mode": "lw/0.1", "profile": "python-3.12:r3",
+        "template": "a" * 64, "policy": "b" * 64,
+        "catalog": "c" * 64, "code": "d" * 64,
+    }
+
+    def runner(self, *, task=None, teacher=None, resume="view-gate-fixture"):
+        return M3Runner(
+            self.store, task or make_task(), "rev-1",
+            teacher or RealModeFixtureTeacher([
+                action("REQUIRE", query=TOP_CANDIDATE), action("VERIFY"), action("CLOSE")]),
+            slicing=analyze_slices(SOURCE, "fixture.py"), oracle=FixtureOracle(),
+            verifier=FixtureVerifier(), resume=resume,
+        )
+
+    def review_policy(self, records):
+        return {
+            "version": "m3-admission-0.1",
+            "reviews": {
+                digest(record): {
+                    "reviewer": "local-fixture-operator", "decision": "approved",
+                    "license": "allowed", "contamination": "clean",
+                    "license_evidence": "local fixture only",
+                    "contamination_evidence": "checked against EXCLUSION_v0.1.md",
+                    "reviewed_at": "2026-11-28T03:00:00+00:00",
+                }
+                for record in records
+            },
+        }
+
+    def entry(self, record, **overrides):
+        row = {
+            "record_id": record["record_id"],
+            "purpose": "formal_training",
+            "training_eligible": False,
+            "parent": None,
+            "arm": "formal",
+            "license": "allowed",
+            "contamination": "clean",
+            "lineage": list(record["lineage"]),
+            "clone_hashes": list(record["clone_hashes"]),
+            "task_family": record["task_family"],
+            "task_id": record["task_id"],
+            "trajectory_id": record["trajectory_id"],
+            "versions": copy.deepcopy(self.VIEW_VERSIONS),
+        }
+        row.update(overrides)
+        return row
+
+    def real_record(self):
+        run = self.runner().run()
+        record = run["records"][-1]["reasoning_action"]
+        self.assertEqual(run["terminal"], "PASS")
+        return record
+
+    def test_cross_arm_same_group_is_rejected_even_with_m3_admission(self):
+        record = self.real_record()
+        formal = self.entry(record)
+        probe = self.entry(
+            record,
+            record_id="probe-same-group",
+            purpose="cross_language_probe",
+            arm="cross_language_probe",
+            lineage=list(record["lineage"]),
+            clone_hashes=list(record["clone_hashes"]),
+            task_family=record["task_family"],
+            task_id="probe-task",
+            trajectory_id="probe-trajectory",
+        )
+        manifest = build_view_source_index([formal, probe])
+        self.assertIn("cross_arm_same_group", admit_view(record, manifest))
+
+        policy = self.review_policy([record])
+        result = export([record], self.root / "cross-arm-blocked",
+                        current_versions=record["versions"],
+                        admission=M3Admission(self.store, policy),
+                        source_index=manifest)
+        self.assertEqual(result["rows"], 0)
+        self.assertIn("cross_arm_same_group", result["filters"])
+
+    def test_missing_license_forged_eligible_replay_lost_parent_and_contamination(self):
+        cases = [
+            ("missing-license", {"license": None}, "missing_license"),
+            ("forged-eligible", {"training_eligible": True}, "forged_training_eligible"),
+            ("replay", {"replay": True}, "replay_not_admitted"),
+            ("lost-parent", {"_drop_parent": True}, "missing_parent"),
+            ("contamination", {"contamination": "excluded"}, "contamination_excluded"),
+            ("probe", {"purpose": "cross_language_probe"}, "cross_language_probe_excluded"),
+        ]
+        for index, (name, overrides, expected) in enumerate(cases):
+            with self.subTest(case=name):
+                record = task_record(name, lineage=["fixture/" + name],
+                                     clone_hashes=["clone-" + name],
+                                     family="family-" + name, task_id="task-" + name,
+                                     trajectory_id="traj-" + name)
+                values = dict(overrides)
+                drop_parent = values.pop("_drop_parent", False)
+                entry = self.entry(record, **values)
+                if entry.get("license") is None:
+                    entry.pop("license", None)
+                if drop_parent:
+                    entry.pop("parent", None)
+                manifest = build_view_source_index([entry])
+                result = export([record], self.root / ("empty-admission-" + str(index)),
+                                current_versions=VERSIONS, exclusions_verified=True,
+                                source_index=manifest)
+                self.assertEqual(result["rows"], 0, (name, result["filters"]))
+                self.assertIn(expected, result["filters"], (name, result["filters"]))
+
+    def test_missing_source_index_and_view_marker_are_rejected(self):
+        normal = task_record("normal-legacy")
+        missing = export([normal], self.root / "required-view-index",
+                         current_versions=VERSIONS, exclusions_verified=True,
+                         require_source_index=True)
+        self.assertEqual(missing["rows"], 0)
+        self.assertIn("missing_source_index", missing["filters"])
+
+        marked = task_record("view-derived", lineage=["cross_language_probe/repo"])
+        without_index = export([marked], self.root / "view-without-index",
+                               current_versions=VERSIONS, exclusions_verified=True)
+        self.assertEqual(without_index["rows"], 0)
+        self.assertIn("missing_source_index", without_index["filters"])
+
+        empty_index = export([normal], self.root / "empty-view-index",
+                             current_versions=VERSIONS, exclusions_verified=True,
+                             source_index={})
+        self.assertEqual(empty_index["rows"], 0)
+        self.assertIn("missing_source_index", empty_index["filters"])
+
+    def test_cross_language_probe_cannot_bypass_m3_admission(self):
+        record = self.real_record()
+        probe = self.entry(record, purpose="cross_language_probe",
+                           arm="cross_language_probe")
+        manifest = build_view_source_index([probe])
+        policy = self.review_policy([record])
+        result = export([record], self.root / "probe-bypass",
+                        current_versions=record["versions"],
+                        admission=M3Admission(self.store, policy),
+                        source_index=manifest)
+        self.assertEqual(result["rows"], 0)
+        self.assertIn("cross_language_probe_excluded", result["filters"])
+
+    def test_debug_export_has_separate_manifest_and_never_training(self):
+        record = task_record("debug-probe", lineage=["cross_language_probe/repo"])
+        probe = self.entry(record, purpose="cross_language_probe",
+                           lineage=["cross_language_probe/repo"])
+        manifest = build_view_source_index([probe])
+        formal = export([record], self.root / "formal-debug-closed",
+                        current_versions=VERSIONS, exclusions_verified=True,
+                        source_index=manifest)
+        self.assertEqual(formal["rows"], 0)
+        self.assertEqual(formal["mode"], "training")
+        debug = export([record], self.root / "debug-separate", debug=True,
+                       current_versions=VERSIONS, source_index=manifest)
+        self.assertEqual(debug["mode"], "debug")
+        self.assertEqual(debug["rows"], 1)
+        self.assertNotEqual(formal["mode"], debug["mode"])
 
 
 if __name__ == "__main__":

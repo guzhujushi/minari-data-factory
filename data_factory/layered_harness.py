@@ -79,8 +79,13 @@ from .trace_ledger import (
     is_unknown_outcome,
     utc_now,
 )
+from .trace_capture import record_view as record_view_record
+
+record_view = record_view_record
+from .language_view import LANGUAGE_PROFILE_ID, LANGUAGE_PROFILE_REVISION
 
 LAYERED_VERSION = 'layered-demo-harness-0.1'
+LAYERED_CODE_DIGEST = digest({'file': Path(__file__).read_text(encoding='utf-8')})
 LEGACY_VIEW = 'legacy'
 LIGHTWEIGHT_VIEW = lw.LIGHTWEIGHT_VIEW
 SUPPORTED_VIEWS = (LEGACY_VIEW, LIGHTWEIGHT_VIEW)
@@ -1941,13 +1946,21 @@ def _handoff_gap_metadata(from_role, content, *, trusted_event=None, require_eve
 class LayeredTrajectory:
     """Append-only trajectory records; every role invocation is role-annotated."""
 
-    def __init__(self, store=None):
+    def __init__(self, store=None, *, purpose='layered_trace', arm='layered',
+                 versions=None, limits=None, routing_mode=None):
         self.store = store
         self.records = []
         self.handoffs = []
         self.verifications = []
+        self.views = []
         self._record_ids = set()
         self._record_by_id = {}
+        self._view_ids = set()
+        self.purpose = str(purpose)
+        self.arm = str(arm)
+        self._version_overrides = copy.deepcopy(versions or {})
+        self.limits = copy.deepcopy(limits) if isinstance(limits, dict) else {}
+        self.routing_mode = str(routing_mode or 'legacy')
 
     def _artifact(self, value):
         if self.store is None or value is None:
@@ -1957,6 +1970,15 @@ class LayeredTrajectory:
         except (ValueError, TypeError):
             return None
         return self.store.artifact(value)
+
+    def _store_artifact_safe(self, value):
+        if self.store is None or value is None:
+            return None
+        try:
+            public(value)
+            return self.store.artifact(value)
+        except (ValueError, TypeError):
+            return None
 
     def _persist_and_index(self, record_id, entry):
         """Persist idempotently and return True only when newly seen in memory.
@@ -1999,6 +2021,108 @@ class LayeredTrajectory:
         if self._persist_and_index(record_id, entry):
             self.records.append(copy.deepcopy(entry))
         return copy.deepcopy(entry)
+
+    def _view_versions(self, entry):
+        mode = entry.get('view') or entry.get('mode') or LEGACY_VIEW
+        profile = f'{LANGUAGE_PROFILE_ID}:r{LANGUAGE_PROFILE_REVISION}'
+        template = entry.get('template_digest')
+        if not isinstance(template, str) or not template:
+            template = digest({'role': entry.get('role'), 'version': LAYERED_VERSION})
+        policy = digest({'routing_mode': self.routing_mode, 'limits': self.limits,
+                         'version': LAYERED_VERSION})
+        catalog = entry.get('catalog_digest')
+        if not isinstance(catalog, str) or not catalog:
+            catalog = digest({'catalog': 'layered-harness', 'version': LAYERED_VERSION})
+        versions = {
+            'mode': str(mode),
+            'profile': str(profile),
+            'template': str(template),
+            'policy': str(policy),
+            'catalog': str(catalog),
+            'code': LAYERED_CODE_DIGEST,
+            'code_digest': LAYERED_CODE_DIGEST,
+        }
+        for key, value in self._version_overrides.items():
+            if isinstance(value, str) and value.strip():
+                versions[key] = value
+        return versions
+
+    def _find_view_record(self, invocation):
+        target = str(invocation)
+        for row in self.views:
+            if (isinstance(row, dict) and row.get('kind') == 'lw-view-record'
+                    and str(row.get('invocation')) == target):
+                return row
+        if self.store is not None:
+            try:
+                for row in self.store.records('raw'):
+                    if (isinstance(row, dict) and row.get('kind') == 'lw-view-record'
+                            and str(row.get('invocation')) == target):
+                        return row
+            except Exception:
+                return None
+        return None
+
+    def record_view(self, row):
+        """Persist one redacted view-lineage association record via Store."""
+        if self.store is None:
+            raise ValueError('a Store is required to record a view')
+        record_id = record_view_record(self.store, row)
+        stored = None
+        try:
+            stored = self.store.get('raw', record_id)
+            if stored is None:
+                stored = self.store.get('quarantine', record_id)
+        except Exception:
+            stored = None
+        if stored is not None and record_id not in self._view_ids:
+            self._view_ids.add(record_id)
+            self.views.append(copy.deepcopy(stored))
+        return record_id
+
+    def _record_invocation_view(self, entry):
+        if self.store is None:
+            return None
+        run = entry.get('run_id') or entry.get('trajectory_id') or 'unknown'
+        node = entry.get('node_id') or 'root'
+        origin = entry.get('origin') or node
+        arm = entry.get('arm') or self.arm
+        invocation = entry.get('invocation_id') or entry.get('attempt_id') or 'unknown'
+        projection_ref = entry.get('projection_ref')
+        raw_ref = entry.get('raw_ref')
+        expanded_ref = entry.get('expanded_ref')
+        if expanded_ref is None and isinstance(entry.get('expanded_summary'), dict):
+            expanded_ref = self._store_artifact_safe(entry['expanded_summary'])
+        event_ref = entry.get('event_ref') or entry.get('event_id')
+        check_refs = list(entry.get('check_refs') or [])
+        source_refs = list(entry.get('source_refs') or [])
+        reasons = {}
+        if entry.get('parent') is None:
+            reasons['parent'] = 'root'
+        if projection_ref is None:
+            reasons['projection_ref'] = (
+                'rejected_before_projection' if entry.get('status') == 'REJECTED'
+                else 'not_produced')
+        if raw_ref is None:
+            reasons['raw_ref'] = 'no_raw_response'
+        if expanded_ref is None:
+            reasons['expanded_ref'] = 'not_produced'
+        if event_ref is None:
+            reasons['event_ref'] = 'not_event_routed'
+        if not check_refs:
+            reasons['check_refs'] = 'not_applicable'
+        if not source_refs:
+            reasons['source_refs'] = 'not_applicable'
+        return self.record_view(dict(
+            run=str(run), node=str(node), origin=str(origin),
+            parent=entry.get('parent'), arm=str(arm), invocation=str(invocation),
+            projection_ref=projection_ref, raw_ref=raw_ref,
+            expanded_ref=expanded_ref, event_ref=event_ref,
+            check_refs=check_refs, source_refs=source_refs,
+            versions=self._view_versions(entry),
+            purpose=str(entry.get('purpose') or self.purpose),
+            training_eligible=False, null_reasons=reasons,
+        ))
 
     def record_invocation(self, *, role_id, trajectory_id, invocation_id, node_id, status,
                           projection=None, raw=None, adapted=None, message=None,
@@ -2054,7 +2178,46 @@ class LayeredTrajectory:
         record_id = 'layered-trajectory:' + digest(identity)
         if self._persist_and_index(record_id, entry):
             self.records.append(copy.deepcopy(entry))
+        self._record_invocation_view(entry)
         return copy.deepcopy(entry)
+
+    def _record_handoff_view(self, entry):
+        if self.store is None:
+            return None
+        run = entry.get('run_id') or entry.get('trajectory_id') or 'unknown'
+        node = entry.get('node_id') or 'root'
+        origin = entry.get('origin') or node
+        arm = entry.get('arm') or self.arm
+        from_invocation = entry.get('from_invocation_id')
+        invocation = '{from_role}->{to_role}:{suffix}'.format(
+            from_role=entry.get('from_role'), to_role=entry.get('to_role'),
+            suffix=from_invocation or entry.get('message_digest') or 'handoff')
+        parent = None
+        if from_invocation:
+            parent_view = self._find_view_record(from_invocation)
+            if parent_view is not None:
+                parent = parent_view.get('record_id')
+                run = parent_view.get('run', run)
+        event_ref = entry.get('event_id')
+        reasons = {
+            'parent': 'no_invocation_parent' if from_invocation else 'root',
+            'projection_ref': 'not_produced',
+            'raw_ref': 'handoff_message_not_raw_response',
+            'expanded_ref': 'not_produced',
+            'event_ref': 'not_event_routed' if event_ref is None else None,
+            'check_refs': 'not_applicable',
+            'source_refs': 'not_applicable',
+        }
+        reasons = {key: value for key, value in reasons.items() if value is not None}
+        return self.record_view(dict(
+            run=str(run), node=str(node), origin=str(origin), parent=parent,
+            arm=str(arm), invocation=invocation, projection_ref=None,
+            raw_ref=None, expanded_ref=None, event_ref=event_ref,
+            check_refs=[], source_refs=[],
+            versions=self._view_versions(entry),
+            purpose=str(entry.get('purpose') or self.purpose),
+            training_eligible=False, null_reasons=reasons,
+        ))
 
     def record_handoff(self, *, trajectory_id, from_role, to_role, message, node_id,
                        trusted_event=None, require_event=False, event_id=None):
@@ -2082,7 +2245,44 @@ class LayeredTrajectory:
         record_id = 'layered-handoff:' + digest([trajectory_id, from_role, to_role, entry['message_digest']])
         if self._persist_and_index(record_id, entry):
             self.handoffs.append(copy.deepcopy(entry))
+        self._record_handoff_view(entry)
         return copy.deepcopy(entry)
+
+    def _record_verification_view(self, entry):
+        if self.store is None:
+            return None
+        run = entry.get('run_id') or entry.get('trajectory_id') or 'unknown'
+        node = entry.get('target') or entry.get('node_id') or 'root'
+        origin = entry.get('origin') or node
+        arm = entry.get('arm') or self.arm
+        invocation = entry.get('attempt_id') or entry.get('invocation_id') or str(
+            entry.get('patch_digest') or 'verify')
+        raw_ref = self._store_artifact_safe(entry)
+        check_refs = []
+        if isinstance(entry.get('test_result'), dict):
+            test_ref = self._store_artifact_safe(entry['test_result'])
+            if test_ref is not None:
+                check_refs.append(test_ref)
+        event_ref = entry.get('event_id')
+        reasons = {
+            'parent': 'root',
+            'projection_ref': 'not_produced',
+            'raw_ref': 'verification_result_not_raw',
+            'expanded_ref': 'not_produced',
+            'event_ref': 'not_event_routed' if event_ref is None else None,
+            'check_refs': 'no_independent_checks' if not check_refs else None,
+            'source_refs': 'not_applicable',
+        }
+        reasons = {key: value for key, value in reasons.items() if value is not None}
+        return self.record_view(dict(
+            run=str(run), node=str(node), origin=str(origin), parent=None,
+            arm=str(arm), invocation=str(invocation), projection_ref=None,
+            raw_ref=raw_ref, expanded_ref=None, event_ref=event_ref,
+            check_refs=check_refs, source_refs=[],
+            versions=self._view_versions(entry),
+            purpose=str(entry.get('purpose') or self.purpose),
+            training_eligible=False, null_reasons=reasons,
+        ))
 
     def record_verification(self, result):
         """Append a sanitized L3 verification result; never formal training evidence."""
@@ -2103,6 +2303,7 @@ class LayeredTrajectory:
         record_id = 'layered-verification:' + digest(identity)
         if self._persist_and_index(record_id, entry):
             self.verifications.append(copy.deepcopy(entry))
+        self._record_verification_view(entry)
         return copy.deepcopy(entry)
 
 
@@ -3176,7 +3377,8 @@ class LayeredRuntime:
     def __init__(self, producer, *, store=None, store_path=None, run_id=None,
                  template_dir=None, role_templates=None, limits=None, repo=None,
                  repair_adapter=None, ledger=None, routing_mode='legacy',
-                 evidence_routing=None, view='legacy'):
+                 evidence_routing=None, view='legacy', purpose='layered_trace',
+                 arm='layered', versions=None):
         self.limits = resolve_limits(limits)
         self.view = normalize_view(view)
         if store is None and store_path is not None:
@@ -3186,7 +3388,9 @@ class LayeredRuntime:
         self.routing_mode = gaps.normalize_routing_mode(
             routing_mode, evidence_routing=evidence_routing)
         self.ledger = ledger if ledger is not None else (TraceLedger(store) if store is not None else None)
-        self.trajectory = LayeredTrajectory(store)
+        self.trajectory = LayeredTrajectory(
+            store, purpose=purpose, arm=arm, versions=versions,
+            limits=self.limits, routing_mode=self.routing_mode)
         self.l0_tools = L0ReadOnlyTools(repo, limits=self.limits)
         self.trusted_events = {}
         self._load_trusted_events()
