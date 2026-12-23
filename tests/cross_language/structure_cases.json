@@ -1,0 +1,689 @@
+{
+  "purpose": "cross_language_probe",
+  "training_eligible": false,
+  "cases": [
+    {
+      "id": "S1",
+      "terms": {
+        "move": "take consumes non-Copy x",
+        "valid": "inspect selected live value"
+      },
+      "signatures": {
+        "take": {
+          "inputs": [
+            "Owned"
+          ],
+          "result": "Owned",
+          "terms": [
+            "move"
+          ]
+        },
+        "inspect": {
+          "inputs": [
+            "Owned"
+          ],
+          "result": "Count",
+          "terms": [
+            "valid"
+          ]
+        }
+      },
+      "plan": {
+        "steps": [
+          {
+            "use": "take",
+            "in": [
+              "x"
+            ],
+            "out": "y"
+          },
+          {
+            "use": "inspect",
+            "in": [
+              "y"
+            ],
+            "out": "z"
+          }
+        ],
+        "return": "z"
+      },
+      "negative": {
+        "step": 1,
+        "in": [
+          "x"
+        ]
+      },
+      "paths": {
+        "default": {
+          "events": [
+            "take",
+            "inspect"
+          ],
+          "outcome": "Value"
+        }
+      },
+      "expected_first": "BIR behavior representation"
+    },
+    {
+      "id": "S2",
+      "terms": {
+        "borrow": "view depends on buf",
+        "valid": "read before release",
+        "owned": "owned result independent of buf"
+      },
+      "signatures": {
+        "view": {
+          "inputs": [
+            "Buffer"
+          ],
+          "result": "View",
+          "terms": [
+            "borrow"
+          ]
+        },
+        "read": {
+          "inputs": [
+            "View"
+          ],
+          "result": "Count",
+          "terms": [
+            "valid"
+          ]
+        },
+        "release": {
+          "inputs": [
+            "Buffer"
+          ],
+          "result": "Unit",
+          "terms": [
+            "valid"
+          ]
+        },
+        "owned": {
+          "inputs": [
+            "Buffer"
+          ],
+          "result": "Owned",
+          "terms": [
+            "owned"
+          ]
+        }
+      },
+      "plan": {
+        "steps": [
+          {
+            "use": "view",
+            "in": [
+              "buf"
+            ],
+            "out": "v"
+          },
+          {
+            "use": "read",
+            "in": [
+              "v"
+            ],
+            "out": "n"
+          },
+          {
+            "use": "release",
+            "in": [
+              "buf"
+            ],
+            "out": "done"
+          }
+        ],
+        "return": "n"
+      },
+      "negative": {
+        "order": [
+          0,
+          2,
+          1
+        ]
+      },
+      "paths": {
+        "default": {
+          "events": [
+            "view",
+            "read",
+            "release"
+          ],
+          "outcome": "Value"
+        }
+      },
+      "expected_first": "BIR behavior representation"
+    },
+    {
+      "id": "S3",
+      "terms": {
+        "lazy": "effectful write only on true branch",
+        "fallback": "false keeps existing value"
+      },
+      "signatures": {
+        "predicate": {
+          "inputs": [
+            "Bool"
+          ],
+          "result": "Bool",
+          "terms": [
+            "lazy"
+          ]
+        },
+        "write": {
+          "inputs": [
+            "Value"
+          ],
+          "result": "Value",
+          "terms": [
+            "lazy"
+          ]
+        },
+        "merge": {
+          "inputs": [
+            "Value"
+          ],
+          "result": "Value",
+          "terms": [
+            "fallback"
+          ]
+        }
+      },
+      "plan": {
+        "steps": [
+          {
+            "use": "predicate",
+            "in": [
+              "flag"
+            ],
+            "out": "b"
+          },
+          {
+            "use": "write",
+            "in": [
+              "x"
+            ],
+            "out": "y",
+            "when": "b",
+            "otherwise": "x"
+          },
+          {
+            "use": "merge",
+            "in": [
+              "y"
+            ],
+            "out": "z"
+          }
+        ],
+        "return": "z"
+      },
+      "negative": {
+        "step": 1,
+        "remove": "when"
+      },
+      "paths": {
+        "true": {
+          "events": [
+            "predicate",
+            "write",
+            "merge"
+          ],
+          "outcome": "Value"
+        },
+        "false": {
+          "events": [
+            "predicate",
+            "merge"
+          ],
+          "outcome": "Value"
+        }
+      },
+      "expected_first": "BIR behavior representation"
+    },
+    {
+      "id": "S4",
+      "terms": {
+        "guard": "publish only after successful write",
+        "error": "preserve original error",
+        "diagnostic": "record failure diagnostic"
+      },
+      "signatures": {
+        "open": {
+          "inputs": [
+            "Request"
+          ],
+          "result": "Session",
+          "terms": [
+            "guard"
+          ]
+        },
+        "write": {
+          "inputs": [
+            "Session"
+          ],
+          "result": "Outcome",
+          "terms": [
+            "error"
+          ]
+        },
+        "publish": {
+          "inputs": [
+            "Outcome"
+          ],
+          "result": "Outcome",
+          "terms": [
+            "guard"
+          ]
+        },
+        "diagnose": {
+          "inputs": [
+            "Outcome"
+          ],
+          "result": "Unit",
+          "terms": [
+            "diagnostic"
+          ]
+        },
+        "finish": {
+          "inputs": [
+            "Outcome"
+          ],
+          "result": "Outcome",
+          "terms": [
+            "error"
+          ]
+        },
+        "ready": {
+          "inputs": [
+            "Session"
+          ],
+          "result": "Bool",
+          "terms": [
+            "guard"
+          ]
+        },
+        "ok": {
+          "inputs": [
+            "Outcome"
+          ],
+          "result": "Bool",
+          "terms": [
+            "guard"
+          ]
+        },
+        "failed": {
+          "inputs": [
+            "Outcome"
+          ],
+          "result": "Bool",
+          "terms": [
+            "diagnostic"
+          ]
+        }
+      },
+      "plan": {
+        "steps": [
+          {
+            "use": "open",
+            "in": [
+              "req"
+            ],
+            "out": "s"
+          },
+          {
+            "use": "ready",
+            "in": [
+              "s"
+            ],
+            "out": "b"
+          },
+          {
+            "use": "write",
+            "in": [
+              "s"
+            ],
+            "out": "x",
+            "when": "b",
+            "otherwise": "s"
+          },
+          {
+            "use": "ok",
+            "in": [
+              "x"
+            ],
+            "out": "c"
+          },
+          {
+            "use": "failed",
+            "in": [
+              "x"
+            ],
+            "out": "f"
+          },
+          {
+            "use": "publish",
+            "in": [
+              "x"
+            ],
+            "out": "y",
+            "when": "c",
+            "otherwise": "x"
+          },
+          {
+            "use": "diagnose",
+            "in": [
+              "x"
+            ],
+            "out": "d",
+            "when": "f",
+            "otherwise": "x"
+          },
+          {
+            "use": "finish",
+            "in": [
+              "y"
+            ],
+            "out": "z"
+          }
+        ],
+        "return": "z"
+      },
+      "negative": {
+        "step": 5,
+        "remove": "when"
+      },
+      "paths": {
+        "open_fail": {
+          "events": [
+            "open",
+            "finish"
+          ],
+          "outcome": "OpenError"
+        },
+        "write_fail": {
+          "events": [
+            "open",
+            "write",
+            "diagnose",
+            "finish"
+          ],
+          "outcome": "WriteError"
+        },
+        "success": {
+          "events": [
+            "open",
+            "write",
+            "publish",
+            "finish"
+          ],
+          "outcome": "Value"
+        }
+      },
+      "expected_first": "BIR behavior representation"
+    },
+    {
+      "id": "S5",
+      "terms": {
+        "acquire": "open obtains resource only on success",
+        "release": "one release by current owner at exit",
+        "use": "use only while held"
+      },
+      "signatures": {
+        "open": {
+          "inputs": [
+            "Request"
+          ],
+          "result": "Handle",
+          "terms": [
+            "acquire"
+          ]
+        },
+        "use": {
+          "inputs": [
+            "Handle"
+          ],
+          "result": "Outcome",
+          "terms": [
+            "use"
+          ]
+        },
+        "transfer": {
+          "inputs": [
+            "Handle"
+          ],
+          "result": "Handle",
+          "terms": [
+            "release"
+          ]
+        },
+        "finish": {
+          "inputs": [
+            "Handle"
+          ],
+          "result": "Outcome",
+          "terms": [
+            "release"
+          ]
+        },
+        "opened": {
+          "inputs": [
+            "Handle"
+          ],
+          "result": "Bool",
+          "terms": [
+            "acquire"
+          ]
+        },
+        "choose_transfer": {
+          "inputs": [
+            "Outcome"
+          ],
+          "result": "Bool",
+          "terms": [
+            "release"
+          ]
+        },
+        "choose_held": {
+          "inputs": [
+            "Outcome"
+          ],
+          "result": "Bool",
+          "terms": [
+            "release"
+          ]
+        }
+      },
+      "plan": {
+        "steps": [
+          {
+            "use": "open",
+            "in": [
+              "req"
+            ],
+            "out": "h"
+          },
+          {
+            "use": "opened",
+            "in": [
+              "h"
+            ],
+            "out": "b"
+          },
+          {
+            "use": "use",
+            "in": [
+              "h"
+            ],
+            "out": "x",
+            "when": "b",
+            "otherwise": "h"
+          },
+          {
+            "use": "choose_transfer",
+            "in": [
+              "x"
+            ],
+            "out": "t"
+          },
+          {
+            "use": "choose_held",
+            "in": [
+              "x"
+            ],
+            "out": "k"
+          },
+          {
+            "use": "transfer",
+            "in": [
+              "h"
+            ],
+            "out": "other",
+            "when": "t",
+            "otherwise": "h"
+          },
+          {
+            "use": "finish",
+            "in": [
+              "h"
+            ],
+            "out": "z",
+            "when": "k",
+            "otherwise": "h"
+          },
+          {
+            "use": "finish",
+            "in": [
+              "other"
+            ],
+            "out": "z2",
+            "when": "t",
+            "otherwise": "other"
+          }
+        ],
+        "return": "z"
+      },
+      "negative": {
+        "step": 6,
+        "remove": "when"
+      },
+      "paths": {
+        "open_fail": {
+          "events": [
+            "open"
+          ],
+          "outcome": "OpenError"
+        },
+        "use_fail": {
+          "events": [
+            "open",
+            "use",
+            "finish"
+          ],
+          "outcome": "UseError"
+        },
+        "normal": {
+          "events": [
+            "open",
+            "use",
+            "finish"
+          ],
+          "outcome": "Value"
+        },
+        "early_exit": {
+          "events": [
+            "open",
+            "use",
+            "finish"
+          ],
+          "outcome": "Early"
+        },
+        "transfer": {
+          "events": [
+            "open",
+            "use",
+            "transfer",
+            "finish"
+          ],
+          "outcome": "Value"
+        }
+      },
+      "expected_first": "BIR behavior representation"
+    },
+    {
+      "id": "S6",
+      "terms": {
+        "state": "checked wrapping saturating have distinct overflow outcomes"
+      },
+      "signatures": {
+        "add": {
+          "inputs": [
+            "I32",
+            "I32"
+          ],
+          "result": "Outcome",
+          "terms": [
+            "state"
+          ]
+        },
+        "classify": {
+          "inputs": [
+            "Outcome"
+          ],
+          "result": "Tag",
+          "terms": [
+            "state"
+          ]
+        }
+      },
+      "plan": {
+        "steps": [
+          {
+            "use": "add",
+            "in": [
+              "a",
+              "b"
+            ],
+            "out": "r",
+            "state": "checked"
+          },
+          {
+            "use": "classify",
+            "in": [
+              "r"
+            ],
+            "out": "z"
+          }
+        ],
+        "return": "z"
+      },
+      "negative": {
+        "step": 0,
+        "state": "wrapping"
+      },
+      "paths": {
+        "checked": {
+          "events": [
+            "add:checked",
+            "classify"
+          ],
+          "outcome": "Overflow"
+        },
+        "wrapping": {
+          "events": [
+            "add:wrapping",
+            "classify"
+          ],
+          "outcome": "Value:-2147483648"
+        },
+        "saturating": {
+          "events": [
+            "add:saturating",
+            "classify"
+          ],
+          "outcome": "Value:2147483647"
+        }
+      },
+      "expected_first": "Primitive state mapping"
+    }
+  ]
+}
