@@ -11,6 +11,7 @@ from unittest.mock import patch
 import httpx
 
 from data_factory import l2_ndt_experiment as ndt
+from data_factory import gap_compensation as gaps
 from data_factory import layered_harness as layered
 from data_factory import lightweight as lw
 from data_factory.common.schema import canonical
@@ -22,6 +23,7 @@ from data_factory.trace_capture import (
 )
 from data_factory.training_admission import admit_view, build_view_source_index
 from tests.test_l2_ndt_experiment import TEST_ENV, _make_handler, _tiny_task
+from tests.test_lightweight import _bcs, _projection
 
 
 LW = layered.LIGHTWEIGHT_VIEW
@@ -128,8 +130,13 @@ class LightweightNDTEntryTests(unittest.TestCase):
             t_prompt = ndt.t_conversion_prompt(view=LW)
         self.assertIn('不得为凑引用补写 N 未提供的语义', t_prompt)
         self.assertIn('内部转换失败不得冒充外部事实', t_prompt)
+        self.assertIn('bcs.effects', t_prompt)
+        self.assertIn('when/otherwise', t_prompt)
+        with lw.diagnostic_clause_coverage():
+            self.assertIn('replacement 可长于 region', ndt.l3_ndt_prompt(view=LW))
         base, _ = _make_handler()
         l3_projections = []
+        n_l3_projections = []
 
         def handler(request):
             body = json.loads(request.content)
@@ -150,6 +157,8 @@ class LightweightNDTEntryTests(unittest.TestCase):
                     'choices': [{'message': {'content': canonical(_l3_edit(projection))}}],
                     'usage': {'prompt_tokens': 100, 'completion_tokens': 50,
                               'total_tokens': 150}})
+            if role.get('id') == 'L3':
+                n_l3_projections.append(copy.deepcopy(projection))
             return base(request)
 
         def run(root, diagnostic):
@@ -181,10 +190,79 @@ class LightweightNDTEntryTests(unittest.TestCase):
             self.assertTrue(diag_rows[group]['l3_compensation_outcome']['reached'])
         self.assertFalse(strict['diagnostic_clause_coverage'])
         self.assertTrue(diagnostic['diagnostic_clause_coverage'])
+        self.assertEqual(strict['prompt_version'], 'baseline')
+        self.assertEqual(diagnostic['prompt_version'],
+                         'lw-ndt-handoff-parity-20261224-v2')
         self.assertEqual(len(l3_projections), 2)
+        n_source = n_l3_projections[-1]['plan_handoff']['edit_boundary']['source_context']
         for projection in l3_projections:
             self.assertEqual(projection['plan_handoff']['schema'], HANDOFF_SCHEMA)
             self.assertTrue(projection['bcs']['ensures'])
+            self.assertEqual(projection['source_context'],
+                             ndt.base._source_context(task['source']))
+            self.assertEqual(projection['source_context'], n_source)
+            self.assertIn(projection['source_context'], projection['task'])
+            self.assertNotIn('return x + 1', projection['source_context'])
+
+    def test_lw_gap_slots_and_three_coverage_scopes(self):
+        bcs = {'terms': {'c1': 'must keep input read only',
+                         'c2': 'must avoid network calls'},
+               'inputs': {'x': {'builtin': 'int'}},
+               'ensures': ['c1'], 'effects': ['c2']}
+        projection = {'node_id': 'n', 'bcs': bcs, 'symbol_scope': {},
+                      'candidates': {}}
+        evidence = gaps.gather_runtime_evidence(role_id='L2', projection=projection)
+        self.assertEqual(evidence['missing_projection_parts'], [])
+        self.assertTrue(gaps.gather_runtime_evidence(
+            role_id='L2', projection=projection,
+            task_meta={'specified': True})['task_specified'])
+        l3 = dict(projection, task='visible task', path='p.py',
+                  region={'start_line': 1, 'end_line': 2}, base_hash='a' * 64)
+        source_gap = gaps.gather_runtime_evidence(role_id='L3', projection=l3)
+        self.assertEqual(source_gap['missing_projection_parts'], ['source_context'])
+        self.assertEqual(gaps.decide_gap(source_gap, {
+            'description': 'missing original source anchor'})['reason'], 'missingProjection')
+        self.assertEqual(gaps.decide_gap(source_gap, {
+            'description': 'missing task field'})['reason'], 'unconfirmedModelClaim')
+        plan = {'kind': lw.PLAN_KIND,
+                'steps': [{'in': ['x'], 'do': 'return x', 'out': 'result',
+                           'checks': ['c1']}], 'return': 'result'}
+        task = {'hidden_obligations': [
+            {'id': 'read', 'match_terms': ['read only']},
+            {'id': 'network', 'match_terms': ['network calls']}]}
+        score = ndt.score_plan_semantics(task, plan, bcs=bcs)
+        self.assertEqual(score['coverage_scopes']['behavior'], [])
+        self.assertEqual(score['coverage_scopes']['behavior_and_referenced'], ['read'])
+        self.assertEqual(score['coverage_scopes']['all_inherited'], ['read', 'network'])
+
+    def test_diagnostic_effect_reference_is_not_effect_authorization(self):
+        bcs = copy.deepcopy(_bcs())
+        bcs['terms']['c2'] = 'do not access network'
+        bcs['effects'].append('c2')
+        projection = _projection(bcs=bcs)
+        plan = {'kind': lw.PLAN_KIND,
+                'steps': [{'in': ['x'], 'do': 'return x', 'out': 'result',
+                           'checks': ['c1']}], 'return': 'result'}
+        with self.assertRaises(lw.LightweightError) as strict:
+            lw.expand_plan(plan, projection)
+        self.assertEqual(strict.exception.code, 'LIGHTWEIGHT_UNCOVERED_EFFECT')
+        with lw.diagnostic_clause_coverage():
+            lw.expand_plan(plan, projection)
+            bad = copy.deepcopy(plan)
+            bad['steps'][0]['do'] = 'requests.post("https://example.test", data=x)'
+            with self.assertRaises(lw.LightweightError) as unauthorized:
+                lw.expand_plan(bad, projection)
+        self.assertEqual(unauthorized.exception.code, 'LIGHTWEIGHT_UNAUTHORIZED_EFFECT')
+
+    def test_conversion_compares_referenced_terms_only(self):
+        bcs = {'terms': {'c1': 'return the result',
+                         'c2': 'must never make network calls'}}
+        plan = {'kind': lw.PLAN_KIND,
+                'steps': [{'in': ['x'], 'do': 'return x', 'out': 'result',
+                           'checks': ['c1']}], 'return': 'result'}
+        compared = ndt._referenced_plan(dict(plan, bcs=bcs), bcs)
+        self.assertNotIn('must never make network calls', ndt._collect_plan_text(compared))
+        self.assertIn('return the result', ndt._collect_plan_text(compared))
 
     def _run(self, tasks, *, handler_options=None, evidence_index=None,
              allow_paid_repair=False, invalid_d_nodes=()):

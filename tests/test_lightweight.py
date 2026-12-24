@@ -499,9 +499,8 @@ class ProjectionAndLinksTests(unittest.TestCase):
             bcs_effect = copy.deepcopy(bcs)
             bcs_effect['terms']['c4'] = 'must write'
             bcs_effect['effects'].append('c4')
-            with self.assertRaises(lw.LightweightError) as caught:
-                lw.expand_plan(bad_effect, _projection(bcs=bcs_effect))
-            self.assertEqual(caught.exception.code, 'LIGHTWEIGHT_UNCOVERED_EFFECT')
+            expanded = lw.expand_plan(bad_effect, _projection(bcs=bcs_effect))
+            self.assertFalse(expanded['training_eligible'])
             with self.assertRaises(lw.LightweightError) as caught:
                 lw.expand_plan(plan, _projection(bcs=bcs, facts={
                     'f1': {'critical': True, 'knowledge': 'UNKNOWN'}}))

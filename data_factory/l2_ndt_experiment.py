@@ -189,12 +189,14 @@ def _lw_prompt_suffix(kind, view):
         'N': ('\n- 轻量通道 lw/0.1：按投影中的 bcs/terms 写自然语言计划，不重复下发整份契约；'
               '样例不是必要约束；内部转换困难不算缺失外部事实。'),
         'D': ('\n- 轻量通道 lw/0.1：输出 l2_behavior_plan_v2，use 只用 candidates 别名，do 可无 suggest；'
-              '单块循环写一个 do，when 必须给同型 otherwise，不写 target/goal_ref/contract_ref/schema_version。'),
+              '单块循环写一个 do，when/otherwise 仅引用已定义的前序布尔 out；流程标签写进 do。'
+              '每条 bcs.effects 在语义对应 step.effects 引用，近义 ensures/checks 不替代；'
+              '无依据不得补引用。不写 target/goal_ref/contract_ref/schema_version。'),
         'T': ('\n- 轻量通道 lw/0.1：仅编码 N 计划已写出的语义；N 未提及的义务、分支、异常、数据依赖、'
               '状态或副作用不得自行补写；内部转换困难不算缺失外部事实。'),
         'L3': ('\n- 轻量通道 lw/0.1：按投影中完整 bcs.ensures 与原 plan steps 分别核对；'
                'L2 漏引 checks 不代表义务消失，也不追认 L2。逐条回应偏差，保留原路径和 '
-               'original/prefix/suffix 锚点，禁止先规范化路径。'),
+               'original/prefix/suffix 锚点，禁止先规范化路径；replacement 可长于 region。'),
     }.get(kind, '')
 
 
@@ -234,7 +236,9 @@ def d_l2_prompt(base_prompt=None, *, view=None):
                 'schema_version、proposals。缺外部事实时返回 l2_need_context。')
         if lw.diagnostic_clause_coverage_enabled():
             prompt += ('每条 bcs.ensures 须在相应 step.checks 引用，rules/effects 不能代替；'
-                       '不得无语义依据填 checks。when 只引用前序布尔 out ID，简单条件写进 do。'
+                       '每条 bcs.effects 须在语义对应 step.effects 引用，近义 ensures/checks 不替代；'
+                       '不得无语义依据填 checks/effects。when/otherwise 只引用已定义的前序布尔 out ID，'
+                       '流程标签和简单条件写进 do。'
                        '内部转换困难不算缺失外部事实。')
         return prompt
     legacy = (
@@ -267,7 +271,9 @@ def t_conversion_prompt(base_prompt=None, *, view=None):
         if lw.diagnostic_clause_coverage_enabled():
             prompt += ('每条由 N 计划表达的 bcs.ensures 须在相应 step.checks 引用，'
                        'rules/effects 不能代替；不得为凑引用补写 N 未提供的语义。'
-                       'when 只引用前序布尔 out ID，简单条件写进 do。'
+                       '每条由 N 计划表达的 bcs.effects 须在语义对应 step.effects 引用，'
+                       '近义 ensures/checks 不替代；N 未表达的副作用不得补写。'
+                       'when/otherwise 只引用已定义的前序布尔 out ID，流程标签和简单条件写进 do。'
                        '内部转换失败不得冒充外部事实。')
         return prompt
     legacy = (
@@ -619,7 +625,7 @@ def extract_bir_semantics(plan):
         if not isinstance(step, dict):
             continue
         step_id = str(step.get('id') or f'step{index + 1}')
-        for key in ('constraints', 'verification_obligations'):
+        for key in ('constraints', 'verification_obligations', 'checks', 'rules'):
             for item in step.get(key) or []:
                 text = _bir_item_text(item)
                 if text.strip():
@@ -647,7 +653,14 @@ def extract_bir_semantics(plan):
                 text = _bir_item_text(item)
                 if text.strip() and not _is_none_marker(text):
                     effects.append(text)
-        for key in ('inputs', 'depends_on'):
+        if isinstance(step.get('do'), str) and step['do'].strip():
+            action = step['do'].strip()
+            obligations.append(action)
+            if any(hint in action.casefold() for hint in _BRANCH_HINTS):
+                branches.append(action)
+            if any(hint in action.casefold() for hint in _EXCEPTION_HINTS):
+                exceptions.append(action)
+        for key in ('inputs', 'depends_on', 'in', 'after'):
             for item in step.get(key) or []:
                 name = str(item)
                 if '/sym:' in name:
@@ -801,11 +814,28 @@ def _collect_plan_text(value, parts=None):
     return ' '.join(parts)
 
 
+def _referenced_plan(plan, bcs):
+    """Expand only references actually made by steps, never the whole BCS."""
+    result = copy.deepcopy(plan)
+    terms = bcs.get('terms') if isinstance(bcs, dict) else None
+    if not isinstance(terms, dict):
+        terms = {}
+    result.pop('bcs', None)
+    result.pop('terms', None)
+    for step in result.get('steps') or []:
+        if isinstance(step, dict):
+            for key in ('checks', 'rules', 'effects'):
+                if isinstance(step.get(key), list):
+                    step[key] = [terms.get(ref, ref) for ref in step[key]]
+    return result
+
+
 def _is_real_side_effect(text):
     value = str(text or '').strip()
     if not value or _is_none_marker(value):
         return False
-    return not re.search(r'抛出|raise|throw|无副作用|^无$|assign local|局部变量', value,
+    return not re.search(r'抛出|raise|throw|无副作用|不访问|不得访问|不修改|不得修改|'
+                         r'do not|must not|no network|read.only|^无$|assign local|局部变量', value,
                          flags=re.IGNORECASE)
 
 
@@ -819,7 +849,7 @@ def _dimension_result(added, removed, changed=None):
 
 
 def check_conversion_equivalence(nl_plan_text, bir_plan, *, l1_content=None, task=None,
-                                limits=None):
+                                limits=None, bcs=None):
     """Independent deterministic equivalence check for N NL plan -> T BIR plan.
 
     Compares whole-plan semantic concepts and constants instead of one-to-one
@@ -837,8 +867,9 @@ def check_conversion_equivalence(nl_plan_text, bir_plan, *, l1_content=None, tas
     nl_full_text = ' '.join(
         ' '.join(_clean_items(sections.get(label) or [])[0])
         for label in _NL_SECTION_LABELS)
-    bir = extract_bir_semantics(bir_plan)
-    bir_text = _collect_plan_text(bir_plan)
+    compared_plan = _referenced_plan(bir_plan, bcs)
+    bir = extract_bir_semantics(compared_plan)
+    bir_text = _collect_plan_text(compared_plan)
     nl_all = _key_concepts(nl_full_text)
     bir_all = _key_concepts(bir_text)
     effects = [item for item in bir['side_effects'] if _is_real_side_effect(item)]
@@ -960,6 +991,7 @@ def check_conversion_equivalence(nl_plan_text, bir_plan, *, l1_content=None, tas
         'removed': removed,
         'changed': changed,
         'l1_obligations_missing_in_bir': l1_missing_in_bir,
+        'comparison_scope': 'behavior_and_referenced_clauses',
         'training_eligible': False,
     }
 
@@ -968,7 +1000,7 @@ def check_conversion_equivalence(nl_plan_text, bir_plan, *, l1_content=None, tas
 # Deterministic L2 semantic-quality proxies (descriptive, not a formal proof)
 
 
-def score_plan_semantics(task, content):
+def score_plan_semantics(task, content, *, bcs=None):
     """Describe obligation coverage and semantic consistency for one plan."""
     obligations = task.get('hidden_obligations') or []
     expected = task.get('expected_semantics') or {}
@@ -982,7 +1014,7 @@ def score_plan_semantics(task, content):
         parsed = parse_nl_plan_sections(text)
         plan_kind = 'l2_natural_plan'
     elif kind in ('l2_behavior_plan', lw.PLAN_KIND):
-        text = canonical(content)
+        text = canonical(_referenced_plan(content, bcs))
         parsed = None
         plan_kind = kind
     else:
@@ -991,6 +1023,18 @@ def score_plan_semantics(task, content):
                     training_eligible=False)
     haystack = text.casefold()
     covered, uncovered = [], []
+    behavior_text = (' '.join(str(step.get('do') or '') for step in content.get('steps') or []
+                              if isinstance(step, dict))
+                     if kind == lw.PLAN_KIND else text)
+    inherited_text = canonical((bcs or {}).get('terms') or {}) if isinstance(bcs, dict) else ''
+    def matched(hay):
+        found = []
+        for obligation in obligations:
+            terms = [str(term).casefold() for term in (obligation.get('match_terms') or [])
+                     if isinstance(term, str) and term.strip()]
+            if terms and any(term in hay for term in terms):
+                found.append(obligation.get('id'))
+        return found
     for obligation in obligations:
         terms = [str(term).casefold() for term in (obligation.get('match_terms') or [])
                  if isinstance(term, str) and term.strip()]
@@ -1047,6 +1091,10 @@ def score_plan_semantics(task, content):
         obligation_coverage=(len(covered) / total) if total else None,
         covered=covered,
         uncovered=uncovered,
+        coverage_scopes=dict(
+            behavior=matched(behavior_text.casefold()),
+            behavior_and_referenced=covered,
+            all_inherited=matched((text + ' ' + inherited_text).casefold())),
         wrong_facts=wrong_facts,
         semantic_checks=checks,
         proxy_only=True,
@@ -2350,7 +2398,13 @@ def _ndt_l3_projection(task, group, l1_content, l2_content, l2_projection, *, vi
         return old_exp._build_handoff_and_l3_projection(
             task, group, l1_content, l2_content, l2_projection)
     handoff = handoff_mod.build_view_handoff(l2_content, l2_projection['bcs'])
-    local = dict(node_id=task['id'], bcs=copy.deepcopy(l2_projection['bcs']),
+    # The same already-masked task source is shown to N, D and T.  Never read
+    # original_source_ref_digest or the hidden oracle to construct edit anchors.
+    source_context = base._source_context(task['source'])
+    task_text = task['task'] + '\n\n' + old_exp._source_instruction(task)
+    local = dict(node_id=task['id'], task=task_text,
+                 source_context=source_context,
+                 bcs=copy.deepcopy(l2_projection['bcs']),
                  plan=copy.deepcopy(l2_content),
                  candidates=copy.deepcopy(l2_projection['candidates']),
                  symbol_scope=copy.deepcopy(l2_projection['symbol_scope']),
@@ -4103,13 +4157,13 @@ def _run_task_group(ctx, task, l1_outcome, n_outcome=None):
         conv_content = stage['content']
         conv_message = stage['message']
         conv_first_pass_clean = bool(stage['first_pass_clean'])
-        semantic_plan = (lw.expand_plan(conv_content, task_projection)
-                         if runtime.view == layered.LIGHTWEIGHT_VIEW else conv_content)
+        semantic_plan = conv_content
         if runtime.view == layered.LIGHTWEIGHT_VIEW:
             l2_summary['original_clause_coverage'] = _original_clause_record(
                 conv_content, task_projection)
         deterministic = check_conversion_equivalence(
-            nl_plan_text, semantic_plan, l1_content=l1_content, task=task)
+            nl_plan_text, semantic_plan, l1_content=l1_content, task=task,
+            bcs=(task_projection.get('bcs') if runtime.view == layered.LIGHTWEIGHT_VIEW else None))
         conversion = dict(
             schema='ndt-conversion-equivalence-v1',
             n_nl_plan_digest=digest(n_l2_content),
@@ -4134,7 +4188,8 @@ def _run_task_group(ctx, task, l1_outcome, n_outcome=None):
             proposal_count=len(conv_content.get('proposals') or []),
             first_pass_clean=conv_first_pass_clean,
             repaired=bool(stage['repair_used']),
-            semantics=score_plan_semantics(task, conv_content),
+            semantics=score_plan_semantics(task, conv_content,
+                                           bcs=task_projection.get('bcs')),
             conversion=copy.deepcopy(conversion),
             upstream_n_plan=dict(
                 state=n_outcome.get('state'),
@@ -4236,7 +4291,8 @@ def _run_task_group(ctx, task, l1_outcome, n_outcome=None):
         plan_digest=digest(l2_content),
         first_pass_clean=l2_first_pass_clean,
         repaired=bool(stage['repair_used']),
-        semantics=score_plan_semantics(task, l2_content),
+        semantics=score_plan_semantics(task, l2_content,
+                                       bcs=l2_call_proj.get('bcs')),
     )
     if group == 'D' and runtime.view == layered.LIGHTWEIGHT_VIEW:
         l2_summary['original_clause_coverage'] = _original_clause_record(
@@ -4455,8 +4511,14 @@ def recompute_conversion_verdicts(summary, *, store_root=None):
     n_ledger = TraceLedger(n_store)
     t_store = Store(root / 'T')
     t_ledger = TraceLedger(t_store)
+    try:
+        offline_tasks = {task['id']: task for task in ndt_tasks()} if (
+            summary.get('view') == layered.LIGHTWEIGHT_VIEW) else {}
+    except (OSError, ValueError, RuntimeError):
+        offline_tasks = {}
     shared_rows = {str(row.get('task_id')): row
-                   for row in shared_ledger.completed_calls(SHARED_L1_RUN_ID)
+                   for row in shared_ledger.completed_calls(
+                       summary.get('shared_l1_run_id') or SHARED_L1_RUN_ID)
                    if row.get('layer') == 'L1' and row.get('call_kind') == 'original'}
     rescored = []
     for paired in task_rows:
@@ -4494,8 +4556,13 @@ def recompute_conversion_verdicts(summary, *, store_root=None):
             if meta.get('id') == task_id:
                 task_meta = meta
                 break
+        bcs = None
+        if task_id in offline_tasks and isinstance(l1_content, dict):
+            bcs = _build_frozen_l2_projection(
+                offline_tasks[task_id], l1_content=l1_content,
+                view=layered.LIGHTWEIGHT_VIEW)['bcs']
         new_det = check_conversion_equivalence(
-            nl_text, t_content, l1_content=l1_content, task=task_meta)
+            nl_text, t_content, l1_content=l1_content, task=task_meta, bcs=bcs)
         old_det = conversion.get('deterministic')
         if old_det is not None and 'deterministic_v1_initial' not in conversion:
             conversion['deterministic_v1_initial'] = copy.deepcopy(old_det)
@@ -4987,7 +5054,7 @@ def _run_experiment_impl(*, environ=None, transport=None, store_root=None, confi
         retrieval_policy=retrieval_policy, task_version=task_version,
         training_eligible=False,
         diagnostic_clause_coverage=bool(diagnostic_clause_coverage),
-        prompt_version=('lw-ndt-ensure-20261224-v1' if diagnostic_clause_coverage
+        prompt_version=('lw-ndt-handoff-parity-20261224-v2' if diagnostic_clause_coverage
                         else 'baseline'),
         date=('2026-12-23' if view == layered.LIGHTWEIGHT_VIEW else '2026-12-22'),
         status='PREFLIGHT',

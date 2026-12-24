@@ -1330,6 +1330,25 @@ def _validate_plan_links(plan, snapshot, *, expanded=False):
                                            code='LIGHTWEIGHT_EFFECT_NOT_ALLOWED',
                                            field=f'$.steps[{index}].effects', actual=ref)
         if has_do:
+            # Explicit external writes are never a clause-reference diagnostic.
+            # A missing effect reference may be observed, but an unapproved
+            # operation must still stop before L3.
+            operation = step['do'].casefold()
+            write_call = re.search(
+                r'\b(?:requests|httpx)\.(?:post|put|patch|delete)\s*\(|'
+                r'\b(?:os\.remove|os\.unlink|subprocess\.run)\s*\(|'
+                r'\bopen\s*\([^\n]*,[^\n]*["\'](?:w|a|x)[bt]?["\']',
+                operation)
+            authorized_effects = [str(terms.get(ref, '')).casefold() for ref in
+                                  (bcs or {}).get('effects') or []]
+            write_allowed = any(
+                any(word in clause for word in ('允许写', '允许网络', '可写', '可发起网络',
+                                                'allow write', 'may write', 'allow network'))
+                for clause in authorized_effects)
+            if _diagnostic_clause_coverage.get() and write_call and not write_allowed:
+                raise LightweightError('do contains an unauthorized external side effect',
+                                       code='LIGHTWEIGHT_UNAUTHORIZED_EFFECT',
+                                       field=f'$.steps[{index}].do')
             ensures = set((bcs or {}).get('ensures') or [])
             if ensures and not (set(checks) & ensures) and not _diagnostic_clause_coverage.get():
                 raise LightweightError('each do step needs an acceptance check in ensures',
@@ -1439,7 +1458,7 @@ def _validate_plan_links(plan, snapshot, *, expanded=False):
             raise LightweightError('plan does not cover ensures: ' + ', '.join(sorted(missing)),
                                    code='LIGHTWEIGHT_UNCOVERED_ENSURE', field='$.steps')
         effect_missing = set(bcs.get('effects') or []) - declared_effects
-        if effect_missing:
+        if effect_missing and not _diagnostic_clause_coverage.get():
             raise LightweightError('plan does not cover effects: ' + ', '.join(sorted(effect_missing)),
                                    code='LIGHTWEIGHT_UNCOVERED_EFFECT', field='$.steps')
         if _critical_fact_open(snapshot):

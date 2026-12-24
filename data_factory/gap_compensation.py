@@ -841,6 +841,8 @@ def gather_runtime_evidence(*, role_id='L2', projection=None, l1_content=None,
     evidence_refs = _collect_evidence_refs(
         evidence_index, task_meta, required_slots, conflicts)
     task_text = projection.get('task') if isinstance(projection.get('task'), str) else ''
+    lightweight = isinstance(projection.get('bcs'), dict) and isinstance(
+        projection['bcs'].get('terms'), dict)
     specified = task_meta.get('specified')
     if not isinstance(specified, bool):
         specified = bool(task_text.strip()) and not bool(task_meta.get('requirement_incomplete'))
@@ -851,16 +853,22 @@ def gather_runtime_evidence(*, role_id='L2', projection=None, l1_content=None,
     missing_parts = []
     if not isinstance(projection.get('node_id'), str) or not projection.get('node_id'):
         missing_parts.append('node_id')
-    if not isinstance(projection.get('task'), str) or not projection.get('task').strip():
+    if (role_id != 'L2' or not lightweight) and (
+            not isinstance(projection.get('task'), str) or not projection.get('task').strip()):
         missing_parts.append('task')
     if role_id == 'L2':
         bcs = projection.get('bcs')
-        if not isinstance(bcs, dict) or not isinstance(bcs.get('symbols'), list):
+        if not isinstance(bcs, dict) or (not lightweight and
+                not isinstance(bcs.get('symbols'), list)):
             missing_parts.append('bcs')
     if role_id == 'L3':
         for key in ('path', 'region', 'base_hash'):
             if not projection.get(key):
                 missing_parts.append(key)
+        if lightweight and task_text.strip() and (
+                not isinstance(projection.get('source_context'), str)
+                or not projection['source_context'].strip()):
+            missing_parts.append('source_context')
 
     missing_facts = [str(item) for item in (task_meta.get('missing_facts') or [])
                      if isinstance(item, str) and item.strip()]
@@ -1502,6 +1510,21 @@ def decide_gap(evidence: dict, claim: dict) -> dict:
                         if isinstance(item, str) and item.strip()]
     missing_projection = [item for item in (evidence.get('missing_projection_parts') or [])
                           if isinstance(item, str) and item.strip()]
+    if missing_projection and evidence.get('role_id') == 'L3' and has_claim:
+        claim_text = claim_norm['text'].casefold()
+        source_claim = any(word in claim_text for word in (
+            'source', '源码', '现有代码', '旧代码', '代码文本', '原文',
+            '原始文件', '文件内容', 'original', 'prefix', 'suffix', '锚点'))
+        task_claim = any(word in claim_text for word in ('task字段', 'task field', '任务文本'))
+        if source_claim and not task_claim:
+            missing_projection = [part for part in missing_projection
+                                  if part == 'source_context']
+        elif task_claim and not source_claim:
+            missing_projection = [part for part in missing_projection if part == 'task']
+        elif source_claim and task_claim:
+            missing_projection = [part for part in missing_projection
+                                  if part in {'task', 'source_context'}]
+        # An unrelated missing field does not authenticate the model's claim.
     if missing_facts or missing_external or missing_projection:
         probe_text = ' '.join(missing_facts + missing_external + missing_projection + [
             claim_norm['text'], str(claim_norm.get('category') or '')]).casefold()

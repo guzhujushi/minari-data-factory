@@ -1069,6 +1069,8 @@ def _projection_schema(role_id, limits, view='legacy'):
             'required': ['node_id', 'bcs', 'plan'],
             'properties': {
                 'node_id': _target(),
+                'task': _text(limits),
+                'source_context': _text(limits),
                 'bcs': lw.bcs_branch(limits=limits),
                 'plan': lw.plan_branch(limits=limits),
                 'symbol_scope': _symbol_scope_schema(limits),
