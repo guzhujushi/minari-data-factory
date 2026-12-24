@@ -192,7 +192,7 @@ class LightweightNDTEntryTests(unittest.TestCase):
         self.assertTrue(diagnostic['diagnostic_clause_coverage'])
         self.assertEqual(strict['prompt_version'], 'baseline')
         self.assertEqual(diagnostic['prompt_version'],
-                         'lw-ndt-handoff-parity-20261224-v2')
+                         'lw-ndt-accountability-20261224-v3')
         self.assertEqual(len(l3_projections), 2)
         n_source = n_l3_projections[-1]['plan_handoff']['edit_boundary']['source_context']
         for projection in l3_projections:

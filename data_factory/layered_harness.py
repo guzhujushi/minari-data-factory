@@ -739,6 +739,12 @@ def _l3_output_schema(projection=None, limits=None, view='legacy'):
     if require_fidelity:
         patch_required.append('plan_fidelity')
         fim_required.append('plan_fidelity')
+    accountability_ids = projection.get('accountability_ids')
+    if (view == LIGHTWEIGHT_VIEW and isinstance(accountability_ids, list)
+            and accountability_ids):
+        for field in ('adopted', 'adapted', 'not_adopted'):
+            common['plan_fidelity']['properties'][field]['items']['properties']['id'] = {
+                'enum': copy.deepcopy(accountability_ids)}
     if base_hash is not None:
         patch_required.append('base_hash')
         fim_required.append('base_hash')
@@ -1080,6 +1086,7 @@ def _projection_schema(role_id, limits, view='legacy'):
                 'region': _lightweight_region_schema(),
                 'base_hash': {'type': 'string', 'pattern': '^[a-f0-9]{64}$'},
                 'require_fidelity': {'type': 'boolean'},
+                'accountability_ids': _arr(lw.id_schema(), limits['max_array_items']),
                 'plan_handoff': {'oneOf': [
                     l3_plan_handoff_schema(limits),
                     view_handoff_schema(limits),

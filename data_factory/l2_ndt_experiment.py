@@ -159,6 +159,15 @@ PROBE_GATE_POLICY = {
     'training_eligible': False,
 }
 
+
+def _evaluation_policy(view, group=None):
+    policy = copy.deepcopy(EVALUATION_POLICY)
+    if view == layered.LIGHTWEIGHT_VIEW:
+        policy['plan_fidelity_required_by_group'] = {'N': False, 'D': True, 'T': True}
+        if group is not None:
+            policy['plan_fidelity_required'] = group in ('D', 'T')
+    return policy
+
 # ---------------------------------------------------------------------------
 # Prompts and narrow output schemas
 
@@ -309,10 +318,23 @@ def t_equivalence_review_prompt(base_prompt=None, *, view='legacy'):
 
 
 def l3_ndt_prompt(base_prompt=None, group=None, *, view=None):
-    """Unified L3 prompt for all three groups (same obligations and oracle)."""
-    del group
+    """Unified L3 prompt for all three groups (same obligations and oracle).
+
+    D/T compact handoffs require a plan_fidelity declaration over the
+    deterministic accountability_ids; N keeps its optional declaration so the
+    prompt still matches the projection and Validator actually used.
+    """
     selected = _selected_prompt_view(base_prompt, view)
-    return old_exp.l3_prompt_for_group('', 'N') + _lw_prompt_suffix('L3', selected)
+    prompt = old_exp.l3_prompt_for_group('', 'N')
+    if selected == layered.LIGHTWEIGHT_VIEW and group != 'N':
+        prompt = prompt.replace(
+            '- plan_fidelity 是可选诊断记录，不是额外语义证明；若提供，',
+            '- 本通道的 plan_handoff.require_fidelity=true，plan_fidelity 是必填的实际采用声明；'
+            '从 projection.accountability_ids 逐项选择 adopted、adapted 或 not_adopted，'
+            'id 必须原样抄写，理由必须对应实际代码。不得由 Runtime 代填采用声明；')
+        prompt += ('\n- projection.accountability_ids 是 Runtime 从交接步骤确定性编号的清单；'
+                   '它只提供可选 ID，不代表你已经采用这些步骤。')
+    return prompt + _lw_prompt_suffix('L3', selected)
 
 
 def ndt_equivalence_review_schema(projection=None, limits=None):
@@ -2410,7 +2432,8 @@ def _ndt_l3_projection(task, group, l1_content, l2_content, l2_projection, *, vi
                  symbol_scope=copy.deepcopy(l2_projection['symbol_scope']),
                  path=task['path'], region=copy.deepcopy(task['region']),
                  base_hash=task['base_hash'], plan_handoff=handoff,
-                 require_fidelity=True)
+                 require_fidelity=True,
+                 accountability_ids=list(handoff_mod.accountability(handoff)['index']))
     layered.validate_role_projection('L3', local, view=view)
     return handoff, local
 
@@ -2421,6 +2444,75 @@ def _verify_ndt_business(task, edit, projection, *, trajectory_id, attempt_id, l
     return verifier.verify(edit, projection=projection, test_runner=runner,
                            trajectory_id=trajectory_id, attempt_id=attempt_id,
                            view=view)
+
+
+def _isolated_accountability_patch(ctx, task, handoff, projection, invocation, *,
+                                   trajectory_id):
+    """Test a strict-rejected edit only when its sole defect is L3 declaration IDs.
+
+    The test copy omits the invalid declaration; neither original response nor
+    strict result is rewritten, and business success never grants plan fidelity.
+    """
+    row = invocation.get('ledger_row') or {}
+    error = invocation.get('error')
+    if (ctx['runtime'].view != layered.LIGHTWEIGHT_VIEW
+            or error is None or not row.get('raw_ref')
+            or handoff.get('require_fidelity') is not True):
+        return None
+    try:
+        raw = ctx['store'].read(row['raw_ref'])
+        edit = json.loads(raw) if isinstance(raw, str) else raw
+        if not isinstance(edit, dict) or edit.get('kind') != 'l3_local_edit':
+            return None
+        declaration_absent = 'plan_fidelity' not in edit
+        violations = []
+        if declaration_absent:
+            missing_ids = list(handoff_mod.accountability(handoff)['index'])
+        else:
+            declared = edit.get('plan_fidelity')
+            if declared is None:
+                # Explicit null is a malformed declaration, not an omitted one.
+                return None
+            try:
+                handoff_mod.validate_plan_fidelity(
+                    declared, handoff=handoff, enforce=True)
+                return None
+            except handoff_mod.PlanFidelityError as fidelity_error:
+                # Strict validation must fail solely for missing step IDs;
+                # schema-shape or any other declaration violation is excluded.
+                if fidelity_error.code != 'PLAN_ACCOUNTABILITY_MISSING':
+                    return None
+            audit = handoff_mod.validate_plan_fidelity(
+                declared, handoff=handoff, enforce=False)
+            violations = audit.get('violations') or []
+            if {item.get('code') for item in violations} != {'PLAN_ACCOUNTABILITY_MISSING'}:
+                return None
+            missing_ids = next(
+                (item.get('missing') for item in violations
+                 if item.get('code') == 'PLAN_ACCOUNTABILITY_MISSING'), [])
+        test_edit = copy.deepcopy(edit)
+        test_edit.pop('plan_fidelity', None)
+        test_projection = copy.deepcopy(projection)
+        test_projection.pop('accountability_ids', None)
+        test_projection.pop('require_fidelity', None)
+        test_projection.pop('plan_handoff', None)
+        verification = _verify_ndt_business(
+            task, test_edit, test_projection, trajectory_id=trajectory_id,
+            attempt_id=trajectory_id + ':L3:isolated-business',
+            limits=ctx['limits'], view=ctx['runtime'].view)
+        return dict(kind='isolated_declaration_patch',
+                    original_raw_ref=row['raw_ref'],
+                    strict_error_code=getattr(error, 'code', type(error).__name__),
+                    declaration_error_code=('PLAN_FIDELITY_REQUIRED' if declaration_absent
+                                            else 'PLAN_ACCOUNTABILITY_MISSING'),
+                    missing_ids=missing_ids,
+                    test_copy_removed_invalid_declaration=True,
+                    declaration_rehabilitated=False,
+                    strict_result_rehabilitated=False,
+                    verification=_sanitized_verification(verification),
+                    training_eligible=False)
+    except (ValueError, KeyError, TypeError, OSError, StopIteration):
+        return None
 
 
 def _placeholder_nl_plan_text(task):
@@ -3389,7 +3481,7 @@ def _run_l3_stage(ctx, task, *, l1_content, l2_message, l2_content, l2_local,
     else:
         l3_projection = runtime.handoff(l2_message, 'L3', local_projection=l3_local,
                                         trajectory_id=trajectory_id)
-    l3_prompt = l3_ndt_prompt(view=runtime.view)
+    l3_prompt = l3_ndt_prompt(group=group, view=runtime.view)
     l3_attempt = old_exp._resolve_layer_attempt(
         ledger, run_id, task['id'], 'L3', 1, max_extra_infra_attempts=1)
     l3_invocation = f'{trajectory_id}:L3:a{l3_attempt}'
@@ -3408,6 +3500,10 @@ def _run_l3_stage(ctx, task, *, l1_content, l2_message, l2_content, l2_local,
         ))
         adapter.repair_disabled_reason = '每题每组最多一次诊断修复（已使用）'
     if l3['error'] is not None:
+        isolated = _isolated_accountability_patch(
+            ctx, task, handoff, l3_projection, l3, trajectory_id=trajectory_id)
+        if isolated is not None:
+            l3_summary['isolated_business_validation'] = isolated
         return finish(_finish_infra_or_error(
             task, group, 'L3', l3, first_pass=first_pass, post_repair=post_repair,
             repair_events=repair_events, l2_summary=l2_summary, l3_summary=l3_summary,
@@ -3936,7 +4032,7 @@ def _run_task_group(ctx, task, l1_outcome, n_outcome=None):
             'post_repair_business_pass': bool((result.get('post_repair') or {}).get('business_pass')),
             'training_eligible': False,
         }
-        result['evaluation_policy'] = copy.deepcopy(EVALUATION_POLICY)
+        result['evaluation_policy'] = _evaluation_policy(ctx['runtime'].view, group)
         result['training_eligible'] = False
         result['training_eligibility'] = {
             'training_eligible': False,
@@ -4388,7 +4484,8 @@ def _no_call_result(task, group, state, detail, *, preflight_task=None):
 
 def evaluate_probe_gate(probe_tasks, *, shared_ledger, shared_run_id, group_ledgers,
                         group_run_ids, shared_global, token_ledgers, task_results,
-                        total_call_limit, global_stopped=False):
+                        total_call_limit, global_stopped=False,
+                        quality_report_only=False):
     """Deterministic probe gate: systemic schema failure, source loss or budget violation."""
     probe_ids = {task['id'] for task in probe_tasks}
     layer_attempts = Counter()
@@ -4422,6 +4519,7 @@ def evaluate_probe_gate(probe_tasks, *, shared_ledger, shared_run_id, group_ledg
                 infra_events[old_exp.classify_infrastructure_error(row)] += 1
     layer_rates = {}
     reasons = []
+    quality_reasons = []
     for key in sorted(layer_attempts):
         attempts = layer_attempts[key]
         failures = layer_schema[key]
@@ -4429,19 +4527,26 @@ def evaluate_probe_gate(probe_tasks, *, shared_ledger, shared_run_id, group_ledg
         layer_rates[key] = dict(attempts=attempts, schema_failures=failures,
                                 schema_failure_rate=rate)
         if failures >= PROBE_GATE_POLICY['systemic_schema_min_layer_failures'] and rate >= 0.5:
-            reasons.append('systemic_schema_failure:' + key)
+            quality_reasons.append('systemic_schema_failure:' + key)
     overall_rate = (total_schema / total_original) if total_original else 0.0
     if total_original >= 4 and overall_rate >= PROBE_GATE_POLICY['systemic_schema_failure_rate']:
-        reasons.append('systemic_schema_failure:overall')
-    # Source/provenance checks for probe tasks.
+        quality_reasons.append('systemic_schema_failure:overall')
+    # Source/provenance checks for probe tasks.  An unexecuted probe has no
+    # frozen projection; report that preparation gap separately instead of
+    # claiming its candidate permissions were violated.
     source_errors = []
+    permission_errors = []
+    projection_errors = []
     for task in probe_tasks:
         provenance = task.get('source_provenance') or {}
         if provenance.get('status') not in {'EXPERIMENT_ONLY', 'COMPLETE_CP'}:
             source_errors.append(task['id'] + ':provenance_status=' + str(provenance.get('status')))
         if not task.get('source_refs'):
             source_errors.append(task['id'] + ':missing_source_refs')
-        frozen = task.get('_frozen_projection') or {}
+        frozen = task.get('_frozen_projection')
+        if not isinstance(frozen, Mapping) or not frozen:
+            projection_errors.append(task['id'] + ':projection_unavailable')
+            continue
         perms = frozen.get('primitive_permissions') or {}
         compact_permissions = (
             isinstance(frozen.get('bcs'), dict)
@@ -4453,9 +4558,14 @@ def evaluate_probe_gate(probe_tasks, *, shared_ledger, shared_run_id, group_ledg
                     and row['permission'].get('mutually_exclusive') is True
                     for row in frozen['candidates'].values()))
         if not (perms.get('mutually_exclusive') is True or compact_permissions):
-            source_errors.append(task['id'] + ':missing_mutually_exclusive_permissions')
+            permission_errors.append(
+                task['id'] + ':missing_mutually_exclusive_permissions')
     if source_errors:
         reasons.append('source_or_provenance_missing')
+    if projection_errors:
+        reasons.append('probe_projection_unavailable')
+    if permission_errors:
+        reasons.append('probe_permission_evidence_missing')
     # Budget checks.
     max_committed = max([ledger.committed for ledger in token_ledgers.values()] or [0])
     cap_violations = []
@@ -4470,13 +4580,18 @@ def evaluate_probe_gate(probe_tasks, *, shared_ledger, shared_run_id, group_ledg
     if global_stopped:
         reasons.append('infrastructure_or_budget_pause_during_probes')
     return dict(
-        passed=not reasons,
-        reasons=reasons,
+        passed=not reasons and (quality_report_only or not quality_reasons),
+        reasons=reasons + quality_reasons,
+        blocking_reasons=reasons + ([] if quality_report_only else quality_reasons),
+        quality_reasons=quality_reasons,
+        quality_report_only=bool(quality_report_only),
         probe_task_ids=[task['id'] for task in probe_tasks],
         layer_statistics=layer_rates,
         overall=dict(original_calls=total_original, schema_failures=total_schema,
                      schema_failure_rate=overall_rate),
         source_errors=source_errors,
+        permission_errors=permission_errors,
+        projection_errors=projection_errors,
         budget=dict(
             global_http_attempts=shared_global.total,
             global_http_limit=shared_global.limit,
@@ -4484,7 +4599,8 @@ def evaluate_probe_gate(probe_tasks, *, shared_ledger, shared_run_id, group_ledg
             max_arm_committed_tokens=max_committed,
         ),
         infrastructure_events=dict(sorted(infra_events.items())),
-        policy=copy.deepcopy(PROBE_GATE_POLICY),
+        policy=dict(PROBE_GATE_POLICY,
+                    quality_report_only=bool(quality_report_only)),
         training_eligible=False,
     )
 
@@ -4992,7 +5108,8 @@ def _run_experiment_impl(*, environ=None, transport=None, store_root=None, confi
                    routing_mode='legacy', evidence_routing=None, evidence_index=None,
                    view='legacy', retrieval_policy=RETRIEVAL_POLICY,
                    run_id=None, shared_l1_run_id=None, task_version=None,
-                   diagnostic_clause_coverage=False, expected_school_model=None):
+                   diagnostic_clause_coverage=False, expected_school_model=None,
+                   probe_quality_report_only=False):
     """Run (or preflight) the N/D/T experiment with frozen budget and probe gate."""
     if type(total_call_limit) is not int or total_call_limit < 1:
         raise ValueError('total_call_limit must be a positive integer')
@@ -5054,7 +5171,8 @@ def _run_experiment_impl(*, environ=None, transport=None, store_root=None, confi
         retrieval_policy=retrieval_policy, task_version=task_version,
         training_eligible=False,
         diagnostic_clause_coverage=bool(diagnostic_clause_coverage),
-        prompt_version=('lw-ndt-handoff-parity-20261224-v2' if diagnostic_clause_coverage
+        probe_quality_report_only=bool(probe_quality_report_only),
+        prompt_version=('lw-ndt-accountability-20261224-v3' if diagnostic_clause_coverage
                         else 'baseline'),
         date=('2026-12-23' if view == layered.LIGHTWEIGHT_VIEW else '2026-12-22'),
         status='PREFLIGHT',
@@ -5078,8 +5196,9 @@ def _run_experiment_impl(*, environ=None, transport=None, store_root=None, confi
                        policy=retrieval_policy,
                        projection_only=True, binding_authorized=False,
                        executable=False, training_eligible=False),
-        evaluation_policy=copy.deepcopy(EVALUATION_POLICY),
-        probe_gate_policy=copy.deepcopy(PROBE_GATE_POLICY),
+        evaluation_policy=_evaluation_policy(view),
+        probe_gate_policy=dict(PROBE_GATE_POLICY,
+                               quality_report_only=bool(probe_quality_report_only)),
         repair_policy=dict(
             optional_diagnostic_repair=bool(allow_paid_repair), max_per_task_group=1,
             excluded_from_first_pass=True, paid_repair_authorized_by_work_order=bool(allow_paid_repair),
@@ -5523,7 +5642,8 @@ def _run_experiment_impl(*, environ=None, transport=None, store_root=None, confi
         token_ledgers=token_ledgers,
         task_results=[r for task in probe_tasks for group in GROUPS
                       for r in [task_map.get((task['id'], group))] if r is not None],
-        total_call_limit=total_call_limit, global_stopped=global_stopped)
+        total_call_limit=total_call_limit, global_stopped=global_stopped,
+        quality_report_only=probe_quality_report_only)
     if probe_gate['passed'] and not global_stopped:
         for task in cp_tasks:
             run_task(task)
@@ -5538,6 +5658,9 @@ def _run_experiment_impl(*, environ=None, transport=None, store_root=None, confi
                 results_by_group[group].append(res)
         if not probe_gate['passed']:
             stop_reason = stop_reason or 'probe_gate_blocked'
+
+    for (_, group), result in task_map.items():
+        result['evaluation_policy'] = _evaluation_policy(view, group)
 
     review_summary = _supplementary_reviews(
         task_list=task_list, t_ctx=contexts['T'], t_review_inputs=t_review_inputs,
@@ -5578,7 +5701,7 @@ def _run_experiment_impl(*, environ=None, transport=None, store_root=None, confi
             tasks=results_by_group[group],
             ledger_calls=rows,
             failure_routing=ledgers[group].route_summary(run_ids[group]),
-            evaluation_policy=copy.deepcopy(EVALUATION_POLICY),
+            evaluation_policy=_evaluation_policy(view, group),
             training_eligible=False,
         )
 
@@ -6448,6 +6571,7 @@ def main(argv=None):
     parser.add_argument('--task-version')
     parser.add_argument('--disable-paid-repair', action='store_true')
     parser.add_argument('--diagnostic-clause-coverage', action='store_true')
+    parser.add_argument('--probe-quality-report-only', action='store_true')
     parser.add_argument('--expected-school-model')
     args = parser.parse_args(argv)
     summary = run_experiment(
@@ -6465,6 +6589,7 @@ def main(argv=None):
         shared_l1_run_id=args.shared_l1_run_id, task_version=args.task_version,
         allow_paid_repair=(False if args.disable_paid_repair else None),
         diagnostic_clause_coverage=args.diagnostic_clause_coverage,
+        probe_quality_report_only=args.probe_quality_report_only,
         expected_school_model=args.expected_school_model,
     )
     print(canonical({

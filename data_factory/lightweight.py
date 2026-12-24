@@ -1339,13 +1339,9 @@ def _validate_plan_links(plan, snapshot, *, expanded=False):
                 r'\b(?:os\.remove|os\.unlink|subprocess\.run)\s*\(|'
                 r'\bopen\s*\([^\n]*,[^\n]*["\'](?:w|a|x)[bt]?["\']',
                 operation)
-            authorized_effects = [str(terms.get(ref, '')).casefold() for ref in
-                                  (bcs or {}).get('effects') or []]
-            write_allowed = any(
-                any(word in clause for word in ('允许写', '允许网络', '可写', '可发起网络',
-                                                'allow write', 'may write', 'allow network'))
-                for clause in authorized_effects)
-            if _diagnostic_clause_coverage.get() and write_call and not write_allowed:
+            # BCS effect clauses describe behavior, not operator authority.
+            # This compact projection has no structured external-write grant.
+            if write_call:
                 raise LightweightError('do contains an unauthorized external side effect',
                                        code='LIGHTWEIGHT_UNAUTHORIZED_EFFECT',
                                        field=f'$.steps[{index}].do')

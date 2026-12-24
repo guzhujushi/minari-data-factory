@@ -1491,11 +1491,16 @@ def decide_gap(evidence: dict, claim: dict) -> dict:
                          _safe_text(claim_norm.get('reason'), 64) or 'missingRequirement',
                          'ASK', True)
         reason = _fact_reason(slot, claim_norm, evidence)
+        missing_projection_now = [part for part in
+                                  (evidence.get('missing_projection_parts') or [])
+                                  if part in {'task', 'source_context'}]
+        if missing_projection_now:
+            return event('Runtime', GAP_MISSING_FACT, 'missingProjection', 'STOP', True)
         if permission_denied:
             return event(upstream_target, GAP_MISSING_FACT, 'permissionDenied', 'STOP', True)
         if can_fetch:
             return event(upstream_target, GAP_MISSING_FACT, reason, 'FETCH', True)
-        return event('Runtime', GAP_MISSING_FACT, 'permissionDenied', 'STOP', True)
+        return event('Runtime', GAP_MISSING_FACT, reason, 'STOP', True)
 
     # 5) Trusted required business slots explicitly missing without a slot table.
     missing_requirements = [item for item in (evidence.get('missing_requirements') or [])
@@ -1536,6 +1541,10 @@ def decide_gap(evidence: dict, claim: dict) -> dict:
             reason = 'missingProjection'
         else:
             reason = 'missingFact'
+        # An absent projection is a preparation failure, not an attempted
+        # operation. Keep an actual permission denial in its own category.
+        if missing_projection and not (missing_facts or missing_external):
+            return event('Runtime', GAP_MISSING_FACT, 'missingProjection', 'STOP', True)
         if permission_denied:
             return event(upstream_target, GAP_MISSING_FACT, 'permissionDenied', 'STOP', True)
         if missing_tool:
