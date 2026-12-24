@@ -70,6 +70,70 @@ def _l3_edit(projection):
 
 
 class LightweightNDTEntryTests(unittest.TestCase):
+    def test_mock_transport_diagnostic_records_both_clause_errors(self):
+        task = _tiny_task('probe-diagnostic')
+        with lw.diagnostic_clause_coverage():
+            t_prompt = ndt.t_conversion_prompt(view=LW)
+        self.assertIn('不得为凑引用补写 N 未提供的语义', t_prompt)
+        self.assertIn('内部转换失败不得冒充外部事实', t_prompt)
+        base, _ = _make_handler()
+        l3_projections = []
+
+        def handler(request):
+            body = json.loads(request.content)
+            visible = json.loads(body['messages'][1]['content'])
+            projection = visible.get('projection') or {}
+            role = visible.get('role') or {}
+            schema = _schema_from_wire(body, visible)
+            if role.get('id') == 'L2' and lw.PLAN_KIND in _schema_kinds(schema):
+                plan = _lw_plan(projection)
+                plan['steps'][0]['checks'] = list(projection['bcs']['requires'])
+                return httpx.Response(200, json={
+                    'choices': [{'message': {'content': canonical(plan)}}],
+                    'usage': {'prompt_tokens': 100, 'completion_tokens': 50,
+                              'total_tokens': 150}})
+            if role.get('id') == 'L3' and 'plan' in projection:
+                l3_projections.append(copy.deepcopy(projection))
+                return httpx.Response(200, json={
+                    'choices': [{'message': {'content': canonical(_l3_edit(projection))}}],
+                    'usage': {'prompt_tokens': 100, 'completion_tokens': 50,
+                              'total_tokens': 150}})
+            return base(request)
+
+        def run(root, diagnostic):
+            return ndt.run_experiment(
+                environ=TEST_ENV, transport=httpx.MockTransport(handler),
+                store_root=root, tasks_override=[task], view=LW,
+                routing_mode='evidence', retrieval_policy='core_v1',
+                run_id='lw-diagnostic-test', task_version='fixture-v1',
+                diagnostic_clause_coverage=diagnostic,
+                allow_paid_repair=False, min_interval_seconds=0,
+                sleep=lambda _: None, max_transport_retries=0,
+                review_enabled=False)
+
+        with TemporaryDirectory() as strict_tmp, TemporaryDirectory() as diag_tmp:
+            strict = run(Path(strict_tmp), False)
+            diagnostic = run(Path(diag_tmp), True)
+        strict_rows = {row['group']: row for row in strict['task_results']}
+        diag_rows = {row['group']: row for row in diagnostic['task_results']}
+        for group in ('D', 'T'):
+            self.assertNotEqual(strict_rows[group]['state'], 'COMPLETED')
+            self.assertFalse(strict_rows[group]['l2_original_strict_validation']['passed'])
+            original = diag_rows[group]['l2_original_clause_coverage']
+            self.assertFalse(original['strict_validation']['passed'])
+            self.assertEqual(original['strict_validation']['error_code'],
+                             'LIGHTWEIGHT_DO_ACCEPTANCE')
+            self.assertTrue(original['reference_coverage']['missing_ensures'])
+            self.assertEqual(original['reference_coverage']['do_without_acceptance'], [0])
+            self.assertIs(diag_rows[group]['training_eligible'], False)
+            self.assertTrue(diag_rows[group]['l3_compensation_outcome']['reached'])
+        self.assertFalse(strict['diagnostic_clause_coverage'])
+        self.assertTrue(diagnostic['diagnostic_clause_coverage'])
+        self.assertEqual(len(l3_projections), 2)
+        for projection in l3_projections:
+            self.assertEqual(projection['plan_handoff']['schema'], HANDOFF_SCHEMA)
+            self.assertTrue(projection['bcs']['ensures'])
+
     def _run(self, tasks, *, handler_options=None, evidence_index=None,
              allow_paid_repair=False, invalid_d_nodes=()):
         base, state = _make_handler(handler_options)

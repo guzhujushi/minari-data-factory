@@ -469,6 +469,47 @@ class ProjectionAndLinksTests(unittest.TestCase):
             lw.validate_links(no_acceptance, _projection(bcs=bcs_two_ensures))
         self.assertEqual(caught.exception.code, 'LIGHTWEIGHT_UNCOVERED_ENSURE')
 
+    def test_isolated_clause_diagnostic_keeps_later_hard_gates(self):
+        bcs = copy.deepcopy(_bcs())
+        bcs['terms'].update(c2='another result obligation', c3='input rule')
+        bcs['ensures'].append('c2')
+        bcs['requires'].append('c3')
+        proj = _projection(bcs=bcs)
+        plan = _plan([
+            {'in': ['x'], 'do': 'read x', 'out': 'a', 'checks': ['c3']},
+            {'in': ['a'], 'do': 'return x', 'out': 'result', 'checks': ['c1']},
+        ])
+        with self.assertRaises(lw.LightweightError) as strict:
+            lw.expand_plan(plan, proj)
+        self.assertEqual(strict.exception.code, 'LIGHTWEIGHT_DO_ACCEPTANCE')
+        coverage = lw.clause_coverage_diagnostics(plan, bcs)
+        self.assertEqual(coverage['do_without_acceptance'], [0])
+        self.assertEqual(coverage['missing_ensures'], ['c2'])
+        with lw.diagnostic_clause_coverage():
+            expanded = lw.expand_plan(plan, proj)
+            self.assertFalse(expanded['training_eligible'])
+            self.assertIsNone(lw.validate_links(plan, proj))
+            bad_when = copy.deepcopy(plan)
+            bad_when['steps'][1]['when'] = 'not_a_prior_out'
+            bad_when['steps'][1]['otherwise'] = 'a'
+            with self.assertRaises(lw.LightweightError) as caught:
+                lw.expand_plan(bad_when, proj)
+            self.assertEqual(caught.exception.code, 'LIGHTWEIGHT_WHEN_UNDEFINED')
+            bad_effect = copy.deepcopy(plan)
+            bcs_effect = copy.deepcopy(bcs)
+            bcs_effect['terms']['c4'] = 'must write'
+            bcs_effect['effects'].append('c4')
+            with self.assertRaises(lw.LightweightError) as caught:
+                lw.expand_plan(bad_effect, _projection(bcs=bcs_effect))
+            self.assertEqual(caught.exception.code, 'LIGHTWEIGHT_UNCOVERED_EFFECT')
+            with self.assertRaises(lw.LightweightError) as caught:
+                lw.expand_plan(plan, _projection(bcs=bcs, facts={
+                    'f1': {'critical': True, 'knowledge': 'UNKNOWN'}}))
+            self.assertEqual(caught.exception.code, 'LIGHTWEIGHT_UNRESOLVED_CRITICAL_FACT')
+        with self.assertRaises(lw.LightweightError) as strict_again:
+            lw.expand_plan(plan, proj)
+        self.assertEqual(strict_again.exception.code, 'LIGHTWEIGHT_DO_ACCEPTANCE')
+
     def test_check_pass_receipt_ask_model_hole_and_next_critical_fact(self):
         self.assertIsNone(lw.validate_links(
             {'scope': 'businessRunA', 'status': 'PASS', 'refs': ['receiptA']},

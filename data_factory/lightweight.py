@@ -12,6 +12,8 @@ from __future__ import annotations
 import copy
 import json
 import re
+from contextlib import contextmanager
+from contextvars import ContextVar
 from collections.abc import Mapping
 
 from jsonschema import Draft202012Validator
@@ -34,6 +36,36 @@ _HEX_RE = re.compile(r'^[0-9a-f]{64}$')
 _ID = {'type': 'string', 'pattern': '^[A-Za-z][A-Za-z0-9_]{0,47}$'}
 _TEXT = {'type': 'string', 'minLength': 1, 'maxLength': 512}
 _HASH_FIELDS = {'digest', 'sha256', 'content_ref', 'store_ref', 'artifact_ref'}
+
+# Scoped to an isolated experiment call; the default remains the strict gate.
+_diagnostic_clause_coverage = ContextVar('lw_diagnostic_clause_coverage', default=False)
+
+
+@contextmanager
+def diagnostic_clause_coverage(enabled=True):
+    token = _diagnostic_clause_coverage.set(bool(enabled))
+    try:
+        yield
+    finally:
+        _diagnostic_clause_coverage.reset(token)
+
+
+def diagnostic_clause_coverage_enabled():
+    return _diagnostic_clause_coverage.get()
+
+
+def clause_coverage_diagnostics(plan, bcs):
+    """Report original references without changing or completing the plan."""
+    ensures = set((bcs or {}).get('ensures') or [])
+    steps = (plan or {}).get('steps') or []
+    checked = set().union(*(set(step.get('checks') or []) for step in steps)) if steps else set()
+    do_without_acceptance = [index for index, step in enumerate(steps)
+                             if ensures and step.get('do')
+                             and not (set(step.get('checks') or []) & ensures)]
+    return dict(missing_ensures=sorted(ensures - checked),
+                do_without_acceptance=do_without_acceptance,
+                checked_ensures=sorted(ensures & checked),
+                total_ensures=len(ensures), training_eligible=False)
 
 
 class LightweightError(ValueError):
@@ -1299,7 +1331,7 @@ def _validate_plan_links(plan, snapshot, *, expanded=False):
                                            field=f'$.steps[{index}].effects', actual=ref)
         if has_do:
             ensures = set((bcs or {}).get('ensures') or [])
-            if ensures and not (set(checks) & ensures):
+            if ensures and not (set(checks) & ensures) and not _diagnostic_clause_coverage.get():
                 raise LightweightError('each do step needs an acceptance check in ensures',
                                        code='LIGHTWEIGHT_DO_ACCEPTANCE',
                                        field=f'$.steps[{index}].checks')
@@ -1403,7 +1435,7 @@ def _validate_plan_links(plan, snapshot, *, expanded=False):
             checked.update(step.get('checks') or [])
             declared_effects.update(step.get('effects') or [])
         missing = ensures - checked
-        if missing:
+        if missing and not _diagnostic_clause_coverage.get():
             raise LightweightError('plan does not cover ensures: ' + ', '.join(sorted(missing)),
                                    code='LIGHTWEIGHT_UNCOVERED_ENSURE', field='$.steps')
         effect_missing = set(bcs.get('effects') or []) - declared_effects

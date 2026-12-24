@@ -174,14 +174,26 @@ def _selected_prompt_view(base_prompt=None, view=None):
 def _lw_prompt_suffix(kind, view):
     if view != layered.LIGHTWEIGHT_VIEW:
         return ''
+    if not lw.diagnostic_clause_coverage_enabled():
+        return {
+            'N': ('\n- 轻量通道 lw/0.1：按投影中的 bcs/terms 写自然语言计划，不重复下发整份契约；'
+                  '样例不是必要约束。'),
+            'D': ('\n- 轻量通道 lw/0.1：输出 l2_behavior_plan_v2，use 只用 candidates 别名，do 可无 suggest；'
+                  '单块循环写一个 do，when 必须给同型 otherwise，不写 target/goal_ref/contract_ref/schema_version。'),
+            'T': ('\n- 轻量通道 lw/0.1：仅编码 N 计划已写出的语义；N 未提及的义务、分支、异常、数据依赖、'
+                  '状态或副作用不得自行补写，必要时返回 l2_need_context。'),
+            'L3': ('\n- 轻量通道 lw/0.1：逐条按 bcs terms 与 plan steps 回应偏差，保留原路径和 '
+                   'original/prefix/suffix 锚点，禁止先规范化路径。'),
+        }.get(kind, '')
     return {
         'N': ('\n- 轻量通道 lw/0.1：按投影中的 bcs/terms 写自然语言计划，不重复下发整份契约；'
-              '样例不是必要约束。'),
+              '样例不是必要约束；内部转换困难不算缺失外部事实。'),
         'D': ('\n- 轻量通道 lw/0.1：输出 l2_behavior_plan_v2，use 只用 candidates 别名，do 可无 suggest；'
               '单块循环写一个 do，when 必须给同型 otherwise，不写 target/goal_ref/contract_ref/schema_version。'),
         'T': ('\n- 轻量通道 lw/0.1：仅编码 N 计划已写出的语义；N 未提及的义务、分支、异常、数据依赖、'
-              '状态或副作用不得自行补写，必要时返回 l2_need_context。'),
-        'L3': ('\n- 轻量通道 lw/0.1：逐条按 bcs terms 与 plan steps 回应偏差，保留原路径和 '
+              '状态或副作用不得自行补写；内部转换困难不算缺失外部事实。'),
+        'L3': ('\n- 轻量通道 lw/0.1：按投影中完整 bcs.ensures 与原 plan steps 分别核对；'
+               'L2 漏引 checks 不代表义务消失，也不追认 L2。逐条回应偏差，保留原路径和 '
                'original/prefix/suffix 锚点，禁止先规范化路径。'),
     }.get(kind, '')
 
@@ -214,12 +226,17 @@ def d_l2_prompt(base_prompt=None, *, view=None):
     """Direct lightweight-BIR prompt for group D (same visible projection)."""
     selected = _selected_prompt_view(base_prompt, view)
     if selected == layered.LIGHTWEIGHT_VIEW:
-        return ('你是 Minari D 组行为规划教师（轻量通道 lw/0.1）。只输出符合 response_schema 的 JSON：'
+        prompt = ('你是 Minari D 组行为规划教师（轻量通道 lw/0.1）。只输出符合 response_schema 的 JSON：'
                 'l2_behavior_plan_v2 或 l2_need_context。Plan 仅有 kind、steps、return；'
                 'step 使用 in、out、checks、rules、effects、do/use/when/otherwise 等 Schema 字段。'
                 '引用 bcs.inputs 与 bcs.terms 的短 ID；use 只可引用 candidates 的别名，'
                 '参考候选不可声称绑定或执行。不得输出 v1 的 target、goal_ref、contract_ref、'
                 'schema_version、proposals。缺外部事实时返回 l2_need_context。')
+        if lw.diagnostic_clause_coverage_enabled():
+            prompt += ('每条 bcs.ensures 须在相应 step.checks 引用，rules/effects 不能代替；'
+                       '不得无语义依据填 checks。when 只引用前序布尔 out ID，简单条件写进 do。'
+                       '内部转换困难不算缺失外部事实。')
+        return prompt
     legacy = (
         '你是 Minari D 组轻量 BIR 行为规划教师。只输出一个 JSON 对象：l2_behavior_plan 或 l2_need_context；'
         '不要输出 Python 代码、解释或私有推理。\n'
@@ -240,13 +257,19 @@ def t_conversion_prompt(base_prompt=None, *, view=None):
     """Conversion prompt for group T: only encode the given NL plan into BIR."""
     selected = _selected_prompt_view(base_prompt, view)
     if selected == layered.LIGHTWEIGHT_VIEW:
-        return ('你是 Minari T 组形式转换教师（轻量通道 lw/0.1）。只把给出的 N 组自然语言计划转换为符合 '
+        prompt = ('你是 Minari T 组形式转换教师（轻量通道 lw/0.1）。只把给出的 N 组自然语言计划转换为符合 '
                 'response_schema 的 l2_behavior_plan_v2；仅输出 kind、steps、return。'
                 'step 使用 in、out、checks、rules、effects、do/use/when/otherwise 等 Schema 字段，'
                 '引用 bcs.inputs 与 bcs.terms 的短 ID，use 只引用 candidates 别名。'
                 '仅编码 N 计划已写出的语义，不得自行补写 N 未提及的义务、分支、异常、依赖、状态或副作用。'
                 '不得输出 v1 的 target、goal_ref、contract_ref、schema_version、proposals；'
                 '原计划确实缺少外部事实时返回 l2_need_context。')
+        if lw.diagnostic_clause_coverage_enabled():
+            prompt += ('每条由 N 计划表达的 bcs.ensures 须在相应 step.checks 引用，'
+                       'rules/effects 不能代替；不得为凑引用补写 N 未提供的语义。'
+                       'when 只引用前序布尔 out ID，简单条件写进 do。'
+                       '内部转换失败不得冒充外部事实。')
+        return prompt
     legacy = (
         '你是 Minari T 组形式转换教师：只把 task 中给出的 N 组自然语言计划转换为 l2_behavior_plan，'
         '或仅在原计划本身要求缺失事实时返回 l2_need_context。\n'
@@ -2194,6 +2217,22 @@ def _ndt_l2_validator(projection, *, view):
     return old_exp.lightweight_l2_validator(projection)
 
 
+def _original_clause_record(plan, projection):
+    """Preserve the strict L2 result alongside diagnostic clause references."""
+    if not isinstance(plan, dict) or plan.get('kind') != lw.PLAN_KIND:
+        return None
+    coverage = lw.clause_coverage_diagnostics(plan, projection.get('bcs'))
+    with lw.diagnostic_clause_coverage(False):
+        try:
+            lw.expand_plan(plan, projection)
+            strict = dict(passed=True, error_code=None)
+        except lw.LightweightError as error:
+            strict = dict(passed=False, error_code=error.code,
+                          field=error.field, reason=str(error))
+    return dict(plan_digest=digest(plan), strict_validation=strict,
+                reference_coverage=coverage, training_eligible=False)
+
+
 def _retrieval_tokenization_descriptor():
     return dict(
         version=RETRIEVAL_TOKENIZATION_VERSION,
@@ -3702,6 +3741,13 @@ def _run_plan_stage(ctx, task, *, group, l1_content, projection_for_call, schema
         ))
         adapter.repair_disabled_reason = '每题每组最多一次诊断修复（已使用）'
     if invoked['error'] is not None:
+        if group in ('D', 'T'):
+            diagnostics = old_exp._error_diagnostics(invoked['error'])
+            l2_summary['original_strict_validation'] = dict(
+                passed=False, error_code=diagnostics.get('error_code'),
+                error_field=diagnostics.get('error_field'),
+                error_class=diagnostics.get('error_class'),
+                training_eligible=False)
         return dict(invoked=invoked, error=invoked, content=None, message=None,
                     repair_used=repair_used, gap_decision=None, gap_stop=False,
                     correct_handling=None, first_pass_clean=False)
@@ -3712,6 +3758,14 @@ def _run_plan_stage(ctx, task, *, group, l1_content, projection_for_call, schema
             l1_content=l1_content, task=task, runtime=runtime,
             routing_mode=ctx.get('routing_mode', gaps.ROUTING_MODE_LEGACY),
             evidence_index=gaps.evidence_index_for_task(task, ctx.get('evidence_index')))
+        if (group == 'T' and ctx.get('diagnostic_clause_coverage')
+                and not _is_missing_fact_task(task)):
+            # Conversion difficulty is an internal failure, not an external fact.
+            decision.update(category='INTERNAL_CONVERSION_FAILURE',
+                            confirmed_by_runtime=False, action=None,
+                            terminal_state='T_INTERNAL_CONVERSION_FAILURE',
+                            counts_as_reasoning_error=True,
+                            model_claim_accepted=False)
         gap_decisions.append(decision)
         l2_summary['gap_classification'] = decision
         if _is_missing_fact_task(task) and decision.get('confirmed_by_runtime') and (
@@ -3841,6 +3895,19 @@ def _run_task_group(ctx, task, l1_outcome, n_outcome=None):
         }
         if group == 'T' and conversion is not None:
             result['conversion'] = copy.deepcopy(conversion)
+        if group in ('D', 'T'):
+            result['l2_original_clause_coverage'] = copy.deepcopy(
+                l2_summary.get('original_clause_coverage'))
+            result['l2_original_strict_validation'] = copy.deepcopy(
+                l2_summary.get('original_strict_validation')
+                or ((l2_summary.get('original_clause_coverage') or {})
+                    .get('strict_validation')))
+            observed_l3 = result.get('l3') or {}
+            result['l3_compensation_outcome'] = dict(
+                reached=bool(observed_l3),
+                status=observed_l3.get('status'),
+                verification_counts=copy.deepcopy(observed_l3.get('verification_counts')),
+                training_eligible=False)
         if _is_missing_fact_task(task):
             correct = bool(result.get('correct_handling'))
             result['missing_fact_handling'] = dict(
@@ -4031,13 +4098,16 @@ def _run_task_group(ctx, task, l1_outcome, n_outcome=None):
                 gap_decisions=gap_decisions, conversion=conversion,
                 failure_category=FAILURE_UNKNOWN_INSUFFICIENT_INFO,
                 failure_route=ROUTE_UPWARD_NO_REPAIR,
-                counts_as_reasoning_error=False,
+                counts_as_reasoning_error=bool(decision.get('counts_as_reasoning_error')),
                 correct_handling=stage.get('correct_handling')))
         conv_content = stage['content']
         conv_message = stage['message']
         conv_first_pass_clean = bool(stage['first_pass_clean'])
         semantic_plan = (lw.expand_plan(conv_content, task_projection)
                          if runtime.view == layered.LIGHTWEIGHT_VIEW else conv_content)
+        if runtime.view == layered.LIGHTWEIGHT_VIEW:
+            l2_summary['original_clause_coverage'] = _original_clause_record(
+                conv_content, task_projection)
         deterministic = check_conversion_equivalence(
             nl_plan_text, semantic_plan, l1_content=l1_content, task=task)
         conversion = dict(
@@ -4168,6 +4238,9 @@ def _run_task_group(ctx, task, l1_outcome, n_outcome=None):
         repaired=bool(stage['repair_used']),
         semantics=score_plan_semantics(task, l2_content),
     )
+    if group == 'D' and runtime.view == layered.LIGHTWEIGHT_VIEW:
+        l2_summary['original_clause_coverage'] = _original_clause_record(
+            l2_content, l2_call_proj)
     if group == 'D':
         l2_summary['step_count'] = len(l2_content.get('steps') or [])
         l2_summary['proposal_count'] = len(l2_content.get('proposals') or [])
@@ -4760,6 +4833,28 @@ def _group_metrics(group, task_results, ledger, budget, run_id, token_ledger, pr
             wrong_fact_plans=wrong_facts,
             proxy_only=True,
         ),
+        attribution=dict(
+            reasoning_omission_proxy=sum(
+                bool(((row.get('l2') or {}).get('semantics') or {}).get('uncovered'))
+                for row in task_results),
+            semantic_expression_error=sum(
+                bool((row.get('conversion') or {}).get('conversion_loss')
+                     or ((row.get('l2') or {}).get('semantics') or {}).get('wrong_facts'))
+                for row in task_results),
+            reference_declaration_error=sum(
+                bool(((row.get('l2_original_clause_coverage') or {})
+                      .get('reference_coverage') or {}).get('missing_ensures')
+                     or ((row.get('l2_original_clause_coverage') or {})
+                         .get('reference_coverage') or {}).get('do_without_acceptance'))
+                for row in task_results if group in ('D', 'T')),
+            final_implementation_error=sum(
+                (row.get('l3') or {}).get('verification') is not None
+                and (row.get('l3') or {}).get('status') != 'PASS'
+                for row in task_results),
+            counts_are_independent=True,
+            semantic_attribution_requires_review=True,
+            training_eligible=False,
+        ),
         calls=dict(
             original=len(original), repair=len(repairs), review=len(review_rows),
             transport_retries=int(getattr(budget, 'transport_retries', 0) or 0),
@@ -4810,7 +4905,7 @@ def _public_task_metadata(task):
     )
 
 
-def run_experiment(*, environ=None, transport=None, store_root=None, config_path=None,
+def _run_experiment_impl(*, environ=None, transport=None, store_root=None, config_path=None,
                    max_output_tokens=DEFAULT_MAX_OUTPUT_TOKENS,
                    timeout_seconds=DEFAULT_TIMEOUT_SECONDS,
                    min_interval_seconds=DEFAULT_MIN_INTERVAL_SECONDS,
@@ -4829,7 +4924,8 @@ def run_experiment(*, environ=None, transport=None, store_root=None, config_path
                    allow_paid_repair=None, report_path=None,
                    routing_mode='legacy', evidence_routing=None, evidence_index=None,
                    view='legacy', retrieval_policy=RETRIEVAL_POLICY,
-                   run_id=None, shared_l1_run_id=None, task_version=None):
+                   run_id=None, shared_l1_run_id=None, task_version=None,
+                   diagnostic_clause_coverage=False):
     """Run (or preflight) the N/D/T experiment with frozen budget and probe gate."""
     if type(total_call_limit) is not int or total_call_limit < 1:
         raise ValueError('total_call_limit must be a positive integer')
@@ -4838,6 +4934,8 @@ def run_experiment(*, environ=None, transport=None, store_root=None, config_path
     routing_mode = gaps.normalize_routing_mode(
         routing_mode, evidence_routing=evidence_routing)
     view = layered.normalize_view(view)
+    if diagnostic_clause_coverage and view != layered.LIGHTWEIGHT_VIEW:
+        raise ValueError('diagnostic clause coverage requires lw/0.1')
     if allow_paid_repair is None:
         allow_paid_repair = view == layered.LEGACY_VIEW
     if view == layered.LIGHTWEIGHT_VIEW:
@@ -4880,6 +4978,9 @@ def run_experiment(*, environ=None, transport=None, store_root=None, config_path
         view=view, routing_mode=routing_mode,
         retrieval_policy=retrieval_policy, task_version=task_version,
         training_eligible=False,
+        diagnostic_clause_coverage=bool(diagnostic_clause_coverage),
+        prompt_version=('lw-ndt-ensure-20261224-v1' if diagnostic_clause_coverage
+                        else 'baseline'),
         date=('2026-12-23' if view == layered.LIGHTWEIGHT_VIEW else '2026-12-22'),
         status='PREFLIGHT',
         run_ids=run_ids,
@@ -5034,7 +5135,8 @@ def run_experiment(*, environ=None, transport=None, store_root=None, config_path
             token_ledger=token_ledger, preflight_task=None, task_projection=None,
             allow_paid_repair=bool(allow_paid_repair),
             n_outcomes={}, t_review_inputs={}, routing_mode=routing_mode,
-            retrieval_policy=retrieval_policy, evidence_index=evidence_index)
+            retrieval_policy=retrieval_policy, evidence_index=evidence_index,
+            diagnostic_clause_coverage=bool(diagnostic_clause_coverage))
 
     # Frozen per-arm HTTP shares (precomputed before calls; sum == global
     # hard limit) plus the shared global attempt guard as the final cap.
@@ -5556,6 +5658,12 @@ def run_experiment(*, environ=None, transport=None, store_root=None, config_path
             global_stopped=global_stopped, stop_reason=stop_reason),
         training_eligible=False,
     )
+    if diagnostic_clause_coverage:
+        base_summary['conclusion'] = (
+            '隔离诊断实验完成；仅取实验数据，不构成严格校验通过或训练资格'
+            if status == 'COMPLETED' else
+            '隔离诊断实验：' + base_summary['conclusion']
+            + '；不构成严格校验通过或训练资格')
     try:
         root.mkdir(parents=True, exist_ok=True)
         (root / 'experiment_summary.json').write_text(canonical(base_summary) + '\n')
@@ -5564,6 +5672,13 @@ def run_experiment(*, environ=None, transport=None, store_root=None, config_path
     if report_path is not None:
         write_report(base_summary, path=report_path)
     return base_summary
+
+
+def run_experiment(*, diagnostic_clause_coverage=False, **kwargs):
+    """Run with a scoped, opt-in clause-reference diagnostic gate."""
+    with lw.diagnostic_clause_coverage(diagnostic_clause_coverage):
+        return _run_experiment_impl(
+            diagnostic_clause_coverage=diagnostic_clause_coverage, **kwargs)
 
 
 # ---------------------------------------------------------------------------
@@ -5638,12 +5753,27 @@ def render_report(summary, *, date='2026-12-22'):
                  f"- view：`{summary.get('view')}`；routing_mode：`{summary.get('routing_mode')}`；"
                  f"retrieval_policy：`{summary.get('retrieval_policy')}`",
                  f"- 付费修复：`{(summary.get('models') or {}).get('repair')}`；training_eligible：`false`",
+                 f"- 提示词：`{summary.get('prompt_version')}`；引用诊断开关：`{summary.get('diagnostic_clause_coverage')}`",
                  '', '## 逐题结果', '', '| 任务 | 组 | 状态 | L2 | L3 |',
                  '|---|---|---|---|---|']
         for row in summary.get('task_results') or []:
             lines.append('| `{}` | {} | {} | {} | {} |'.format(
                 row.get('task_id'), row.get('group'), row.get('state'),
                 (row.get('l2') or {}).get('kind'), (row.get('l3') or {}).get('status')))
+        lines += ['', '## 四类归因（独立计数）', '',
+                  '| 组 | 推理遗漏代理 | 语义表达错误 | 引用声明错误 | 最终实现错误 |',
+                  '|---|---:|---:|---:|---:|']
+        for group in GROUPS:
+            metrics = (((summary.get('groups') or {}).get(group) or {}).get('metrics') or {})
+            attribution = metrics.get('attribution') or {}
+            lines.append('| {} | {} | {} | {} | {} |'.format(
+                group, attribution.get('reasoning_omission_proxy', 0),
+                attribution.get('semantic_expression_error', 0),
+                attribution.get('reference_declaration_error', 0),
+                attribution.get('final_implementation_error', 0)))
+        lines += ['', '推理遗漏是词项代理；语义表达错误是 T 等价检查信号。两者需逐条人工复核。',
+                  '原始 L2 严格结果与引用覆盖见各任务 `l2_original_clause_coverage`；'
+                  'L3 结果见 `l3_compensation_outcome`，不倒判 L2。']
         lines += ['', '## 预算与追溯', '',
                   '实际调用、共享 L1、冻结投影、F 视图关联与逐题验证见独立 Store 的 raw/ledger 记录。',
                   f"- 实际预算：`{summary.get('actual_budget')}`",
@@ -6242,6 +6372,7 @@ def main(argv=None):
     parser.add_argument('--shared-l1-run-id')
     parser.add_argument('--task-version')
     parser.add_argument('--disable-paid-repair', action='store_true')
+    parser.add_argument('--diagnostic-clause-coverage', action='store_true')
     args = parser.parse_args(argv)
     summary = run_experiment(
         store_root=args.store_root,
@@ -6257,6 +6388,7 @@ def main(argv=None):
         retrieval_policy=args.retrieval_policy, run_id=args.run_id,
         shared_l1_run_id=args.shared_l1_run_id, task_version=args.task_version,
         allow_paid_repair=(False if args.disable_paid_repair else None),
+        diagnostic_clause_coverage=args.diagnostic_clause_coverage,
     )
     print(canonical({
         'status': summary.get('status'),
