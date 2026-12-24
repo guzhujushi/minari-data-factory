@@ -4925,7 +4925,7 @@ def _run_experiment_impl(*, environ=None, transport=None, store_root=None, confi
                    routing_mode='legacy', evidence_routing=None, evidence_index=None,
                    view='legacy', retrieval_policy=RETRIEVAL_POLICY,
                    run_id=None, shared_l1_run_id=None, task_version=None,
-                   diagnostic_clause_coverage=False):
+                   diagnostic_clause_coverage=False, expected_school_model=None):
     """Run (or preflight) the N/D/T experiment with frozen budget and probe gate."""
     if type(total_call_limit) is not int or total_call_limit < 1:
         raise ValueError('total_call_limit must be a positive integer')
@@ -4951,6 +4951,14 @@ def _run_experiment_impl(*, environ=None, transport=None, store_root=None, confi
         shared_l1_run_id = shared_l1_run_id or SHARED_L1_RUN_ID
     env = os.environ if environ is None else environ
     defaults = base.load_trace_defaults(config_path)
+    school_model = ablation._public_model_name(env, 'school', defaults['demo_model'])
+    if expected_school_model is not None:
+        if not expected_school_model.strip():
+            raise ValueError('expected_school_model must be a nonempty model name')
+        if school_model != expected_school_model:
+            raise ValueError(
+                f'school model mismatch: expected {expected_school_model!r}, '
+                f'resolved {school_model!r}; no model calls made')
     env_status = base.provider_env_status(env, default_model=defaults['demo_model'])
     task_list = (list(tasks_override) if tasks_override is not None
                  else ndt_tasks(source_commit=source_commit))
@@ -4969,7 +4977,7 @@ def _run_experiment_impl(*, environ=None, transport=None, store_root=None, confi
         max_tokens_total=max_tokens_total)
     root = Path(store_root) if store_root is not None else DEFAULT_STORE_ROOT
     models = dict(
-        school=ablation._public_model_name(env, 'school', defaults['demo_model']),
+        school=school_model,
         repair=(ablation._public_model_name(env, 'repair', defaults['demo_model'])
                 if allow_paid_repair else 'DISABLED'),
     )
@@ -6373,6 +6381,7 @@ def main(argv=None):
     parser.add_argument('--task-version')
     parser.add_argument('--disable-paid-repair', action='store_true')
     parser.add_argument('--diagnostic-clause-coverage', action='store_true')
+    parser.add_argument('--expected-school-model')
     args = parser.parse_args(argv)
     summary = run_experiment(
         store_root=args.store_root,
@@ -6389,6 +6398,7 @@ def main(argv=None):
         shared_l1_run_id=args.shared_l1_run_id, task_version=args.task_version,
         allow_paid_repair=(False if args.disable_paid_repair else None),
         diagnostic_clause_coverage=args.diagnostic_clause_coverage,
+        expected_school_model=args.expected_school_model,
     )
     print(canonical({
         'status': summary.get('status'),

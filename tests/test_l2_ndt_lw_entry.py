@@ -6,6 +6,7 @@ import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 import httpx
 
@@ -70,6 +71,57 @@ def _l3_edit(projection):
 
 
 class LightweightNDTEntryTests(unittest.TestCase):
+    def test_expected_school_model_rejects_mismatch_before_http_or_store(self):
+        requests = []
+
+        def forbidden(request):
+            requests.append(request)
+            raise AssertionError('model mismatch must not send HTTP')
+
+        env = dict(TEST_ENV, UNIVERSITY_MODEL='deepseek-chat')
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'mismatch'
+            with self.assertRaisesRegex(ValueError, 'school model mismatch') as error:
+                ndt.run_experiment(
+                    environ=env, transport=httpx.MockTransport(forbidden),
+                    store_root=root, tasks_override=[_tiny_task('model-guard')],
+                    view=LW, routing_mode='evidence',
+                    retrieval_policy='core_v1', task_version='fixture-v1',
+                    expected_school_model='qwen3.8-27b',
+                    diagnostic_clause_coverage=True,
+                    allow_paid_repair=False, min_interval_seconds=0,
+                    sleep=lambda _: None)
+            self.assertIn('deepseek-chat', str(error.exception))
+            self.assertEqual(requests, [])
+            self.assertFalse(root.exists())
+
+    def test_expected_school_model_matching_preflight_and_cli(self):
+        def forbidden(request):
+            raise AssertionError('preflight must not send HTTP')
+
+        with TemporaryDirectory() as tmp:
+            summary = ndt.run_experiment(
+                environ=TEST_ENV, transport=httpx.MockTransport(forbidden),
+                store_root=Path(tmp) / 'matching',
+                tasks_override=[_tiny_task('model-guard')],
+                view=LW, task_version='fixture-v1', preflight_only=True,
+                expected_school_model='qwen3.8-27b',
+                allow_paid_repair=False)
+            self.assertEqual(summary['status'], 'PREFLIGHT')
+            self.assertEqual(summary['models']['school'], 'qwen3.8-27b')
+            self.assertIs(summary['training_eligible'], False)
+
+            with patch.dict('os.environ', dict(TEST_ENV, UNIVERSITY_MODEL='deepseek-chat'),
+                            clear=True):
+                with self.assertRaisesRegex(ValueError, 'school model mismatch'):
+                    ndt.main([
+                        '--preflight', '--view', LW,
+                        '--task-version', 'fixture-v1',
+                        '--expected-school-model', 'qwen3.8-27b',
+                        '--store-root', str(Path(tmp) / 'cli-mismatch'),
+                    ])
+            self.assertFalse((Path(tmp) / 'cli-mismatch').exists())
+
     def test_mock_transport_diagnostic_records_both_clause_errors(self):
         task = _tiny_task('probe-diagnostic')
         with lw.diagnostic_clause_coverage():
