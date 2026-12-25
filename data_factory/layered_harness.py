@@ -3637,6 +3637,18 @@ class LayeredRuntime:
                                    response_schema=response_schema,
                                    system_prompt=system_prompt, validator=validator)
 
+    def request_information(self, message, **details):
+        from .bidirectional_recovery import request
+        return request(self, message, **details)
+
+    def resume_information(self, recovery, projection, **details):
+        from .bidirectional_recovery import resume
+        return resume(self, recovery, projection, **details)
+
+    def cache_information(self, key, value, **details):
+        from .bidirectional_recovery import put_cache
+        return put_cache(self, key, value, **details)
+
     def stage_behavior_plan_proposals(self, message, *, trajectory_id=None, scope=None,
                                       failure_ids=(), visible=None, projection=None):
         """Stage L2 plan suggestions through the existing review lane only.
