@@ -328,8 +328,13 @@ def resume_attempt(runtime, task_id, role):
 
 
 def resume(runtime, recovery, projection, *, invocation_id=None, verify_result=None,
-           attempt=None):
-    """Resume exactly the original role/node with a caller-built closed projection."""
+           attempt=None, response_schema=None, system_prompt=None, validator=None):
+    """Resume exactly the original role/node with a caller-built closed projection.
+
+    Optional ``response_schema``/``system_prompt``/``validator`` let a caller
+    keep the route's exact closed wire (for example lw/0.1 D) on the resumed
+    call; when omitted, the historical role defaults are unchanged.
+    """
     from .layered_harness import validate_role_projection
 
     if recovery.get('status') != 'RECOVERABLE':
@@ -352,7 +357,10 @@ def resume(runtime, recovery, projection, *, invocation_id=None, verify_result=N
                                 trajectory_id='recovery:' + request_id,
                                 invocation_id=invocation_id or 'resume:' + request_id,
                                 task_id=recovery['task_id'], attempt=attempt,
-                                call_kind='compensation')
+                                call_kind='compensation',
+                                response_schema=response_schema,
+                                system_prompt=system_prompt,
+                                validator=validator)
     except Exception as error:
         _record(runtime, request_id, 'RESUME_FAILED', task_id=recovery['task_id'],
                 node_id=node, role=role, error_type=type(error).__name__)

@@ -77,13 +77,22 @@ def _code_version():
 
 
 def run_batch(store, vault, manifest, *, run_id, search, harness_limits, transcripts=None,
-              teacher=None, approved_manifests=(), allow_execution=False,
-              recovery_handler=None):
+              teacher=None, repair_teacher=None, approved_manifests=(),
+              allow_execution=False, recovery_handler=None):
     """Use offline transcripts or an operator-injected school client.
 
     The live trust root covers the complete public manifest and its private
     evaluator references. A fixture can never authorize a live run.
+    ``lw-d-batch-v1`` manifests dispatch to the real lw/0.1 D-route lane.
     """
+    if isinstance(manifest, dict) and manifest.get('version') == 'lw-d-batch-v1':
+        from . import lw_d_batch
+        return lw_d_batch.run_batch_lane(
+            store, vault, manifest, run_id=run_id, search=search,
+            harness_limits=harness_limits, transcripts=transcripts,
+            teacher=teacher, repair_teacher=repair_teacher,
+            approved_manifests=approved_manifests,
+            allow_execution=allow_execution, recovery_handler=recovery_handler)
     if not run_id or store.root.resolve() == vault.root.resolve():
         raise ValueError('a run ID and separate evaluator Store are required')
     if set(manifest) != {'version', 'jobs'} or manifest['version'] != 'c1-batch-v1':
