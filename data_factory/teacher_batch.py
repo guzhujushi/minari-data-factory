@@ -77,7 +77,8 @@ def _code_version():
 
 
 def run_batch(store, vault, manifest, *, run_id, search, harness_limits, transcripts=None,
-              teacher=None, approved_manifests=(), allow_execution=False):
+              teacher=None, approved_manifests=(), allow_execution=False,
+              recovery_handler=None):
     """Use offline transcripts or an operator-injected school client.
 
     The live trust root covers the complete public manifest and its private
@@ -154,6 +155,22 @@ def run_batch(store, vault, manifest, *, run_id, search, harness_limits, transcr
             summary = dict(job=row['id'], mode=provenance, training_eligible=False)
             try:
                 job = _private_job(vault, row)
+                if recovery_handler is not None:
+                    if not callable(recovery_handler):
+                        raise ValueError('recovery_handler must be callable')
+                    receipt = recovery_handler(store=store, vault=vault, run_id=run_id,
+                                               job=job, row=row)
+                    public(receipt)
+                    recovery_ref = store.artifact(receipt)
+                    recovery_id = 'teacher-batch-recovery:' + digest([
+                        batch_signature, batch_key, row['id']])
+                    store.append('raw', recovery_id, dict(
+                        kind='teacher-batch-recovery', run_id=run_id,
+                        job_id=row['id'], receipt_ref=recovery_ref,
+                        status=receipt.get('status', 'READY'),
+                        training_eligible=False))
+                    summary['recovery_ref'] = recovery_ref
+                    summary['recovery_status'] = receipt.get('status', 'READY')
                 queries = QueryRegistry(job.get('query_sources', {}))
                 producer = teacher if live else FixtureTeacher(transcripts[row['id']])
                 harness = TeacherHarness(store, producer, job['trusted_contracts'], queries=queries,

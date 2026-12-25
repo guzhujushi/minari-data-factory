@@ -3649,6 +3649,14 @@ class LayeredRuntime:
         from .bidirectional_recovery import put_cache
         return put_cache(self, key, value, **details)
 
+    def record_information_delivery(self, message, **details):
+        from .bidirectional_recovery import record_delivery
+        return record_delivery(self, message, **details)
+
+    def inspect_information_lineage(self, **details):
+        from .bidirectional_recovery import inspect_delivery_lineage
+        return inspect_delivery_lineage(self, **details)
+
     def stage_behavior_plan_proposals(self, message, *, trajectory_id=None, scope=None,
                                       failure_ids=(), visible=None, projection=None):
         """Stage L2 plan suggestions through the existing review lane only.
