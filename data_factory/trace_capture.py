@@ -919,8 +919,36 @@ def verify_trace_completeness(store: Any, *, run_id: str) -> dict:
         "repair-result": 0,
     }
     unattributable = {category: 0 for category in counts}
+    records = _iter_raw_records(store)
+    reconciled_call_keys = set()
+    reconciled_in_flight = 0
+    for record in records:
+        payload = record.get("payload") if isinstance(record, Mapping) else None
+        if not isinstance(payload, Mapping):
+            continue
+        if payload.get("kind") != "trace-in-flight-reconciliation":
+            continue
+        attribution = _record_attribution(record, run_id_text, manifest_record_id)
+        if attribution != "run":
+            continue
+        reconciled_in_flight += 1
+        call_key = payload.get("trace_record_call_key")
+        if not isinstance(call_key, str) or not call_key:
+            fields = (
+                payload.get("run_id"), payload.get("task_id"),
+                payload.get("layer"), payload.get("attempt"),
+                payload.get("call_kind"),
+            )
+            if all(value is not None for value in fields):
+                try:
+                    call_key = _digest_value(list(fields))
+                except TraceScanError:
+                    call_key = None
+        if isinstance(call_key, str) and call_key:
+            reconciled_call_keys.add(call_key)
 
-    for record in _iter_raw_records(store):
+    excluded_reconciled_settlements = 0
+    for record in records:
         category = _classify_record(record)
         if category not in counts:
             continue
@@ -929,6 +957,12 @@ def verify_trace_completeness(store: Any, *, run_id: str) -> dict:
             continue
         if attribution == "unattributable":
             unattributable[category] += 1
+            continue
+        payload = record.get("payload") if isinstance(record, Mapping) else None
+        if (category == "teacher-model-settlement"
+                and isinstance(payload, Mapping)
+                and payload.get("call_key") in reconciled_call_keys):
+            excluded_reconciled_settlements += 1
             continue
         counts[category] += 1
 
@@ -948,6 +982,8 @@ def verify_trace_completeness(store: Any, *, run_id: str) -> dict:
         "manifest_present": manifest_present,
         "counts": counts,
         "gaps": gaps,
+        "reconciled_in_flight": reconciled_in_flight,
+        "excluded_reconciled_settlements": excluded_reconciled_settlements,
         "training_eligible": False,
     }
 

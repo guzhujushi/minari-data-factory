@@ -25,6 +25,7 @@ from data_factory import lw_d_batch as lwb
 from data_factory import lw_d_trial10 as trial10
 from data_factory.common.schema import canonical, digest
 from data_factory.common.storage import Store
+from data_factory.trace_capture import verify_trace_completeness
 from data_factory.layered_contrast_expand import HiddenAssertionRunner
 from data_factory.teacher_batch import run_batch
 
@@ -533,6 +534,400 @@ class LwDTrial10PrepTests(unittest.TestCase):
             self.assertTrue(any(row.get('model') == 'deepseek-flash'
                                 and row.get('status') in {'ACCEPTED', 'VERIFIED'}
                                 for row in settlements))
+
+    def test_l1_resume_deterministic_ref_injection_provenance_and_negative_controls(self):
+        job = _trial_jobs()['lw-t10:role_weight-l1-gap']
+        private = job['private']
+        source = private['recovery_sources'][0]
+        term = source['evidence_term']
+
+        # Natural-language mention without structured refs: model_declared=false,
+        # runtime injects the actual delivered ID, and strict first pass stays true.
+        with tempfile.TemporaryDirectory() as tmp:
+            vault, store = Store(Path(tmp) / 'private'), Store(Path(tmp) / 'store')
+            manifest = _single_manifest(vault, private['id'])
+            result = run_batch(
+                store, vault, manifest, run_id='lw-t10-ref-inject',
+                search={'max_money': 0},
+                harness_limits={'total_http_limit': 40, 'repair_limit': 6,
+                                'expected_school_model': 'qwen3.8-27b'},
+                transcripts=_trial_scripts({private['id']: job}))
+            saved = store.read(result['jobs'][0]['result_ref'])
+            self.assertEqual(saved['status'], 'PASS')
+            self.assertTrue(saved['first_pass_verified'])
+            self.assertFalse(saved['repaired'])
+            track = saved['ref_track']
+            self.assertFalse(track['model_declared_ref_coverage'])
+            self.assertEqual(track['runtime_injected_refs'], [term])
+            self.assertTrue(track['post_injection_ref_coverage'])
+            self.assertEqual(track['compensation_injection_provenance'][term],
+                             'runtime_injected')
+            self.assertTrue(track['injection_does_not_rehabilitate_model_declaration'])
+            self.assertEqual(result['ref_track']['model_declared_ref_coverage'],
+                             {'covered': 0, 'total': 1})
+            self.assertEqual(result['ref_track']['post_injection_ref_coverage'],
+                             {'covered': 1, 'total': 1})
+            raw = _all_raw(store)
+            prov = [row for row in raw if row.get('kind') == 'lw-d-l1-ref-provenance']
+            self.assertEqual(len(prov), 1)
+            self.assertFalse(prov[0]['model_declared_ref_coverage'])
+            self.assertEqual(prov[0]['model_declared_refs'], [])
+            self.assertEqual(prov[0]['runtime_injected_refs'], [term])
+            self.assertTrue(prov[0]['post_injection_ref_coverage'])
+            # The raw model compensation proposal stays unmodified; injection is
+            # an explicit Runtime artifact, not retroactive model authorship.
+            comp_proposals = [row for row in raw
+                              if row.get('kind') == 'teacher-proposal'
+                              and row.get('role') == 'L1'
+                              and row.get('call_kind') == 'compensation']
+            self.assertEqual(len(comp_proposals), 1)
+            raw_content = store.read(comp_proposals[0]['proposal_ref'])
+            raw_refs = [loc['ref'] for loc in lwb._l1_structured_ref_locations(raw_content)]
+            self.assertNotIn(term, raw_refs)
+            final_content = store.read(prov[0]['final_content_ref'])
+            final_refs = [loc['ref'] for loc in lwb._l1_structured_ref_locations(final_content)]
+            self.assertIn(term, final_refs)
+
+        # Model-declared refs keep their provenance and are not overwritten.
+        declared = _l1_contract(private, source['evidence_clause'], term)
+        declared['contract']['ensures'][0]['refs'] = [term]
+        with tempfile.TemporaryDirectory() as tmp:
+            vault, store = Store(Path(tmp) / 'private'), Store(Path(tmp) / 'store')
+            manifest = _single_manifest(vault, private['id'])
+            scripts = {private['id']: {
+                'L1': [_l1_gap(private, '缺少仓库角色权重契约 role weight policy'), declared],
+                'L2': [_l2_plan],
+                'L3': [lambda p, r: _l3_edit(p, private['full_reference'])],
+            }}
+            result = run_batch(
+                store, vault, manifest, run_id='lw-t10-ref-declared',
+                search={'max_money': 0},
+                harness_limits={'total_http_limit': 40, 'repair_limit': 6,
+                                'expected_school_model': 'qwen3.8-27b'},
+                transcripts=scripts)
+            saved = store.read(result['jobs'][0]['result_ref'])
+            self.assertEqual(saved['status'], 'PASS')
+            track = saved['ref_track']
+            self.assertTrue(track['model_declared_ref_coverage'])
+            self.assertEqual(track['runtime_injected_refs'], [])
+            self.assertTrue(track['post_injection_ref_coverage'])
+            self.assertEqual(track['compensation_injection_provenance'][term],
+                             'model_declared')
+
+        # Direct negative controls: refuse undelivered IDs and bad artifacts.
+        contract = _l1_contract(private)
+        value = {'path': source['path'], 'text': source['text']}
+        evidence = dict(
+            value=value, evidence_ref=digest(value),
+            source='l0-tool:read_region', revision=source['revision'],
+            verified=True)
+        with self.assertRaises(lwb._EvidenceInjectionRejected):
+            lwb._inject_l1_resume_refs(
+                contract, evidence=evidence, source=source,
+                evidence_ref=digest(value),
+                injected_terms=['ev_not_delivered'])
+        with self.assertRaises(lwb._EvidenceInjectionRejected):
+            lwb._inject_l1_resume_refs(
+                contract, evidence=dict(evidence, verified=False), source=source,
+                evidence_ref=digest(value))
+        with self.assertRaises(lwb._EvidenceInjectionRejected):
+            lwb._inject_l1_resume_refs(
+                contract, evidence=dict(evidence, evidence_ref='f' * 64),
+                source=source, evidence_ref='f' * 64)
+        with self.assertRaises(lwb._EvidenceInjectionRejected):
+            lwb._inject_l1_resume_refs(
+                contract,
+                evidence=dict(value={'path': source['path'], 'text': 'unrelated'},
+                              evidence_ref=digest({'path': source['path'], 'text': 'unrelated'}),
+                              source='l0-tool:read_region', revision=source['revision'],
+                              verified=True),
+                source=source,
+                evidence_ref=digest({'path': source['path'], 'text': 'unrelated'}))
+        injected, provenance = lwb._inject_l1_resume_refs(
+            contract, evidence=evidence, source=source, evidence_ref=digest(value))
+        self.assertEqual(provenance['runtime_injected_refs'], [term])
+        self.assertTrue(provenance['post_injection_coverage'])
+        self.assertFalse(provenance['model_declared_coverage'])
+        self.assertEqual(provenance['injection_provenance'][term], 'runtime_injected')
+        self.assertIn(term, canonical(injected))
+
+        # Semantic error remains fatal after ref injection: the injected L1
+        # evidence refs do not make a wrong L3 implementation pass.
+        with tempfile.TemporaryDirectory() as tmp:
+            vault, store = Store(Path(tmp) / 'private'), Store(Path(tmp) / 'store')
+            manifest = _single_manifest(vault, private['id'])
+            scripts = {private['id']: {
+                'L1': [_l1_gap(private, '缺少仓库角色权重契约 role weight policy'),
+                       _l1_contract(private)],
+                'L2': [_l2_plan],
+                'L3': [lambda p, r: _l3_edit(p, 'def role_weight(role):\n    return 999')],
+            }}
+            result = run_batch(
+                store, vault, manifest, run_id='lw-t10-semantic-dead',
+                search={'max_money': 0},
+                harness_limits={'total_http_limit': 40, 'repair_limit': 6,
+                                'expected_school_model': 'qwen3.8-27b'},
+                transcripts=scripts)
+            saved = store.read(result['jobs'][0]['result_ref'])
+            self.assertEqual(saved['status'], 'FAILED')
+            self.assertFalse(saved['business_verified'])
+            self.assertFalse(saved['first_pass_verified'])
+            self.assertEqual(saved['stage'], 'L3_VERIFY')
+            self.assertTrue(saved['ref_track']['post_injection_ref_coverage'])
+            self.assertEqual(saved['ref_track']['runtime_injected_refs'], [term])
+
+    def test_l1_resume_verification_failure_routes_to_deepseek_repair_and_revalidates(self):
+        job = _trial_jobs()['lw-t10:role_weight-l1-gap']
+        private = job['private']
+        source = private['recovery_sources'][0]
+        term = source['evidence_term']
+
+        for repair_accepts in (True, False):
+            with self.subTest(repair_accepts=repair_accepts):
+                calls = []
+
+                def handler(request):
+                    body = json.loads(request.content)
+                    model = body['model']
+                    visible = json.loads(body['messages'][1]['content'])
+                    role = visible.get('role')
+                    role_id = role.get('id') if isinstance(role, dict) else role
+                    projection = visible.get('projection') or {}
+                    calls.append((model, role_id, visible.get('call_kind')))
+                    if model == 'deepseek-flash':
+                        content = (_l1_contract(private) if repair_accepts
+                                   else _l1_gap(private, '仍缺角色权重契约，保持阻塞'))
+                    elif role_id == 'L1':
+                        if term not in canonical(projection):
+                            content = _l1_gap(private, '缺少仓库角色权重契约 role weight policy')
+                        else:
+                            content = _l1_gap(private, '补偿后仍缺角色权重契约，保持阻塞')
+                    elif role_id == 'L2':
+                        content = _l2_plan(projection, None)
+                    else:
+                        content = _l3_edit(projection, private['full_reference'])
+                    return httpx.Response(200, json={
+                        'model': model,
+                        'usage': {'prompt_tokens': 10, 'completion_tokens': 5,
+                                  'total_tokens': 15},
+                        'choices': [{'message': {'content': canonical(content)}}],
+                    })
+
+                with tempfile.TemporaryDirectory() as tmp:
+                    vault, store = Store(Path(tmp) / 'private'), Store(Path(tmp) / 'store')
+                    manifest = _single_manifest(vault, private['id'])
+                    budget = ablation.AblationBudget(
+                        40, arm=lwb.ARM, shared=ablation.GlobalAttemptBudget(40),
+                        repair_limit=6)
+                    school = ndt.NDTRoleProducer(
+                        environ=TEST_ENV, transport=_mock_transport(handler),
+                        budget=budget, provider_name='university',
+                        view=lw.LIGHTWEIGHT_VIEW, timeout_seconds=10,
+                        max_output_tokens=2048, max_transport_retries=0,
+                        store=store, run_id='lw-t10-l1-resume-repair', arm=lwb.ARM)
+                    repair = ndt.NDTRoleProducer(
+                        environ=TEST_ENV, transport=_mock_transport(handler),
+                        budget=budget, provider_name='deepseek',
+                        view=lw.LIGHTWEIGHT_VIEW, timeout_seconds=10,
+                        max_output_tokens=2048, max_transport_retries=0,
+                        store=store, run_id='lw-t10-l1-resume-repair', arm=lwb.ARM)
+                    result = run_batch(
+                        store, vault, manifest, run_id='lw-t10-l1-resume-repair',
+                        search={'max_money': 0},
+                        harness_limits={'total_http_limit': 40, 'repair_limit': 6,
+                                        'expected_school_model': 'qwen3.8-27b'},
+                        teacher=school, repair_teacher=repair,
+                        approved_manifests=[digest(manifest)], fixture_transport=True)
+                    saved = store.read(result['jobs'][0]['result_ref'])
+                    self.assertIn(('deepseek-flash', 'L1', 'repair'), calls)
+                    self.assertEqual(result['budget']['repair_calls'], 1)
+                    settlements = [row for row in _all_raw(store)
+                                   if row.get('kind') == 'teacher-model-settlement'
+                                   and row.get('model') == 'deepseek-flash'
+                                   and row.get('role') == 'L1']
+                    self.assertTrue(settlements)
+                    self.assertEqual(settlements[-1]['call_kind'], 'repair')
+                    if repair_accepts:
+                        self.assertEqual(saved['status'], 'PASS')
+                        self.assertTrue(saved['repaired'])
+                        self.assertFalse(saved['first_pass_verified'])
+                        track = saved['ref_track']
+                        self.assertTrue(track['repair_attempted'])
+                        self.assertEqual(track['repair_status'], 'VERIFIED')
+                        self.assertFalse(track['final_model_declared_ref_coverage'])
+                        self.assertTrue(track['final_post_injection_ref_coverage'])
+                        self.assertEqual(track['final_runtime_injected_refs'], [term])
+                        self.assertEqual(settlements[-1]['status'], 'VERIFIED')
+                    else:
+                        self.assertEqual(saved['status'], 'FAILED')
+                        self.assertEqual(saved['stage'], 'L1_RESUME')
+                        self.assertTrue(saved['repaired'])
+                        self.assertFalse(saved['business_verified'])
+                        self.assertFalse(saved['first_pass_verified'])
+                        track = saved['ref_track']
+                        self.assertTrue(track['repair_attempted'])
+                        self.assertEqual(track['repair_status'], 'REJECTED')
+                        self.assertFalse(track['final_post_injection_ref_coverage'])
+                        self.assertEqual(settlements[-1]['status'], 'REJECTED')
+
+    def test_in_flight_startup_reconciliation_append_only_and_trace_clean(self):
+        jobs = _trial_jobs()
+        stale_job = jobs['lw-t10:role_weight-l1-gap']
+        clean_job = jobs['lw-t10:approval_mode-l1-gap']
+        run_id = 'lw-t10-inflight'
+        with tempfile.TemporaryDirectory() as tmp:
+            vault, store = Store(Path(tmp) / 'private'), Store(Path(tmp) / 'store')
+            manifest = lwb.build_manifest(
+                vault,
+                jobs=[{'id': stale_job['id'], 'public': stale_job['public'],
+                       'private': stale_job['private']},
+                      {'id': clean_job['id'], 'public': clean_job['public'],
+                       'private': clean_job['private']}],
+                task_version=lwb.TRIAL10_TASK_VERSION)
+            ledger = lwb.TraceLedger(store)
+            claimed = ledger.claim(
+                run_id=run_id, task_id=stale_job['id'], layer='L1', attempt=1,
+                call_kind='original', provider='university', model='qwen3.8-27b')
+            self.assertEqual(claimed['state'], 'claimed')
+            stale_call_key = digest([run_id, stale_job['id'], 'L1', 1, 'original'])
+            stale_settlement = dict(
+                kind='teacher-model-settlement', run_id=run_id,
+                task_id=stale_job['id'], role='L1', attempt=1,
+                call_kind='original', call_key=stale_call_key,
+                status='IN_FLIGHT', error_type='RuntimeError',
+                prompt_tokens=0, completion_tokens=0, total_tokens=0,
+                training_eligible=False)
+            store.append('raw', 'probe:stale-settlement', stale_settlement)
+            before_call = ledger.get(claimed['key'])
+            before_raw = store.get('raw', 'probe:stale-settlement')
+
+            result = run_batch(
+                store, vault, manifest, run_id=run_id,
+                search={'max_money': 0},
+                harness_limits={'total_http_limit': 40, 'repair_limit': 6,
+                                'expected_school_model': 'qwen3.8-27b'},
+                transcripts=_trial_scripts({clean_job['id']: clean_job}))
+            by_job = {row['job']: row for row in result['jobs']}
+            self.assertEqual(by_job[stale_job['id']]['status'], 'ISOLATED')
+            self.assertTrue(by_job[stale_job['id']]['in_flight_isolated'])
+            self.assertFalse(by_job[stale_job['id']]['model_trace_complete'])
+            self.assertEqual(by_job[clean_job['id']]['status'], 'PASS')
+            self.assertEqual(result['in_flight_reconciliation']['history_policy'],
+                             'append_only_no_rewrite')
+            self.assertEqual(result['in_flight_reconciliation']['reconciled_in_flight'], 1)
+            self.assertEqual(result['in_flight_reconciliation']['isolated_tasks'],
+                             [stale_job['id']])
+
+            # Original trace_calls row and stale raw record are untouched.
+            after_call = ledger.get(claimed['key'])
+            self.assertEqual(after_call['status'], 'IN_FLIGHT')
+            self.assertFalse(after_call['completed'])
+            self.assertEqual(after_call['started_at'], before_call['started_at'])
+            self.assertEqual(store.get('raw', 'probe:stale-settlement'), before_raw)
+            reconciliations = [row for row in _all_raw(store)
+                               if row.get('kind') == 'trace-in-flight-reconciliation']
+            self.assertEqual(len(reconciliations), 1)
+            self.assertEqual(reconciliations[0]['terminal_status'], 'INFRASTRUCTURE_ERROR')
+            self.assertEqual(reconciliations[0]['isolation'],
+                             'INTERRUPTED_UNKNOWN_OUTCOME')
+            self.assertEqual(reconciliations[0]['history_policy'],
+                             'append_only_no_rewrite')
+            self.assertFalse(reconciliations[0]['counts_as_model_trace'])
+            self.assertFalse(any(row.get('kind') == 'teacher-visible-input'
+                                 and row.get('task_id') == stale_job['id']
+                                 for row in _all_raw(store)))
+
+            # Reconciled IN_FLIGHT settlement is excluded from model-trace counts.
+            completeness = verify_trace_completeness(store, run_id=run_id)
+            self.assertEqual(completeness['gaps'], [])
+            self.assertEqual(completeness['reconciled_in_flight'], 1)
+            self.assertEqual(completeness['excluded_reconciled_settlements'], 1)
+            self.assertEqual(completeness['counts']['teacher-model-settlement'], 4)
+            self.assertEqual(result['trace_completeness']['reconciled_in_flight'], 1)
+            self.assertEqual(
+                result['trace_completeness']['excluded_reconciled_settlements'], 1)
+
+            # Same-run rerun is idempotent: no duplicate reconciliation or calls.
+            raw_before_rerun = len(store.records('raw'))
+            second = run_batch(
+                store, vault, manifest, run_id=run_id,
+                search={'max_money': 0},
+                harness_limits={'total_http_limit': 40, 'repair_limit': 6,
+                                'expected_school_model': 'qwen3.8-27b'},
+                transcripts=_trial_scripts({clean_job['id']: clean_job}))
+            self.assertEqual(second['in_flight_reconciliation']['reconciled_in_flight'], 1)
+            self.assertEqual(len(store.records('raw')), raw_before_rerun)
+            self.assertEqual(sorted(row['status'] for row in second['jobs']),
+                             ['ISOLATED', 'PASS'])
+
+    def test_429_retry_continues_same_run_without_splitting_run_id(self):
+        job = _trial_jobs()['lw-t10:role_weight-l1-gap']
+        private = job['private']
+        source = private['recovery_sources'][0]
+        term = source['evidence_term']
+        state = {'limited': False, 'requests': []}
+
+        def handler(request):
+            body = json.loads(request.content)
+            model = body['model']
+            visible = json.loads(body['messages'][1]['content'])
+            role = visible.get('role')
+            role_id = role.get('id') if isinstance(role, dict) else role
+            projection = visible.get('projection') or {}
+            state['requests'].append((model, role_id))
+            if (model == 'qwen3.8-27b' and role_id == 'L1'
+                    and not state['limited']):
+                state['limited'] = True
+                return httpx.Response(429, json={'error': 'fixture 429'})
+            if role_id == 'L1':
+                if term not in canonical(projection):
+                    content = _l1_gap(private, '缺少仓库角色权重契约 role weight policy')
+                else:
+                    content = _l1_contract(private)
+            elif role_id == 'L2':
+                content = _l2_plan(projection, None)
+            else:
+                content = _l3_edit(projection, private['full_reference'])
+            return httpx.Response(200, json={
+                'model': model,
+                'usage': {'prompt_tokens': 10, 'completion_tokens': 5,
+                          'total_tokens': 15},
+                'choices': [{'message': {'content': canonical(content)}}],
+            })
+
+        with tempfile.TemporaryDirectory() as tmp:
+            vault, store = Store(Path(tmp) / 'private'), Store(Path(tmp) / 'store')
+            manifest = _single_manifest(vault, private['id'])
+            budget = ablation.AblationBudget(
+                40, arm=lwb.ARM, shared=ablation.GlobalAttemptBudget(40),
+                repair_limit=6)
+            school = ndt.NDTRoleProducer(
+                environ=TEST_ENV, transport=_mock_transport(handler),
+                budget=budget, provider_name='university',
+                view=lw.LIGHTWEIGHT_VIEW, timeout_seconds=10,
+                max_output_tokens=2048, max_transport_retries=2,
+                rate_limit_backoff_seconds=0.0, transport_backoff_seconds=0.0,
+                retry_backoff_cap_seconds=0.0, sleep=lambda _: None,
+                store=store, run_id='lw-t10-429', arm=lwb.ARM)
+            result = run_batch(
+                store, vault, manifest, run_id='lw-t10-429',
+                search={'max_money': 0},
+                harness_limits={'total_http_limit': 40, 'repair_limit': 6,
+                                'expected_school_model': 'qwen3.8-27b'},
+                teacher=school, approved_manifests=[digest(manifest)],
+                fixture_transport=True)
+            self.assertEqual(result['jobs'][0]['status'], 'PASS')
+            self.assertEqual(result['budget']['transport_retries'], 1)
+            self.assertEqual(result['budget']['total'], 5)
+            self.assertEqual(state['requests'].count(('qwen3.8-27b', 'L1')), 3)
+            retries = [row for row in _all_raw(store)
+                       if row.get('kind') == ablation.RETRY_RECORD_KIND]
+            self.assertEqual(len(retries), 1)
+            self.assertEqual(retries[0]['run_id'], 'lw-t10-429')
+            self.assertEqual(retries[0]['retry_reason'], 'rate_limit')
+            self.assertIn('429', retries[0]['error'])
+            self.assertFalse(any(row.get('status') == 'BLOCKED'
+                                 for row in result['jobs']))
 
     def test_l1_contract_revision_and_l1_failure_wiring(self):
         job = _trial_jobs()['lw-t10:discount_bucket-l2-gap']

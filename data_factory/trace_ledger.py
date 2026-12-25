@@ -36,6 +36,9 @@ from .trace_capture import record_view  # re-exported trace/export gate entry po
 TRACE_LEDGER_VERSION = "trace-ledger-0.1"
 CALL_RECORD_KIND = "trace-ledger-call"
 ROUTE_RECORD_KIND = "layered-failure-route"
+IN_FLIGHT_RECONCILIATION_KIND = "trace-in-flight-reconciliation"
+IN_FLIGHT_TERMINAL_STATUS = "INFRASTRUCTURE_ERROR"
+IN_FLIGHT_ISOLATION = "INTERRUPTED_UNKNOWN_OUTCOME"
 
 FAILURE_SCHEMA_FORMAT = "SCHEMA_FORMAT"
 FAILURE_BUSINESS_SEMANTIC = "BUSINESS_SEMANTIC"
@@ -581,6 +584,83 @@ class TraceLedger:
         with self.store.connect() as db:
             rows = db.execute(query, params).fetchall()
         return [self._row_dict(row) for row in rows]
+
+    def in_flight_calls(self, run_id=None):
+        """Read unresolved IN_FLIGHT claims without modifying the ledger history."""
+        query = ("SELECT idempotency_key,run_id,task_id,layer,attempt,call_kind,provider,model,status,"
+                 "completed,prompt_tokens,completion_tokens,total_tokens,token_source,estimated,"
+                 "started_at,finished_at,duration_ms,transport,raw_ref,result_ref,record_id,payload "
+                 "FROM trace_calls WHERE completed=0")
+        params = ()
+        if run_id is not None:
+            query += " AND run_id=?"
+            params = (str(run_id),)
+        query += " ORDER BY idempotency_key"
+        with self.store.connect() as db:
+            rows = db.execute(query, params).fetchall()
+        return [self._row_dict(row) for row in rows]
+
+    @staticmethod
+    def reconciliation_record_id(idempotency_key):
+        return "trace-in-flight-reconciliation:" + digest([str(idempotency_key)])
+
+    def reconciliation(self, idempotency_key):
+        """Return the append-only reconciliation record for one call, if any."""
+        return self.store.get("raw", self.reconciliation_record_id(idempotency_key))
+
+    def reconcile_in_flight(self, run_id, *, reason="startup interrupted IN_FLIGHT",
+                            reconciled_at=None):
+        """Mark stale IN_FLIGHT claims terminal by appending reconciliation records.
+
+        Historical ``trace_calls`` rows are never updated or deleted.  Each
+        reconciliation is an immutable raw record keyed by the original call's
+        idempotency key; repeated calls are idempotent.
+        """
+        created = []
+        reconciled_at = reconciled_at or utc_now()
+        for row in self.in_flight_calls(run_id):
+            key = row.get("idempotency_key")
+            if not key:
+                continue
+            record_id = self.reconciliation_record_id(key)
+            existing = self.store.get("raw", record_id)
+            if existing is not None:
+                created.append(existing)
+                continue
+            record = {
+                "version": TRACE_LEDGER_VERSION,
+                "kind": IN_FLIGHT_RECONCILIATION_KIND,
+                "run_id": row.get("run_id"),
+                "task_id": row.get("task_id"),
+                "layer": row.get("layer"),
+                "attempt": row.get("attempt"),
+                "call_kind": row.get("call_kind"),
+                "idempotency_key": key,
+                "trace_record_call_key": digest([
+                    row.get("run_id"), row.get("task_id"), row.get("layer"),
+                    row.get("attempt"), row.get("call_kind"),
+                ]),
+                "provider": row.get("provider"),
+                "model": row.get("model"),
+                "original_status": "IN_FLIGHT",
+                "original_completed": False,
+                "original_started_at": row.get("started_at"),
+                "terminal_status": IN_FLIGHT_TERMINAL_STATUS,
+                "isolation": IN_FLIGHT_ISOLATION,
+                "classification": FAILURE_ENVIRONMENT_INFRASTRUCTURE,
+                "counts_as_completed_call": False,
+                "counts_as_model_trace": False,
+                "http_attempt": "UNKNOWN_BOUNDED_BY_ONE",
+                "token_usage": "UNKNOWN",
+                "history_policy": "append_only_no_rewrite",
+                "reason": str(reason),
+                "reconciled_at": reconciled_at,
+                "training_eligible": False,
+            }
+            public(record)
+            self.store.append("raw", record_id, record)
+            created.append(record)
+        return created
 
     def aggregate(self, run_id=None):
         """Return total calls/tokens and per-layer/per-model subtotals."""

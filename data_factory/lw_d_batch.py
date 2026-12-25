@@ -601,6 +601,9 @@ class LwTraceRecorder:
             required_classes=dict(verified.get('counts') or {}),
             gaps=list(verified.get('gaps') or []),
             complete=not verified.get('gaps'),
+            reconciled_in_flight=int(verified.get('reconciled_in_flight') or 0),
+            excluded_reconciled_settlements=int(
+                verified.get('excluded_reconciled_settlements') or 0),
             training_eligible=False)
 
 
@@ -873,6 +876,200 @@ def _evidence_clause(evidence, source):
     if not text or not all(anchor in text.casefold() for anchor in anchors):
         return None
     return source['evidence_clause']
+
+
+class _EvidenceInjectionRejected(ValueError):
+    """Runtime refused to inject an ID not backed by delivered evidence."""
+
+
+def _l1_contract_predicate_entries(content):
+    """Return every structured L1 predicate entry in contract requires/ensures."""
+    contract = content.get('contract') if isinstance(content, dict) else None
+    if not isinstance(contract, dict):
+        return []
+    entries = []
+    for section in ('requires', 'ensures'):
+        rows = contract.get(section)
+        if not isinstance(rows, list):
+            continue
+        for index, item in enumerate(rows):
+            if isinstance(item, dict) and isinstance(item.get('predicate'), str):
+                entries.append((section, index, item))
+    return entries
+
+
+def _l1_structured_ref_locations(content):
+    locations = []
+    for section, index, item in _l1_contract_predicate_entries(content):
+        refs = item.get('refs')
+        if not isinstance(refs, list):
+            continue
+        for ref in refs:
+            if isinstance(ref, str) and ref:
+                locations.append(dict(section=section, index=index, ref=ref))
+    return locations
+
+
+def _inject_l1_resume_refs(content, *, evidence, source, evidence_ref,
+                           injected_terms=None):
+    """Deterministically attach one delivered evidence clause ID to L1 refs.
+
+    The injection is structural and auditable: only a verified, actually
+    delivered evidence artifact may contribute its own clause ID, and the
+    returned provenance keeps model-declared refs separate from runtime
+    injections.  The model's raw response artifact is never rewritten.
+    """
+    if (not isinstance(content, dict)
+            or content.get('kind') != 'l1_formal_goal_contract'):
+        raise ValueError('L1 resume output is not a formal goal contract')
+    if not isinstance(evidence, dict) or evidence.get('verified') is not True:
+        raise _EvidenceInjectionRejected(
+            'refusing to inject evidence that was not verified as delivered')
+    value = evidence.get('value')
+    if value is None:
+        raise _EvidenceInjectionRejected(
+            'refusing to inject evidence without a delivered value')
+    actual_ref = evidence.get('evidence_ref')
+    if (not isinstance(actual_ref, str)
+            or actual_ref != digest(value)):
+        raise _EvidenceInjectionRejected(
+            'refusing to inject evidence with an invalid delivered artifact ref')
+    if evidence_ref is not None and evidence_ref != actual_ref:
+        raise _EvidenceInjectionRejected(
+            'evidence delivery ref does not match verified artifact')
+    term = (source or {}).get('evidence_term')
+    if not isinstance(term, str) or not term.strip():
+        raise _EvidenceInjectionRejected(
+            'delivered evidence has no clause ID')
+    if _evidence_clause(evidence, source) is None:
+        raise _EvidenceInjectionRejected(
+            'delivered evidence does not satisfy source anchors')
+    requested = [term] if injected_terms is None else list(injected_terms)
+    if (not requested
+            or any(not isinstance(item, str) or item != term for item in requested)):
+        raise _EvidenceInjectionRejected(
+            'refusing to inject an evidence clause ID that was not delivered')
+
+    resumed = copy.deepcopy(content)
+    before_locations = _l1_structured_ref_locations(resumed)
+    model_declared_locations = [
+        location for location in before_locations if location['ref'] == term
+    ]
+    runtime_injected_locations = []
+    injection_reason = 'model_declared' if model_declared_locations else 'no_contract_predicate'
+    if not model_declared_locations:
+        entries = _l1_contract_predicate_entries(resumed)
+        target_section = (
+            'ensures' if any(section == 'ensures' for section, _, _ in entries)
+            else 'requires' if any(section == 'requires' for section, _, _ in entries)
+            else None
+        )
+        targets = [item for section, _, item in entries if section == target_section]
+        max_items = layered.resolve_limits()['max_array_items']
+        if targets:
+            if any(len([ref for ref in (item.get('refs') or [])
+                        if isinstance(ref, str)]) >= max_items
+                   for item in targets):
+                injection_reason = 'schema_capacity'
+            else:
+                for item in targets:
+                    refs = list(item.get('refs') or [])
+                    if term not in refs:
+                        refs.append(term)
+                        item['refs'] = refs
+                injection_reason = 'runtime_injected'
+        runtime_injected_locations = [
+            location for location in _l1_structured_ref_locations(resumed)
+            if location not in before_locations
+        ]
+
+    post_locations = _l1_structured_ref_locations(resumed)
+    post_covered = [location for location in post_locations if location['ref'] == term]
+    provenance = dict(
+        policy='deterministic_runtime_refs',
+        evidence_term=term,
+        evidence_ref=actual_ref,
+        model_declared_refs=sorted({location['ref'] for location in before_locations}),
+        model_declared_locations=copy.deepcopy(model_declared_locations),
+        model_declared_coverage=bool(model_declared_locations),
+        runtime_injected_refs=sorted({location['ref'] for location in runtime_injected_locations}),
+        runtime_injected_locations=copy.deepcopy(runtime_injected_locations),
+        post_injection_refs=sorted({location['ref'] for location in post_locations}),
+        post_injection_locations=copy.deepcopy(post_locations),
+        post_injection_coverage=bool(post_covered),
+        injection_provenance={term: (
+            'model_declared' if model_declared_locations
+            else 'runtime_injected' if runtime_injected_locations
+            else 'missing')},
+        injection_applied=bool(runtime_injected_locations),
+        injection_reason=injection_reason,
+        strict_track=True,
+        injection_does_not_rehabilitate_model_declaration=True,
+        training_eligible=False,
+    )
+    return resumed, provenance
+
+
+def _ref_track_summary(compensation, final, *, evidence_term, evidence_ref,
+                       repair_attempted, repair_status, verification_status,
+                       verification_reason):
+    compensation = compensation if isinstance(compensation, dict) else {}
+    final = final if isinstance(final, dict) else {}
+    return dict(
+        strict_track=True,
+        evidence_term=evidence_term,
+        evidence_ref=evidence_ref,
+        model_declared_ref_coverage=bool(compensation.get('model_declared_coverage')),
+        model_declared_refs=list(compensation.get('model_declared_refs') or []),
+        runtime_injected_refs=list(compensation.get('runtime_injected_refs') or []),
+        post_injection_ref_coverage=bool(compensation.get('post_injection_coverage')),
+        compensation_injection_provenance=copy.deepcopy(
+            compensation.get('injection_provenance') or {}),
+        final_model_declared_ref_coverage=bool(final.get('model_declared_coverage')),
+        final_runtime_injected_refs=list(final.get('runtime_injected_refs') or []),
+        final_post_injection_ref_coverage=bool(final.get('post_injection_coverage')),
+        final_injection_provenance=copy.deepcopy(final.get('injection_provenance') or {}),
+        repair_attempted=bool(repair_attempted),
+        repair_status=repair_status,
+        verification_status=verification_status,
+        verification_reason=verification_reason,
+        injection_does_not_rehabilitate_model_declaration=True,
+        training_eligible=False,
+    )
+
+
+def _summarize_ref_track(task_results):
+    tracks = [row.get('ref_track') for row in task_results
+              if isinstance(row, dict) and isinstance(row.get('ref_track'), dict)]
+    total = len(tracks)
+    return dict(
+        strict_track=True,
+        l1_resume_cases=total,
+        model_declared_ref_coverage=dict(
+            covered=sum(1 for row in tracks if row.get('model_declared_ref_coverage')),
+            total=total),
+        post_injection_ref_coverage=dict(
+            covered=sum(1 for row in tracks if row.get('post_injection_ref_coverage')),
+            total=total),
+        final_model_declared_ref_coverage=dict(
+            covered=sum(1 for row in tracks
+                        if row.get('final_model_declared_ref_coverage')),
+            total=total),
+        final_post_injection_ref_coverage=dict(
+            covered=sum(1 for row in tracks
+                        if row.get('final_post_injection_ref_coverage')),
+            total=total),
+        runtime_injected_cases=sum(
+            1 for row in tracks if row.get('runtime_injected_refs')),
+        final_runtime_injected_cases=sum(
+            1 for row in tracks if row.get('final_runtime_injected_refs')),
+        repair_attempted_cases=sum(
+            1 for row in tracks if row.get('repair_attempted')),
+        verified_cases=sum(
+            1 for row in tracks if row.get('verification_status') == 'PASS'),
+        injection_does_not_rehabilitate_model_declaration=True,
+        training_eligible=False,
+    )
 
 
 def _observation_validator(source):
@@ -1265,6 +1462,144 @@ def _business_repair(runtime, *, store, job, adapter, producer, repair_producer,
     return None
 
 
+def _l1_resume_repair(runtime, *, store, job, adapter, repair_producer, budget,
+                      ledger, run_id, task_id, request_id, projection,
+                      response_schema, bad_content, failure_reason,
+                      validate_candidate):
+    """Route one repairable L1_RESUME failure to the bounded DeepSeek repair route."""
+    if adapter is None or repair_producer is None:
+        return dict(status='DISABLED', verified=False, attempted=False,
+                    reason='repair route unavailable', training_eligible=False)
+    if getattr(adapter, 'repair_attempts', 0) > 0:
+        return dict(status='SKIPPED', verified=False, attempted=False,
+                    reason='per-task repair already used',
+                    training_eligible=False)
+    budget_limit = getattr(budget, 'repair_limit', 0)
+    if budget is not None and getattr(budget, 'repair_calls', 0) >= budget_limit:
+        return dict(status='BLOCKED', verified=False, attempted=False,
+                    reason='repair cap reached', training_eligible=False)
+    bridge = RepairBridge(store, adapter)
+    failure = dict(
+        stage='lw-d.L1_RESUME', category='MODEL_ERROR',
+        reason=str(failure_reason), error_type='L1ResumeVerificationError',
+        repairable=True,
+    )
+    context = dict(
+        role='L1', projection=copy.deepcopy(projection),
+        response_schema=copy.deepcopy(response_schema),
+        validation_profile='layered_role_output',
+        limits=copy.deepcopy(runtime.limits),
+    )
+
+    def validate_repaired(value):
+        public(value)
+        return validate_candidate(value)
+
+    producer = getattr(getattr(runtime, 'invoker', None), 'producer', None)
+    item = bridge.enqueue_failure(
+        run_id=run_id, task_id=task_id + ':l1_resume', target=task_id,
+        failure_id='lw-d-l1-resume:' + str(request_id), failure=failure,
+        before=context, after=context, context=context,
+        candidate=bad_content, mode=getattr(producer, 'mode', 'unknown'),
+        source_record_id='lw-d-l1-resume:' + str(request_id),
+    )
+    used = set()
+    if ledger is not None:
+        used = {int(row.get('attempt') or 0) for row in ledger.completed_calls(run_id)
+                if str(row.get('task_id')) == str(task_id)
+                and row.get('layer') == 'L1'}
+    repair_attempt = max(used, default=1) + 1
+    try:
+        outcome = bridge.maybe_repair(
+            item, operation_id='lw-d-l1-resume-repair:' + str(request_id),
+            response_schema=response_schema, validate=validate_repaired,
+            validate_label='layered_role_output:L1_RESUME',
+            ledger_context=dict(
+                run_id=run_id, task_id=task_id, layer='L1',
+                attempt=repair_attempt, call_kind='repair',
+                route='REPAIR_L1_RESUME',
+                original_call_key=(
+                    ledger.idempotency_key(run_id, task_id, 'L1', 2, 'compensation')
+                    if ledger is not None else None),
+            ),
+        )
+    except Exception as error:
+        return dict(status='REPAIR_ERROR', verified=False, attempted=True,
+                    error_type=type(error).__name__, training_eligible=False,
+                    attempts=repair_attempt)
+    attempted = outcome.get('status') in {'VERIFIED', 'REJECTED', 'PROVIDER_ERROR'}
+    if ledger is not None:
+        try:
+            ledger.record_route(
+                run_id=run_id, task_id=task_id, layer='L1', attempt=2,
+                category='BUSINESS_SEMANTIC', route='REPAIR_L1_RESUME',
+                repair_allowed=True, repair_attempted=attempted,
+                repair_status=outcome.get('status'),
+                revalidated=outcome.get('status') in {'VERIFIED', 'REJECTED'},
+                original_call_key=ledger.idempotency_key(
+                    run_id, task_id, 'L1', 2, 'compensation'),
+                repair_call_key=(
+                    ledger.idempotency_key(run_id, task_id, 'L1', repair_attempt, 'repair')
+                    if attempted else None),
+                outcome_status=outcome.get('status'), failure=failure,
+                provider=getattr(producer, 'provider', None),
+                model=getattr(producer, 'model', None),
+            )
+        except Exception:
+            pass
+    return dict(
+        status=outcome.get('status'), verified=bool(outcome.get('verified')),
+        attempted=attempted, output=copy.deepcopy(outcome.get('output')),
+        reason=outcome.get('reason'), error_type=outcome.get('error_type'),
+        item_id=outcome.get('item_id'), operation_id=outcome.get('operation_id'),
+        repair_trace_ref=outcome.get('repair_trace_ref'),
+        transport=outcome.get('transport'), ledger_attempt=repair_attempt,
+        training_eligible=False,
+    )
+
+
+def _record_l1_ref_provenance(store, *, run_id, task_id, request_id, attempt,
+                              evidence_ref, evidence_term, compensation,
+                              final, compensation_content, final_content,
+                              repair, verification_status, verification_reason):
+    compensation_ref = (store.artifact(compensation_content)
+                        if compensation_content is not None else None)
+    final_ref = store.artifact(final_content) if final_content is not None else None
+    row = dict(
+        kind='lw-d-l1-ref-provenance', run_id=run_id, task_id=task_id,
+        request_id=request_id, role='L1', stage='L1_RESUME',
+        attempt=attempt, evidence_ref=evidence_ref, evidence_term=evidence_term,
+        policy='deterministic_runtime_refs',
+        compensation_content_ref=compensation_ref,
+        final_content_ref=final_ref,
+        compensation=copy.deepcopy(compensation),
+        final=copy.deepcopy(final),
+        model_declared_refs=list((compensation or {}).get('model_declared_refs') or []),
+        model_declared_ref_coverage=bool(
+            (compensation or {}).get('model_declared_coverage')),
+        runtime_injected_refs=list((final or {}).get('runtime_injected_refs') or []),
+        post_injection_refs=list((final or {}).get('post_injection_refs') or []),
+        post_injection_ref_coverage=bool(
+            (final or {}).get('post_injection_coverage')),
+        injection_provenance=copy.deepcopy((final or {}).get('injection_provenance') or {}),
+        verification_status=verification_status,
+        verification_reason=verification_reason,
+        repair_attempted=bool((repair or {}).get('attempted')),
+        repair_status=(repair or {}).get('status'),
+        repair_verified=bool((repair or {}).get('verified')),
+        repair_ledger_attempt=(repair or {}).get('ledger_attempt'),
+        injection_does_not_rehabilitate_model_declaration=True,
+        strict_track=True, training_eligible=False,
+    )
+    public(row)
+    record_id = 'lw-d-l1-ref-provenance:' + digest([
+        run_id, task_id, request_id, attempt, verification_status,
+        compensation_ref, final_ref, row.get('repair_status'),
+    ])
+    store.append('raw', record_id, row)
+    return record_id, row
+
+
 def _operator_user_answer(job, role):
     answers = job.get('user_answers')
     if not isinstance(answers, dict):
@@ -1288,7 +1623,8 @@ def _allowed_forbidden_terms(job, evidence, source):
 
 def _handle_role_gap(runtime, recorder, ledger, store, *, job, task, role, message,
                      projection, role_schema, role_prompt, run_id, request_ids,
-                     l1_content=None):
+                     l1_content=None, repair_adapter=None, repair_producer=None,
+                     budget=None, repair_limit=0):
     """Classify one role gap, then cache/L0/ask_user resume or safe-stop."""
     content = message.get('content')
     classification = _classify_and_match(
@@ -1357,6 +1693,10 @@ def _handle_role_gap(runtime, recorder, ledger, store, *, job, task, role, messa
                       evidence_term='ev_user_decision', evidence_clause='',
                       anchors=[], path='', start_line=1, end_line=1)
     verify_rows = []
+    ref_track = None
+    ref_provenance_ref = None
+    comp_state = {}
+    repair_state = {}
     if role == 'L1':
         resumed_projection = _inject_l1_evidence(projection, evidence, source or {})
         resumed_schema = layered.role_output_schema('L1', projection=resumed_projection)
@@ -1364,18 +1704,102 @@ def _handle_role_gap(runtime, recorder, ledger, store, *, job, task, role, messa
             'L1', value, projection=resumed_projection, view=lw.LIGHTWEIGHT_VIEW)
         required_term = (source or {}).get('evidence_term') or ''
 
-        def verify(result):
-            value = result.get('content') if isinstance(result, dict) else result
+        def check_l1_content(value):
             if not isinstance(value, dict) or value.get('kind') != 'l1_formal_goal_contract':
-                return False
+                return None, None, 'not_l1_contract'
             try:
                 resumed_validator(value)
             except Exception:
-                return False
+                return None, None, 'strict_validator_failed'
             if any(row.get('blocking') is True for row in value.get('holes') or []):
+                return None, None, 'blocking_hole_remaining'
+            try:
+                injected, provenance = _inject_l1_resume_refs(
+                    value, evidence=evidence, source=source or {},
+                    evidence_ref=evidence_ref)
+            except _EvidenceInjectionRejected:
+                raise
+            try:
+                resumed_validator(injected)
+            except Exception:
+                return None, provenance, 'post_injection_validator_failed'
+            if any(row.get('blocking') is True for row in injected.get('holes') or []):
+                return None, provenance, 'blocking_hole_remaining'
+            if not provenance.get('post_injection_coverage'):
+                return None, provenance, provenance.get('injection_reason') or 'evidence_ref_missing'
+            return injected, provenance, None
+
+        def validate_repair_candidate(value):
+            injected, provenance, failure_reason = check_l1_content(value)
+            if failure_reason is not None:
+                raise ValueError(
+                    'L1_RESUME original Validator rejected repair: ' + str(failure_reason))
+            repair_state['provenance'] = copy.deepcopy(provenance)
+            repair_state['content'] = copy.deepcopy(injected)
+            return copy.deepcopy(injected)
+
+        def verify(result):
+            value = result.get('content') if isinstance(result, dict) else result
+            if 'original_content' not in comp_state:
+                comp_state['original_content'] = copy.deepcopy(value)
+                comp_state['original_message'] = (
+                    copy.deepcopy(result) if isinstance(result, dict)
+                    else copy.deepcopy(value))
+            try:
+                injected, provenance, failure_reason = check_l1_content(value)
+            except _EvidenceInjectionRejected as error:
+                comp_state['provenance'] = None
+                comp_state['final_provenance'] = None
+                comp_state['reason'] = 'evidence_delivery_invalid'
+                comp_state['error'] = str(error)
+                comp_state['repairable'] = False
                 return False
-            return (not required_term or required_term.casefold()
-                    in canonical(value).casefold())
+            comp_state['provenance'] = copy.deepcopy(provenance)
+            comp_state['reason'] = failure_reason
+            if failure_reason is None:
+                comp_state['final_content'] = copy.deepcopy(injected)
+                comp_state['final_provenance'] = copy.deepcopy(provenance)
+                comp_state['repairable'] = False
+                if isinstance(result, dict):
+                    result['content'] = copy.deepcopy(injected)
+                    result['l1_ref_provenance'] = copy.deepcopy(provenance)
+                return True
+            comp_state['final_content'] = copy.deepcopy(value)
+            comp_state['final_provenance'] = copy.deepcopy(provenance)
+            comp_state['repairable'] = True
+            already_repaired = (
+                isinstance(result, dict) and result.get('transport') == 'repair')
+            if (already_repaired or repair_adapter is None or repair_producer is None
+                    or getattr(repair_adapter, 'repair_attempts', 0) > 0):
+                return False
+            outcome = _l1_resume_repair(
+                runtime, store=store, job=job, adapter=repair_adapter,
+                repair_producer=repair_producer, budget=budget, ledger=ledger,
+                run_id=run_id, task_id=job['id'], request_id=request_id,
+                projection=resumed_projection, response_schema=resumed_schema,
+                bad_content=copy.deepcopy(value), failure_reason=failure_reason,
+                validate_candidate=validate_repair_candidate)
+            repair_state.update(copy.deepcopy(outcome))
+            if outcome.get('verified') and outcome.get('output') is not None:
+                repaired = copy.deepcopy(outcome['output'])
+                repaired_provenance = copy.deepcopy(
+                    repair_state.get('provenance') or comp_state.get('provenance'))
+                comp_state['final_content'] = repaired
+                comp_state['final_provenance'] = repaired_provenance
+                comp_state['reason'] = None
+                comp_state['repaired'] = True
+                if isinstance(result, dict):
+                    result['content'] = copy.deepcopy(repaired)
+                    result['transport'] = 'repair'
+                    result['repair'] = dict(
+                        status=outcome.get('status'), verified=True,
+                        ledger_attempt=outcome.get('ledger_attempt'),
+                        item_id=outcome.get('item_id'),
+                        operation_id=outcome.get('operation_id'),
+                        training_eligible=False)
+                    result['l1_ref_provenance'] = copy.deepcopy(repaired_provenance)
+                return True
+            return False
     elif role == 'L2':
         resumed_projection = _inject_l2_evidence(projection, evidence, source or {})
         resumed_schema = ndt._ndt_l2_schema(resumed_projection, view=lw.LIGHTWEIGHT_VIEW)
@@ -1434,7 +1858,9 @@ def _handle_role_gap(runtime, recorder, ledger, store, *, job, task, role, messa
             initial_projection_digest=digest(projection),
             resumed_projection_digest=digest(resumed_projection),
             evidence_term=(source or {}).get('evidence_term'),
-            evidence_source=outcome.get('source'), training_eligible=False))
+            evidence_source=outcome.get('source'),
+            refs_policy=('deterministic_runtime_refs' if role == 'L1' else None),
+            training_eligible=False))
     attempt = recovery.resume_attempt(runtime, job['id'], role)
     invocation_id = 'lw-d-resume:%s:%s' % (job['id'], role)
     visible_input = dict(
@@ -1454,32 +1880,92 @@ def _handle_role_gap(runtime, recorder, ledger, store, *, job, task, role, messa
         raise
     finally:
         ledger_row = _ledger_row(ledger, run_id, job['id'], role, attempt, 'compensation')
-        if resumed is not None or error is not None:
+        if role == 'L1' and comp_state.get('original_message') is not None:
+            recorder.proposal_and_settlement(
+                task_id=job['id'], role=role, attempt=attempt,
+                call_kind='compensation',
+                message=comp_state.get('original_message'),
+                ledger_row=ledger_row, error=error)
+            if repair_state.get('attempted'):
+                recorder.record_ledger_calls(task_id=job['id'], ledger=ledger,
+                                             run_id=run_id)
+        elif resumed is not None or error is not None:
             recorder.proposal_and_settlement(
                 task_id=job['id'], role=role, attempt=attempt,
                 call_kind='compensation', message=resumed, ledger_row=ledger_row,
                 error=error)
     verification_status = resumed.get('recovery_verification')
     checked = verify_rows[-1] if verify_rows else None
+    if role == 'L1':
+        compensation_provenance = comp_state.get('provenance')
+        final_provenance = comp_state.get('final_provenance') or compensation_provenance
+        verification_reason = comp_state.get('reason')
+        ref_track = _ref_track_summary(
+            compensation_provenance, final_provenance,
+            evidence_term=required_term, evidence_ref=evidence_ref,
+            repair_attempted=bool(repair_state.get('attempted')),
+            repair_status=repair_state.get('status'),
+            verification_status=verification_status,
+            verification_reason=verification_reason)
+        ref_provenance_ref, _ = _record_l1_ref_provenance(
+            store, run_id=run_id, task_id=job['id'], request_id=request_id,
+            attempt=attempt, evidence_ref=evidence_ref,
+            evidence_term=required_term, compensation=compensation_provenance,
+            final=final_provenance,
+            compensation_content=comp_state.get('original_content'),
+            final_content=comp_state.get('final_content'),
+            repair=repair_state, verification_status=verification_status,
+            verification_reason=verification_reason)
+        if repair_state.get('attempted'):
+            recorder.record_ledger_calls(task_id=job['id'], ledger=ledger,
+                                         run_id=run_id)
+    detail = dict(evidence_ref=evidence_ref,
+                  term=(source or {}).get('evidence_term'))
+    if role == 'L1':
+        detail.update(
+            ref_provenance_ref=ref_provenance_ref,
+            model_declared_ref_coverage=bool(
+                (ref_track or {}).get('model_declared_ref_coverage')),
+            post_injection_ref_coverage=bool(
+                (ref_track or {}).get('post_injection_ref_coverage')),
+            runtime_injected_refs=list(
+                (ref_track or {}).get('runtime_injected_refs') or []),
+            verification_reason=(ref_track or {}).get('verification_reason'),
+            repair_attempted=bool(repair_state.get('attempted')),
+            repair_status=repair_state.get('status'))
     _record_verification(
         store, run_id=run_id, task_id=job['id'], request_id=request_id,
         stage=role + '_resume', status=verification_status,
-        detail=dict(evidence_ref=evidence_ref,
-                    term=(source or {}).get('evidence_term')),
+        detail=detail,
         test_result=(checked.get('test_result') if checked else
                      dict(status=verification_status, cases=verify_rows)))
     if verification_status != 'PASS':
+        failure_category = None
+        if role == 'L1':
+            failure_category = (
+                'ENVIRONMENT_INFRASTRUCTURE'
+                if (comp_state.get('reason') == 'evidence_delivery_invalid'
+                    or repair_state.get('status') in {
+                        'PROVIDER_ERROR', 'BLOCKED', 'REPAIR_ERROR'})
+                else 'MODEL_ERROR')
         return dict(kind='FAILED', stage=role + '_RESUME',
                     verification=verification_status, request_id=request_id,
-                    evidence_ref=evidence_ref, classification=classification)
+                    evidence_ref=evidence_ref, classification=classification,
+                    repaired=bool(repair_state.get('attempted')),
+                    repair_status=repair_state.get('status'),
+                    failure_category=failure_category,
+                    ref_track=ref_track,
+                    ref_provenance_ref=ref_provenance_ref)
     return dict(
         kind='RECOVERED', message=resumed, projection=resumed_projection,
         request_id=request_id, evidence_ref=evidence_ref,
         recovery_source=outcome.get('source'), source_meta=source,
         evidence=evidence, verification=checked,
         verification_status=verification_status,
-        classification=classification)
-
+        classification=classification, ref_track=ref_track,
+        ref_provenance_ref=ref_provenance_ref,
+        repaired=bool(repair_state.get('attempted')),
+        repair_status=repair_state.get('status'))
 
 def run_job(store, job, *, run_id, producer, budget, ledger, recorder,
             repair_producer=None, repair_adapter=None, repair_limit=0):
@@ -1539,6 +2025,8 @@ def run_job(store, job, *, run_id, producer, budget, ledger, recorder,
     any_recovery = False
     contract_revision_used = False
     classifications = []
+    l1_ref_track = None
+    l1_ref_provenance_ref = None
     l1_original_key = digest([run_id, task_id, 'L1', 1, 'original'])
     initial_call_keys.add(l1_original_key)
     initial_projections.append(copy.deepcopy(l1_projection))
@@ -1568,7 +2056,7 @@ def run_job(store, job, *, run_id, producer, budget, ledger, recorder,
     def _apply_l1_recovery(gap_result):
         nonlocal l1_message, l1_content, l1_projection_current
         nonlocal request_outcome, recovery_source, evidence_ref, any_recovery
-        nonlocal resolution
+        nonlocal resolution, l1_ref_track, l1_ref_provenance_ref
         if gap_result['kind'] == 'RECOVERED':
             l1_message = gap_result['message']
             l1_content = l1_message.get('content') or {}
@@ -1577,6 +2065,8 @@ def run_job(store, job, *, run_id, producer, budget, ledger, recorder,
             recovery_source = gap_result.get('recovery_source')
             evidence_ref = gap_result.get('evidence_ref')
             any_recovery = True
+            l1_ref_track = copy.deepcopy(gap_result.get('ref_track'))
+            l1_ref_provenance_ref = gap_result.get('ref_provenance_ref')
             allowed_forbidden.extend(_allowed_forbidden_terms(
                 job, gap_result['evidence'], gap_result.get('source_meta')))
             _record_evidence_use(
@@ -1609,13 +2099,23 @@ def run_job(store, job, *, run_id, producer, budget, ledger, recorder,
             return stop if stop['leak_audit']['clean'] else _isolate_leak(
                 store, runtime, job=job, phase='SAFE_STOP_LEAK',
                 report=stop['leak_audit'])
+        if gap_result.get('ref_track') is not None:
+            l1_ref_track = copy.deepcopy(gap_result.get('ref_track'))
+            l1_ref_provenance_ref = gap_result.get('ref_provenance_ref')
         return dict(task_id=task_id, route=ROUTE, status='FAILED',
                     stage=gap_result.get('stage', 'L1_RESUME'),
                     reason=gap_result.get('verification'),
                     request_id=gap_result.get('request_id'),
                     evidence_ref=gap_result.get('evidence_ref'),
+                    gap_requested=True, recovery_observed=any_recovery,
+                    recovery_status=('RECOVERABLE' if any_recovery else None),
+                    recovery_source=recovery_source,
+                    failure_category=gap_result.get('failure_category'),
+                    ref_track=l1_ref_track,
+                    ref_provenance_ref=l1_ref_provenance_ref,
                     business_verified=False, first_pass_verified=False,
-                    repaired=False, training_eligible=False)
+                    repaired=bool(gap_result.get('repaired')),
+                    training_eligible=False)
 
     resolution = None
     event = None
@@ -1629,7 +2129,9 @@ def run_job(store, job, *, run_id, producer, budget, ledger, recorder,
                 runtime, recorder, ledger, store, job=job, task=task, role='L1',
                 message=l1_message, projection=l1_projection_current,
                 role_schema=l1_schema, role_prompt=l1_prompt, run_id=run_id,
-                request_ids=request_ids)
+                request_ids=request_ids, repair_adapter=repair_adapter,
+                repair_producer=repair_producer, budget=budget,
+                repair_limit=repair_limit)
             classifications.append(gap_result.get('classification'))
             terminal = _apply_l1_recovery(gap_result)
             if terminal is not None:
@@ -1699,7 +2201,10 @@ def run_job(store, job, *, run_id, producer, budget, ledger, recorder,
                             role='L1', message=l1_message,
                             projection=l1_projection_current,
                             role_schema=revision_schema, role_prompt=l1_prompt,
-                            run_id=run_id, request_ids=request_ids)
+                            run_id=run_id, request_ids=request_ids,
+                            repair_adapter=repair_adapter,
+                            repair_producer=repair_producer, budget=budget,
+                            repair_limit=repair_limit)
                         classifications.append(gap_result.get('classification'))
                         terminal = _apply_l1_recovery(gap_result)
                         if terminal is not None:
@@ -1732,7 +2237,10 @@ def run_job(store, job, *, run_id, producer, budget, ledger, recorder,
                         role='L1', message=l1_message,
                         projection=l1_projection_current,
                         role_schema=l1_schema, role_prompt=l1_prompt,
-                        run_id=run_id, request_ids=request_ids)
+                        run_id=run_id, request_ids=request_ids,
+                        repair_adapter=repair_adapter,
+                        repair_producer=repair_producer, budget=budget,
+                        repair_limit=repair_limit)
                     classifications.append(gap_result.get('classification'))
                     terminal = _apply_l1_recovery(gap_result)
                     if terminal is not None:
@@ -1798,6 +2306,7 @@ def run_job(store, job, *, run_id, producer, budget, ledger, recorder,
                     stage='L2', reason='l2_invocation_failed',
                     failure_category=failure.get('category'),
                     error_type=type(error).__name__,
+                    ref_track=l1_ref_track,
                     business_verified=False, first_pass_verified=False,
                     repaired=False, training_eligible=False)
     l2_content = l2_message.get('content') or {}
@@ -1854,6 +2363,7 @@ def run_job(store, job, *, run_id, producer, budget, ledger, recorder,
                         verification=gap_result.get('verification'),
                         request_id=gap_result.get('request_id'),
                         evidence_ref=gap_result.get('evidence_ref'),
+                        ref_track=l1_ref_track,
                         business_verified=False, first_pass_verified=False,
                         repaired=False, training_eligible=False)
     else:
@@ -1924,6 +2434,7 @@ def run_job(store, job, *, run_id, producer, budget, ledger, recorder,
                     stage='L3', reason='l3_invocation_failed',
                     failure_category=failure.get('category'),
                     error_type=type(error).__name__,
+                    ref_track=l1_ref_track,
                     business_verified=False, first_pass_verified=False,
                     repaired=False, training_eligible=False)
     l3_content = l3_message.get('content') or {}
@@ -1980,6 +2491,7 @@ def run_job(store, job, *, run_id, producer, budget, ledger, recorder,
                         verification=gap_result.get('verification'),
                         request_id=gap_result.get('request_id'),
                         evidence_ref=gap_result.get('evidence_ref'),
+                        ref_track=l1_ref_track,
                         business_verified=False, first_pass_verified=False,
                         repaired=False, training_eligible=False)
     else:
@@ -2008,7 +2520,7 @@ def run_job(store, job, *, run_id, producer, budget, ledger, recorder,
                             repaired=False, stage='L3_VERIFY',
                             request_id=request_ids[-1] if request_ids else None,
                             evidence_ref=evidence_ref, verification='FAIL',
-                            training_eligible=False)
+                            ref_track=l1_ref_track, training_eligible=False)
             l3_message = dict(
                 version=layered.LAYERED_VERSION, kind='layered_role_message',
                 role='L3', role_name=layered.role_definition('L3')['name'],
@@ -2028,7 +2540,8 @@ def run_job(store, job, *, run_id, producer, budget, ledger, recorder,
                             business_verified=False, first_pass_verified=False,
                             repaired=True, stage='L3_REPAIR',
                             request_id=request_ids[-1] if request_ids else None,
-                            evidence_ref=evidence_ref, training_eligible=False)
+                            evidence_ref=evidence_ref, ref_track=l1_ref_track,
+                            training_eligible=False)
     if l3_verification is None:
         l3_verification = ndt._verify_ndt_business(
             task, l3_message['content'], l3_projection_current,
@@ -2145,6 +2658,8 @@ def run_job(store, job, *, run_id, producer, budget, ledger, recorder,
                          (request_outcome or {}).get('status')),
         recovery_source=recovery_source,
         evidence_ref=evidence_ref,
+        ref_track=l1_ref_track,
+        ref_provenance_ref=l1_ref_provenance_ref,
         initial_projection_digest=initial_l2_digest,
         initial_l3_projection_digest=initial_l3_digest,
         resumed_projection_digest=(digest(l3_projection_current)
@@ -2258,6 +2773,7 @@ def run_batch_lane(store, vault, manifest, *, run_id, search, harness_limits,
         total_http_limit, arm=ARM, shared=ablation.GlobalAttemptBudget(total_http_limit),
         repair_limit=repair_limit)
     ledger = TraceLedger(store)
+    reconciled_in_flight = []
     retry_tracker = ablation.RetryTracker(store, run_id, ARM)
     if live:
         teacher.budget = budget
@@ -2292,12 +2808,46 @@ def run_batch_lane(store, vault, manifest, *, run_id, search, harness_limits,
         )
         record_run_manifest(store, run_manifest)
         recorder = LwTraceRecorder(store, run_id, mode=provenance)
+        # The batch lock is held here, so any remaining IN_FLIGHT claim for
+        # this run is a stale startup interruption, never a live peer call.
+        reconciled_in_flight = ledger.reconcile_in_flight(
+            run_id, reason='startup reconciliation for interrupted IN_FLIGHT')
+        reconciled_by_task = {}
+        for item in reconciled_in_flight:
+            reconciled_by_task.setdefault(str(item.get('task_id')), []).append(item)
         rows = []
+        task_results = []
         for row in jobs:
             ref = 'teacher-batch-job:' + digest([batch_signature, batch_key, row['id']])
             previous = store.get('raw', ref)
             if previous:
                 rows.append(previous)
+                if previous.get('result_ref'):
+                    try:
+                        prior_result = store.read(previous['result_ref'])
+                        if isinstance(prior_result, dict):
+                            task_results.append(prior_result)
+                    except Exception:
+                        pass
+                continue
+            reconciled_for_task = reconciled_by_task.get(str(row['id']))
+            if reconciled_for_task:
+                summary = dict(
+                    job=row['id'], route=ROUTE, mode=provenance,
+                    status='ISOLATED', business_verified=False,
+                    first_pass_verified=False, repaired=False,
+                    gap_requested=False, recovery_observed=False,
+                    contract_revision_used=False,
+                    recovery_status='INFRASTRUCTURE_ISOLATED',
+                    failure_category='ENVIRONMENT_INFRASTRUCTURE',
+                    in_flight_isolated=True, model_trace_complete=False,
+                    in_flight_reconciliation_refs=[
+                        ledger.reconciliation_record_id(item['idempotency_key'])
+                        for item in reconciled_for_task],
+                    training_eligible=False)
+                store.append('raw', ref, summary)
+                rows.append(summary)
+                task_results.append(summary)
                 continue
             summary = dict(job=row['id'], route=ROUTE, mode=provenance,
                            training_eligible=False)
@@ -2320,6 +2870,7 @@ def run_batch_lane(store, vault, manifest, *, run_id, search, harness_limits,
                     budget=budget, ledger=ledger, recorder=recorder,
                     repair_producer=repair_producer, repair_adapter=repair_adapter,
                     repair_limit=repair_limit)
+                task_results.append(result)
                 recorder.record_ledger_calls(task_id=row['id'], ledger=ledger,
                                               run_id=run_id)
                 summary.update(status=result.get('status'),
@@ -2331,6 +2882,7 @@ def run_batch_lane(store, vault, manifest, *, run_id, search, harness_limits,
                                contract_revision_used=result.get('contract_revision_used'),
                                request_id=result.get('request_id'),
                                recovery_status=result.get('recovery_status'),
+                               ref_track=result.get('ref_track'),
                                lineage_complete=result.get('lineage_complete'),
                                leak_isolated=bool(result.get('leak_isolated')),
                                leak_clean=bool((result.get('leak_audit') or {}).get('clean'))
@@ -2343,7 +2895,23 @@ def run_batch_lane(store, vault, manifest, *, run_id, search, harness_limits,
                                          else 'CONFIGURATION_BLOCKED'))
             store.append('raw', ref, summary)
             rows.append(summary)
+        reconciliation_summary = dict(
+            history_policy='append_only_no_rewrite',
+            reconciled_in_flight=len(reconciled_in_flight),
+            isolated_tasks=sorted({str(item.get('task_id'))
+                                   for item in reconciled_in_flight}),
+            records=[dict(
+                task_id=item.get('task_id'), layer=item.get('layer'),
+                attempt=item.get('attempt'), call_kind=item.get('call_kind'),
+                terminal_status=item.get('terminal_status'),
+                isolation=item.get('isolation'),
+                record_ref=ledger.reconciliation_record_id(item['idempotency_key']),
+                counts_as_model_trace=False, training_eligible=False)
+                for item in reconciled_in_flight],
+            counts_as_model_trace=False, training_eligible=False)
     return dict(run_id=run_id, mode=provenance, route=ROUTE, jobs=rows,
+                ref_track=_summarize_ref_track(task_results),
+                in_flight_reconciliation=reconciliation_summary,
                 budget=budget.snapshot(),
                 trace_completeness=recorder.summary(),
                 training_eligible=False)
