@@ -78,7 +78,7 @@ def _code_version():
 
 def run_batch(store, vault, manifest, *, run_id, search, harness_limits, transcripts=None,
               teacher=None, repair_teacher=None, approved_manifests=(),
-              allow_execution=False, recovery_handler=None):
+              allow_execution=False, recovery_handler=None, fixture_transport=False):
     """Use offline transcripts or an operator-injected school client.
 
     The live trust root covers the complete public manifest and its private
@@ -92,7 +92,8 @@ def run_batch(store, vault, manifest, *, run_id, search, harness_limits, transcr
             harness_limits=harness_limits, transcripts=transcripts,
             teacher=teacher, repair_teacher=repair_teacher,
             approved_manifests=approved_manifests,
-            allow_execution=allow_execution, recovery_handler=recovery_handler)
+            allow_execution=allow_execution, recovery_handler=recovery_handler,
+            fixture_transport=fixture_transport)
     if not run_id or store.root.resolve() == vault.root.resolve():
         raise ValueError('a run ID and separate evaluator Store are required')
     if set(manifest) != {'version', 'jobs'} or manifest['version'] != 'c1-batch-v1':

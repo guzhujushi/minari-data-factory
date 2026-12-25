@@ -5,7 +5,7 @@ one L3-stage gap) whose contract details are deliberately absent from the
 initial model projection.  The real ``teacher_batch.run_batch`` entry drives
 the lane; the Runtime resolves model-requested gaps through trusted L0 read
 tools, records the full request -> retrieval -> evidence -> resume -> delivery
-chain in the same Store, and independently verifies the completed edit in a
+sequence in the same Store, and independently verifies the completed edit in a
 temporary copy.  Every record stays ``training_eligible=False``.
 """
 from __future__ import annotations
@@ -13,6 +13,8 @@ from __future__ import annotations
 import argparse
 import copy
 import os
+import re
+import tempfile
 import time
 from pathlib import Path
 
@@ -22,6 +24,7 @@ from . import l2_ablation as ablation
 from . import l2_ndt_experiment as ndt
 from . import layered_harness as layered
 from . import lightweight as lw
+from . import lw_d_trial10 as trial10
 from .common.schema import ROOT, canonical, digest
 from .common.storage import Store, safe
 from .layered_contrast_expand import HiddenAssertionRunner
@@ -32,17 +35,25 @@ from .trace_capture import (
     record_run_manifest,
     verify_trace_completeness,
 )
-from .trace_ledger import TraceLedger
+from .trace_ledger import TraceLedger, classify_failure
 
 MANIFEST_VERSION = 'lw-d-batch-v1'
 ROUTE = 'lw/0.1-D'
 EXPECTED_MODEL = 'qwen3.8-27b'
 DEFAULT_TOTAL_HTTP_LIMIT = 40
 DEFAULT_REPAIR_LIMIT = 6
+TRIAL10_TOTAL_HTTP_LIMIT = 60
+TRIAL10_REPAIR_LIMIT = 10
+MAX_TOTAL_HTTP_LIMIT = 60
+MAX_REPAIR_LIMIT = 10
 TASK_VERSION = 'lw-d-smoke-tasks-20261225-v1'
+TRIAL10_TASK_VERSION = trial10.TASK_VERSION
+SUITES = ('smoke', 'trial10')
 ARM = 'LW-D'
 DEFAULT_STORE_ROOT = (ROOT / 'reports' / 'data_factory' / 'runs'
                       / 'lw-d-production-smoke-20261225')
+DEFAULT_TRIAL10_STORE_ROOT = (ROOT / 'reports' / 'data_factory' / 'runs'
+                              / 'lw-d-trial10-20261225')
 
 FULL_PRIORITY_SOURCE = '''def priority_codes(items):
     ranks = {'gold': 0, 'silver': 1, 'bronze': 2}
@@ -219,22 +230,6 @@ def _task_definitions():
             expected_semantics=dict(
                 pure=True, exception_terms=['exception', '异常'],
                 forbidden_claims=[r'忽略\s*enabled', r'按\s*code\s*先于\s*tier']),
-            l1_contract=dict(
-                kind='l1_formal_goal_contract',
-                target='lw-d:priority_codes-l2-gap',
-                goal=dict(
-                    statement='Return enabled priority codes ordered by the repository priority policy.',
-                    obligations=[]),
-                contract=dict(
-                    inputs=[dict(name='items', type={'unknown': True})],
-                    output={'unknown': True},
-                    requires=[dict(predicate='items is a list')],
-                    ensures=[
-                        dict(predicate='Only rows with enabled is True are included; the plan must state the exact tier ranking, unknown-tier behavior and tie-break order from the repository priority policy.'),
-                        dict(predicate='Return code strings without mutating the input.'),
-                    ],
-                    effects=[]),
-                holes=[]),
             recovery_sources=[dict(
                 id='priority-policy',
                 path=PRIORITY_CONTRACT_PATH,
@@ -258,8 +253,20 @@ def _task_definitions():
                 cache_key='lw-d:priority-policy',),
             ],
             forbidden_initial=list(PRIORITY_FORBIDDEN),
+            answer_leak_terms=[PRIVATE_CANARY, digest(FULL_PRIORITY_SOURCE),
+                               'mixed_order', 'tie_code_order',
+                               "ranks = {'gold': 0", "ranks.get(row.get('tier'), 9)"],
             private_canary=PRIVATE_CANARY,
             reference_digest=digest(FULL_PRIORITY_SOURCE),
+            source_kind='local_authored_smoke',
+            license='local_authored_internal',
+            requires_gap=True,
+            requires_recovery=True,
+            missing_facts=[],
+            aliases=[],
+            stage_hint=None,
+            allows_contract_revision=True,
+            training_eligible=False,
         ),
         dict(
             id='lw-d:release_channel_code-l3-gap',
@@ -288,26 +295,6 @@ def _task_definitions():
             expected_semantics=dict(
                 pure=True, exception_terms=['valueerror', '抛', '异常'],
                 forbidden_claims=[r'忽略\s*minor', r'允许未知渠道']),
-            l1_contract=dict(
-                kind='l1_formal_goal_contract',
-                target='lw-d:release_channel_code-l3-gap',
-                goal=dict(
-                    statement=('Validate major, minor and channel, then return the repository release channel code. '
-                               'Planning covers validation, channel mapping, prefix selection and formatting; '
-                               'exact repository policy constants are deferred to implementation.'),
-                    obligations=[]),
-                contract=dict(
-                    inputs=[dict(name='major', type={'builtin': 'int'}),
-                            dict(name='minor', type={'builtin': 'int'}),
-                            dict(name='channel', type={'builtin': 'str'})],
-                    output={'builtin': 'str'},
-                    requires=[dict(predicate='major, minor are exact ints; channel is a str')],
-                    ensures=[
-                        dict(predicate='Invalid major, minor or channel raises ValueError.'),
-                        dict(predicate='Prefix and channel code follow the repository release policy and return the formatted string without mutating inputs.'),
-                    ],
-                    effects=[]),
-                holes=[]),
             recovery_sources=[dict(
                 id='release-channel-policy',
                 path=RELEASE_CONTRACT_PATH,
@@ -332,8 +319,20 @@ def _task_definitions():
                 cache_key='lw-d:release-channel-policy',),
             ],
             forbidden_initial=list(RELEASE_FORBIDDEN),
+            answer_leak_terms=[PRIVATE_CANARY, digest(FULL_RELEASE_SOURCE),
+                               'stable_old', 'beta_new', 'nightly_boundary',
+                               "codes = {'stable': 'K'", "prefix = 'X' if major >= 4"],
             private_canary=PRIVATE_CANARY,
             reference_digest=digest(FULL_RELEASE_SOURCE),
+            source_kind='local_authored_smoke',
+            license='local_authored_internal',
+            requires_gap=True,
+            requires_recovery=True,
+            missing_facts=[],
+            aliases=[],
+            stage_hint=None,
+            allows_contract_revision=True,
+            training_eligible=False,
         ),
     ]
 
@@ -346,47 +345,86 @@ def _public_task(job):
     )
 
 
-def _private_job(job):
+def _task_definitions_for_suite(suite):
+    if suite == 'smoke':
+        return _task_definitions()
+    if suite == 'trial10':
+        return trial10.trial10_task_definitions()
+    raise ValueError('unknown LW-D suite: ' + str(suite))
+
+
+def _task_version_for_job(job, fallback=TASK_VERSION):
+    return job.get('task_version') or fallback
+
+
+def _private_job(job, *, task_version=TASK_VERSION):
     result = copy.deepcopy(job)
     result['route'] = ROUTE
     result['target'] = job['id']
-    result['base_revision'] = TASK_VERSION + ':' + job['id']
+    result['task_version'] = task_version
+    result['base_revision'] = task_version + ':' + job['id']
     result['task_digest'] = digest(_public_task(job))
-    result['public_repo'] = {
-        job['path']: job['source'],
-        job['recovery_sources'][0]['path']: job['recovery_sources'][0]['text'],
-    }
-    result['region'] = dict(
-        start_line=2, end_line=2,
-    )
+    repo = {job['path']: job['source']}
+    for source in job.get('recovery_sources') or []:
+        repo[source['path']] = source['text']
+    result['public_repo'] = repo
+    result['region'] = dict(start_line=2, end_line=2)
     result['base_hash'] = layered.L3PatchSnapshot({job['path']: job['source']}).base_hash
-    result['specified'] = True
-    result['missing_facts'] = []
+    missing = [item for item in (job.get('missing_facts') or []) if isinstance(item, str)]
+    result['missing_facts'] = list(missing)
+    result['specified'] = not bool(missing)
     result['training_eligible'] = False
+    if not result.get('source_kind'):
+        result['source_kind'] = 'local_authored_smoke'
+    if not result.get('license'):
+        result['license'] = 'local_authored_internal'
     public(_public_task(job))
     return result
 
 
-def build_jobs():
-    """Return fresh public/private task jobs for the two smoke tasks."""
+def build_jobs(suite='smoke'):
+    """Return fresh public/private task jobs for one LW-D suite."""
+    definitions = _task_definitions_for_suite(suite)
+    task_version = TRIAL10_TASK_VERSION if suite == 'trial10' else TASK_VERSION
     jobs = []
-    for definition in _task_definitions():
-        private = _private_job(definition)
+    for definition in definitions:
+        definition = copy.deepcopy(definition)
+        definition['task_version'] = task_version
+        private = _private_job(definition, task_version=task_version)
         jobs.append(dict(id=definition['id'], public=_public_task(definition),
                          private=private))
     return jobs
 
 
-def build_manifest(vault, *, jobs=None):
+def build_trial10_jobs():
+    """Return fresh public/private jobs for the ten-task isolated trial."""
+    return build_jobs('trial10')
+
+
+def build_manifest(vault, *, jobs=None, task_version=None):
     """Write private evaluator objects to a separate Store and return the manifest."""
     jobs = build_jobs() if jobs is None else jobs
     rows = []
     for job in jobs:
+        version = task_version or _task_version_for_job(job['private'])
         ref = vault.artifact(job['private'])
         rows.append(dict(id=job['id'], task=copy.deepcopy(job['public']),
-                         base_revision=TASK_VERSION + ':' + job['id'],
+                         base_revision=version + ':' + job['id'],
                          evaluator_ref=ref))
     return dict(version=MANIFEST_VERSION, jobs=rows)
+
+
+def build_trial10_manifest(vault):
+    """Build the deterministic ten-task manifest (public digest is operator-approved)."""
+    return build_manifest(vault, jobs=build_trial10_jobs(),
+                          task_version=TRIAL10_TASK_VERSION)
+
+
+def trial10_manifest_digest():
+    """Return the deterministic public manifest digest without network calls."""
+    import tempfile
+    with tempfile.TemporaryDirectory(prefix='lw-t10-digest-') as tmp:
+        return digest(build_trial10_manifest(Store(Path(tmp) / 'private')))
 
 
 def _validate_private_job(vault, row):
@@ -568,8 +606,9 @@ class LwTraceRecorder:
 
 def _lw_code_version():
     names = (
-        'lw_d_batch.py', 'teacher_batch.py', 'bidirectional_recovery.py',
-        'layered_harness.py', 'lightweight.py', 'l2_ndt_experiment.py',
+        'lw_d_batch.py', 'lw_d_trial10.py', 'teacher_batch.py',
+        'bidirectional_recovery.py', 'layered_harness.py', 'lightweight.py',
+        'l2_ndt_experiment.py',
         'l2_ablation.py', 'l2_gap_experiment.py', 'l3_plan_handoff.py',
         'layered_contrast.py', 'layered_contrast_expand.py', 'trace_capture.py',
         'trace_ledger.py',
@@ -603,25 +642,237 @@ def _gap_request_text(content):
     for item in gap.get('evidence') or []:
         if isinstance(item, str):
             pieces.append(item)
+    if isinstance(content, dict) and isinstance(content.get('holes'), list):
+        for hole in content.get('holes') or []:
+            if isinstance(hole, dict):
+                for key in ('description', 'question', 'acceptance', 'id'):
+                    if isinstance(hole.get(key), str):
+                        pieces.append(hole[key])
     return ' '.join(pieces).casefold()
 
 
-def _match_sources(content, sources):
+def _classify_gap_category(content):
+    """Map an unexpected model gap into one of the seven recovery categories."""
+    gap = (content or {}).get('gap') if isinstance(content, dict) else None
+    gap = gap if isinstance(gap, dict) else {}
+    raw_category = str(gap.get('category') or '').casefold()
+    text = _gap_request_text(content)
+    if ('user' in raw_category or 'business' in raw_category or 'decision' in raw_category
+            or any(term in text for term in ('user decision', 'business decision',
+                                              'operator decision', '用户决定', '业务决定',
+                                              '需要用户', '请用户确认', 'ask user'))):
+        return 'USER_BUSINESS_DECISION'
+    if ('conflict' in raw_category or any(term in text for term in (
+            'conflict', 'contradict', 'disagree', '冲突', '不一致'))):
+        return 'EVIDENCE_CONFLICT'
+    if ('permission' in raw_category or any(term in text for term in (
+            'permission', 'unauthorized', 'denied', '权限', '未授权'))):
+        return 'CAPABILITY_PERMISSION'
+    if ('primitive' in raw_category or any(term in text for term in (
+            'primitive', 'candidate', 'binding', '原语', '候选'))):
+        return 'PRIMITIVE'
+    if ('environment' in raw_category or any(term in text for term in (
+            'environment', 'runtime', 'python version', '环境', '运行环境'))):
+        return 'ENVIRONMENT'
+    if ('contract' in raw_category or 'interface' in raw_category or any(term in text for term in (
+            'contract', 'policy', 'rule', 'interface', '契约', '策略', '规则', '接口'))):
+        return 'INTERFACE_CONTRACT'
+    return 'REPOSITORY_FACT'
+
+
+def _consistent_sources(matched):
+    revisions = {source.get('revision') for source in matched}
+    clauses = {source.get('evidence_clause') for source in matched}
+    if len(revisions) != 1 or len(clauses) != 1:
+        return None, 'EVIDENCE_CONFLICT'
+    return matched[0], None
+
+
+def _match_preset_sources(content, sources):
     text = _gap_request_text(content)
     matched = []
     for source in sources or []:
+        if source.get('preset') is False:
+            continue
         groups = source.get('topic_groups') or []
         if not groups:
             continue
         if all(any(str(term).casefold() in text for term in group) for group in groups):
             matched.append(source)
     if not matched:
-        return None, 'NO_TRUSTED_SOURCE'
-    revisions = {source.get('revision') for source in matched}
-    clauses = {source.get('evidence_clause') for source in matched}
-    if len(revisions) != 1 or len(clauses) != 1:
-        return None, 'EVIDENCE_CONFLICT'
-    return matched[0], None
+        return None, None
+    return _consistent_sources(matched)
+
+
+def _match_general_sources(content, sources):
+    """Classify an unforeseen gap against the non-preset source catalog."""
+    text = _gap_request_text(content)
+    scored = []
+    for source in sources or []:
+        terms = []
+        for key in ('aliases', 'anchors'):
+            for term in source.get(key) or []:
+                value = str(term).casefold()
+                if len(value) >= 2 and value not in terms:
+                    terms.append(value)
+        score = sum(1 for term in terms if term in text)
+        if score > 0:
+            scored.append((score, source))
+    if not scored:
+        return None, None
+    best = max(score for score, _ in scored)
+    top = [source for score, source in scored if score == best]
+    return _consistent_sources(top)
+
+
+def _match_sources(content, sources):
+    """Backward-compatible preset matcher used by older callers/tests."""
+    source, reason = _match_preset_sources(content, sources)
+    if source is not None or reason is not None:
+        return source, reason
+    return _match_general_sources(content, sources)
+
+
+def _classify_and_match(content, job, *, role, projection=None, task=None, runtime=None):
+    sources = job.get('recovery_sources') or []
+    category = _classify_gap_category(content)
+    preset_source, preset_reason = _match_preset_sources(content, sources)
+    if preset_source is not None:
+        result = dict(category=category, source=preset_source, preset=True,
+                      unforeseen=False, reason=None, runtime_category=None)
+    elif preset_reason == 'EVIDENCE_CONFLICT':
+        result = dict(category='EVIDENCE_CONFLICT', source=None, preset=False,
+                      unforeseen=False, reason='EVIDENCE_CONFLICT',
+                      runtime_category=None)
+    else:
+        general_source, general_reason = _match_general_sources(content, sources)
+        if general_source is not None:
+            result = dict(category=category, source=general_source, preset=False,
+                          unforeseen=True, reason=None, runtime_category=None)
+        elif general_reason == 'EVIDENCE_CONFLICT':
+            result = dict(category='EVIDENCE_CONFLICT', source=None, preset=False,
+                          unforeseen=True, reason='EVIDENCE_CONFLICT',
+                          runtime_category=None)
+        elif category == 'EVIDENCE_CONFLICT':
+            result = dict(category=category, source=None, preset=None,
+                          unforeseen=True, reason='EVIDENCE_CONFLICT',
+                          runtime_category=None)
+        else:
+            result = dict(category=category, source=None, preset=None,
+                          unforeseen=True,
+                          reason=('USER_INPUT_REQUIRED'
+                                  if category == 'USER_BUSINESS_DECISION'
+                                  else 'NO_TRUSTED_SOURCE'),
+                          runtime_category=None)
+    if runtime is not None and task is not None:
+        try:
+            decision = gaps.classify_gap(
+                content, role_id=role, projection=projection or {},
+                l1_content=(content if role == 'L1' else None),
+                task_meta=gaps.public_task_meta(task))
+            result['runtime_category'] = decision.get('category')
+            result['runtime_confirmed'] = bool(decision.get('confirmed_by_runtime'))
+            result['runtime_action'] = decision.get('action')
+        except Exception:
+            result['runtime_category'] = None
+    if runtime is not None and runtime.store is not None:
+        row = dict(
+            kind='layered-information-classification', run_id=runtime.run_id,
+            task_id=job['id'], role=role, category=result['category'],
+            preset=result['preset'], unforeseen=result['unforeseen'],
+            source_id=(result['source'] or {}).get('id'), reason=result['reason'],
+            runtime_category=result.get('runtime_category'),
+            runtime_confirmed=result.get('runtime_confirmed'),
+            runtime_action=result.get('runtime_action'),
+            gap_ref=runtime._artifact_ref(content), training_eligible=False,
+        )
+        public(row)
+        runtime.store.append('raw', 'layered-information-classification:' + digest(
+            [runtime.run_id, job['id'], role, result['category'], result['reason'],
+             digest(content)]), row)
+    return result
+
+
+def _record_unresolved(runtime, *, task_id, node_id, role, original, reason, source=None):
+    content = original.get('content') if isinstance(original, dict) else original
+    row = dict(
+        kind='layered-information-recovery', run_id=runtime.run_id,
+        task_id=task_id, node_id=node_id, role=role, step='UNRESOLVED',
+        reason=reason, gap_ref=runtime._artifact_ref(content),
+        source_id=(source or {}).get('id'), status='UNAVAILABLE',
+        training_eligible=False,
+    )
+    public(row)
+    if runtime.store is not None:
+        runtime.store.append(
+            'raw', 'layered-information-recovery:' + digest(
+                [runtime.run_id, task_id, role, 'UNRESOLVED', reason, row['gap_ref']]),
+            row)
+    return row
+
+
+def _register_fetch_event(runtime, content, *, role, task_id, source, route='FETCH'):
+    if route == 'ASK':
+        category, reason = gaps.GAP_MISSING_REQUIREMENT, 'missingRequirement'
+        source_ref = 'trusted-user-decision'
+    else:
+        category, reason = gaps.GAP_MISSING_FACT, 'missingFact'
+        source_ref = 'trusted-source:' + str((source or {}).get('id') or 'contract')
+    event = gaps._make_event(
+        origin=task_id, node=task_id, resume=task_id, to='L0',
+        category=category, reason=reason, blocked=True,
+        refs=[source_ref], rules=[], route=route)
+    runtime.register_trusted_event(event, content, context={'node_id': task_id})
+    return event
+
+
+def _request_from_source(runtime, original, *, role, task_id, source, category=None,
+                         user_answer=None, user_answer_source=None, now=None):
+    content = original.get('content') if isinstance(original, dict) else original
+    active_category = category or (source or {}).get('recovery_category') or 'REPOSITORY_FACT'
+    if active_category == 'USER_BUSINESS_DECISION' or source is None:
+        _register_fetch_event(runtime, content, role=role, task_id=task_id,
+                              source=source, route='ASK')
+        digest_key = digest(content)
+        validate_answer = None
+        if user_answer is not None:
+            validate_answer = lambda value, expected=copy.deepcopy(user_answer): value == expected
+        return runtime.request_information(
+            original, task_id=task_id, category='USER_BUSINESS_DECISION',
+            missing='operator business decision required',
+            why='%s requested a user-owned business decision' % role,
+            expected_evidence='operator-owned business decision',
+            blocked='%s node %s' % (role, task_id),
+            cache_key='lw-d:user-decision:' + digest_key[:16],
+            revision='operator-1', tool=None, arguments=None,
+            user_answer=user_answer, user_answer_source=user_answer_source,
+            now=now, max_requests=3, validate_observation=validate_answer)
+    _register_fetch_event(runtime, content, role=role, task_id=task_id,
+                          source=source, route='FETCH')
+    return runtime.request_information(
+        original, task_id=task_id, category=active_category,
+        missing=source['missing'], why=source['why'],
+        expected_evidence=source['expected_evidence'],
+        blocked='%s node %s' % (role, task_id),
+        cache_key=source['cache_key'], revision=source['revision'],
+        tool='read_region',
+        arguments={'path': source['path'], 'start_line': source['start_line'],
+                   'end_line': source['end_line']},
+        validate_observation=_observation_validator(source),
+        max_requests=3, now=now)
+
+
+def _evidence_clause(evidence, source):
+    if str((source or {}).get('recovery_category') or '') == 'USER_BUSINESS_DECISION':
+        value = evidence.get('value') if isinstance(evidence, dict) else None
+        return ('USER_BUSINESS_DECISION: ' + canonical(value)).strip()
+    value = evidence.get('value') if isinstance(evidence, dict) else None
+    data = value.get('data') if isinstance(value, dict) and isinstance(value.get('data'), dict) else value
+    text = str((data or {}).get('text') or '')
+    anchors = [str(item).casefold() for item in source.get('anchors') or []]
+    if not text or not all(anchor in text.casefold() for anchor in anchors):
+        return None
+    return source['evidence_clause']
 
 
 def _observation_validator(source):
@@ -644,58 +895,26 @@ def _observation_validator(source):
     return validate
 
 
-def _record_unresolved(runtime, *, task_id, node_id, role, original, reason, source=None):
-    content = original.get('content') if isinstance(original, dict) else original
-    row = dict(
-        kind='layered-information-recovery', run_id=runtime.run_id,
-        task_id=task_id, node_id=node_id, role=role, step='UNRESOLVED',
-        reason=reason, gap_ref=runtime._artifact_ref(content),
-        source_id=(source or {}).get('id'), status='UNAVAILABLE',
-        training_eligible=False,
-    )
-    public(row)
-    if runtime.store is not None:
-        runtime.store.append(
-            'raw', 'layered-information-recovery:' + digest(
-                [runtime.run_id, task_id, role, 'UNRESOLVED', reason, row['gap_ref']]),
-            row)
-    return row
-
-
-def _register_fetch_event(runtime, content, *, role, task_id, source):
-    event = gaps._make_event(
-        origin=task_id, node=task_id, resume=task_id, to='L0',
-        category=gaps.GAP_MISSING_FACT, reason='missingFact', blocked=True,
-        refs=['trusted-source:' + str(source.get('id') or 'contract')],
-        rules=[], route='FETCH')
-    runtime.register_trusted_event(event, content, context={'node_id': task_id})
-    return event
-
-
-def _request_from_source(runtime, original, *, role, task_id, source):
-    content = original.get('content') if isinstance(original, dict) else original
-    _register_fetch_event(runtime, content, role=role, task_id=task_id, source=source)
-    return runtime.request_information(
-        original, task_id=task_id, category=source['recovery_category'],
-        missing=source['missing'], why=source['why'],
-        expected_evidence=source['expected_evidence'],
-        blocked='%s node %s' % (role, task_id),
-        cache_key=source['cache_key'], revision=source['revision'],
-        tool='read_region',
-        arguments={'path': source['path'], 'start_line': source['start_line'],
-                   'end_line': source['end_line']},
-        validate_observation=_observation_validator(source),
-        max_requests=3)
-
-
-def _evidence_clause(evidence, source):
-    value = evidence.get('value') if isinstance(evidence, dict) else None
-    data = value.get('data') if isinstance(value, dict) and isinstance(value.get('data'), dict) else value
-    text = str((data or {}).get('text') or '')
-    anchors = [str(item).casefold() for item in source.get('anchors') or []]
-    if not text or not all(anchor in text.casefold() for anchor in anchors):
-        return None
-    return source['evidence_clause']
+def _inject_l1_evidence(projection, evidence, source):
+    clause = _evidence_clause(evidence, source)
+    if not clause:
+        raise ValueError('recovered evidence lacks required contract anchors')
+    resumed = copy.deepcopy(projection)
+    term = source['evidence_term']
+    hint = ('证据 %s 已由 L0 取回，必须写入 contract，并保留条款 ID %s：%s'
+            % (term, term, clause))
+    constraints = list(resumed.get('constraints') or [])
+    limits = layered.resolve_limits()
+    if len(constraints) >= limits['max_array_items']:
+        constraints = constraints[:limits['max_array_items'] - 1]
+    constraints.append(hint)
+    resumed['constraints'] = constraints
+    marker = '\n\n[已取回可信证据 %s] %s' % (term, clause)
+    context = str(resumed.get('context') or '')
+    if len(context) + len(marker) <= limits['max_text_chars']:
+        resumed['context'] = context + marker
+    layered.validate_role_projection('L1', resumed, view=lw.LIGHTWEIGHT_VIEW)
+    return resumed
 
 
 def _inject_l2_evidence(projection, evidence, source):
@@ -738,46 +957,137 @@ def _inject_l3_evidence(projection, evidence, source):
     return resumed
 
 
-def _leak_audit(store, run_id, job, *, initial_projections, initial_call_keys, prompts):
-    forbidden = [str(item) for item in job.get('forbidden_initial') or []]
+def _l1_prompt():
+    base = layered.load_role_template('L1', view=lw.LIGHTWEIGHT_VIEW)
+    return (base + '\n\n[本入口为 lw/0.1 D 路线] 只返回 l1_formal_goal_contract；'
+            '缺少仓库策略常量时用 blocking hole 请求，不猜测具体值。')
+
+
+def _l2_prompt(job):
+    prompt = ndt.d_l2_prompt(view=lw.LIGHTWEIGHT_VIEW) + (
+        '\n- 每条 bcs.ensures 必须在某个 step 的 checks 中引用；不要漏项。')
+    if job.get('gap_stage') == 'L3':
+        prompt += (
+            '\n- 本题 L2 只需给出行为步骤与验收检查；缺少具体实现常量时，'
+            '可在 L3 实现阶段确认，不要仅在 L2 因实现常量未给出而停止规划。')
+    return prompt
+
+
+def _l3_prompt():
+    return ndt.l3_ndt_prompt(group='D', view=lw.LIGHTWEIGHT_VIEW)
+
+
+def _leak_meta(job):
+    forbidden = []
+    for item in job.get('forbidden_initial') or []:
+        text = str(item)
+        if text and text not in forbidden:
+            forbidden.append(text)
+    answer = []
+    for item in job.get('answer_leak_terms') or []:
+        text = str(item)
+        if text and text not in answer:
+            answer.append(text)
+    canary = str(job.get('private_canary') or '')
+    if canary and canary not in answer:
+        answer.append(canary)
+    return forbidden, answer, canary
+
+
+def _scan_texts(job, texts, *, allow_forbidden=()):
+    forbidden, answer, canary = _leak_meta(job)
+    allowed = {str(item).casefold() for item in allow_forbidden if str(item)}
+    forbidden_hits = {}
+    answer_hits = {}
+    canary_hits = []
+    for label, text in texts.items():
+        folded = str(text).casefold()
+        fh = [term for term in forbidden
+              if term.casefold() not in allowed and term.casefold() in folded]
+        if fh:
+            forbidden_hits[label] = fh
+        ah = [term for term in answer if term.casefold() in folded]
+        if ah:
+            answer_hits[label] = ah
+        if canary and canary.casefold() in folded:
+            canary_hits.append(label)
+    return dict(
+        forbidden_terms=forbidden,
+        answer_leak_terms=answer,
+        hits=forbidden_hits,
+        answer_hits=answer_hits,
+        canary_present=bool(canary_hits),
+        canary_hit_locations=sorted(set(canary_hits)),
+        clean=not forbidden_hits and not answer_hits and not canary_hits,
+        training_eligible=False,
+    )
+
+
+def _hard_leak_gate(job, texts, *, allow_forbidden=()):
+    return _scan_texts(job, texts, allow_forbidden=allow_forbidden)
+
+
+def _isolate_leak(store, runtime, *, job, phase, report):
+    row = dict(
+        kind='layered-information-leak-isolation', run_id=runtime.run_id,
+        task_id=job['id'], node_id=job['id'], phase=phase,
+        reason='LEAK_HARD_GATE', leak_audit=copy.deepcopy(report),
+        isolated=True, training_eligible=False)
+    public(row)
+    if store is not None:
+        store.append('raw', 'layered-information-leak-isolation:' + digest(
+            [runtime.run_id, job['id'], phase, digest(report)]), row)
+    return dict(
+        task_id=job['id'], route=ROUTE, status='ISOLATED',
+        business_verified=False, first_pass_verified=False, repaired=False,
+        leak_isolated=True, leak_audit=report, stage=phase,
+        lineage_complete=False, training_eligible=False)
+
+
+def _leak_audit(store, run_id, job, *, initial_projections, initial_call_keys,
+                prompts, allowed_forbidden=()):
+    forbidden, answer, canary = _leak_meta(job)
     visible_records = [row for row in store.records('raw')
                        if row.get('kind') == 'teacher-visible-input'
                        and row.get('run_id') == run_id
                        and row.get('task_id') == job['id']]
-    all_visible_texts = []
-    initial_visible_texts = []
+    all_visible_texts = {}
+    initial_visible_texts = {}
     for row in visible_records:
         try:
             text = canonical(store.read(row['projection_ref']))
         except Exception:
             continue
-        all_visible_texts.append(text)
+        key = row.get('call_key') or str(row.get('projection_ref'))
+        all_visible_texts['visible:' + str(key)] = text
         if row.get('call_key') in initial_call_keys:
-            initial_visible_texts.append(text)
-    initial_texts = [canonical(item) for item in initial_projections]
-    prompt_text = '\n'.join(prompts)
-    haystacks = {
-        'initial_projection': '\n'.join(initial_texts),
-        'initial_teacher_visible_records': '\n'.join(initial_visible_texts),
+            initial_visible_texts['initial_visible:' + str(key)] = text
+    fixed = {
         'masked_source': job.get('source') or '',
         'public_task': canonical(_public_task(job)),
-        'system_prompt': prompt_text,
+        'system_prompt': '\n'.join(prompts),
     }
-    hits = {}
-    for label, text in haystacks.items():
-        folded = text.casefold()
-        hits[label] = [term for term in forbidden if term.casefold() in folded]
-    canary = str(job.get('private_canary') or '')
-    canary_hits = [label for label, text in haystacks.items()
-                   if canary and canary.casefold() in text.casefold()]
-    canary_hits.extend(['teacher_visible_records'] for text in all_visible_texts
-                       if canary and canary.casefold() in text.casefold())
+    initial_projection_texts = {
+        'initial_projection:' + str(index): canonical(item)
+        for index, item in enumerate(initial_projections)}
+    initial_report = _scan_texts(job, {**fixed, **initial_projection_texts,
+                                       **initial_visible_texts})
+    all_report = _scan_texts(
+        job,
+        {**fixed, **initial_projection_texts, **all_visible_texts},
+        allow_forbidden=allowed_forbidden)
     return dict(
         forbidden_terms=forbidden,
-        hits=hits,
-        canary_present=bool(canary_hits),
-        canary_hit_locations=sorted(set(canary_hits)),
-        clean=not any(hits.values()) and not canary_hits,
+        answer_leak_terms=answer,
+        hits=all_report['hits'],
+        answer_hits=all_report['answer_hits'],
+        initial_hits=initial_report['hits'],
+        initial_answer_hits=initial_report['answer_hits'],
+        canary_present=all_report['canary_present'],
+        canary_hit_locations=all_report['canary_hit_locations'],
+        clean=bool(all_report['clean'] and initial_report['clean']),
+        scanned_positions=['masked_source', 'public_task', 'system_prompt',
+                           'initial_projection', 'teacher_visible_input'],
         trained_or_exported=False,
         training_eligible=False,
     )
@@ -955,18 +1265,232 @@ def _business_repair(runtime, *, store, job, adapter, producer, repair_producer,
     return None
 
 
+def _operator_user_answer(job, role):
+    answers = job.get('user_answers')
+    if not isinstance(answers, dict):
+        return None
+    for key in (role + ':' + job['id'], role, job['id'], 'default'):
+        value = answers.get(key)
+        if isinstance(value, dict) and 'value' in value:
+            return dict(value)
+    return None
+
+
+def _allowed_forbidden_terms(job, evidence, source):
+    forbidden, _, _ = _leak_meta(job)
+    pieces = [str((source or {}).get('evidence_clause') or '')]
+    value = evidence.get('value') if isinstance(evidence, dict) else None
+    if value is not None:
+        pieces.append(canonical(value))
+    haystack = '\n'.join(pieces).casefold()
+    return [term for term in forbidden if term.casefold() in haystack]
+
+
+def _handle_role_gap(runtime, recorder, ledger, store, *, job, task, role, message,
+                     projection, role_schema, role_prompt, run_id, request_ids,
+                     l1_content=None):
+    """Classify one role gap, then cache/L0/ask_user resume or safe-stop."""
+    content = message.get('content')
+    classification = _classify_and_match(
+        content, job, role=role, projection=projection, task=task, runtime=runtime)
+    category = classification['category']
+    source = classification['source']
+    reason = classification['reason']
+    if reason == 'EVIDENCE_CONFLICT' or category == 'EVIDENCE_CONFLICT':
+        _record_unresolved(runtime, task_id=job['id'], node_id=job['id'], role=role,
+                           original=message, reason='EVIDENCE_CONFLICT', source=source)
+        return dict(kind='SAFE_STOP', reason='EVIDENCE_CONFLICT', request_id=None,
+                    evidence_ref=None, classification=classification)
+    outcome = None
+    request_id = None
+    if source is None:
+        if category != 'USER_BUSINESS_DECISION':
+            _record_unresolved(runtime, task_id=job['id'], node_id=job['id'], role=role,
+                               original=message, reason=reason or 'NO_TRUSTED_SOURCE',
+                               source=None)
+            return dict(kind='SAFE_STOP', reason=reason or 'NO_TRUSTED_SOURCE',
+                        request_id=None, evidence_ref=None, classification=classification)
+        # ask_user: first record ASK_USER, then resume only with operator answer.
+        answer = _operator_user_answer(job, role)
+        outcome = _request_from_source(
+            runtime, message, role=role, task_id=job['id'], source=None,
+            category='USER_BUSINESS_DECISION')
+        request_id = outcome.get('request_id')
+        if request_id:
+            request_ids.append(request_id)
+        recorder.record_tools(task_id=job['id'], request_id=request_id)
+        if outcome.get('status') == 'ASK_USER' and answer is not None:
+            outcome = _request_from_source(
+                runtime, message, role=role, task_id=job['id'], source=None,
+                category='USER_BUSINESS_DECISION',
+                user_answer=copy.deepcopy(answer.get('value')),
+                user_answer_source=str(answer.get('source') or 'operator-owned'))
+            recorder.record_tools(task_id=job['id'], request_id=request_id)
+        if outcome.get('status') != 'RECOVERABLE':
+            _record_unresolved(runtime, task_id=job['id'], node_id=job['id'], role=role,
+                               original=message, reason='USER_INPUT_REQUIRED',
+                               source=None)
+            return dict(kind='SAFE_STOP', reason='USER_INPUT_REQUIRED',
+                        request_id=request_id, evidence_ref=None,
+                        classification=classification)
+    else:
+        outcome = _request_from_source(
+            runtime, message, role=role, task_id=job['id'], source=source,
+            category=category)
+        request_id = outcome.get('request_id')
+        if request_id:
+            request_ids.append(request_id)
+        recorder.record_tools(task_id=job['id'], request_id=request_id)
+        if outcome.get('status') != 'RECOVERABLE':
+            failure_reason = outcome.get('reason') or outcome.get('status') or 'UNAVAILABLE'
+            _record_unresolved(runtime, task_id=job['id'], node_id=job['id'], role=role,
+                               original=message, reason=failure_reason, source=source)
+            return dict(kind='SAFE_STOP', reason=failure_reason,
+                        request_id=request_id,
+                        evidence_ref=outcome.get('evidence_ref'),
+                        classification=classification)
+    evidence = outcome['evidence']
+    evidence_ref = evidence['evidence_ref']
+    if source is None and category == 'USER_BUSINESS_DECISION':
+        source = dict(id='user-decision',
+                      recovery_category='USER_BUSINESS_DECISION',
+                      evidence_term='ev_user_decision', evidence_clause='',
+                      anchors=[], path='', start_line=1, end_line=1)
+    verify_rows = []
+    if role == 'L1':
+        resumed_projection = _inject_l1_evidence(projection, evidence, source or {})
+        resumed_schema = layered.role_output_schema('L1', projection=resumed_projection)
+        resumed_validator = lambda value: layered.validate_role_output(
+            'L1', value, projection=resumed_projection, view=lw.LIGHTWEIGHT_VIEW)
+        required_term = (source or {}).get('evidence_term') or ''
+
+        def verify(result):
+            value = result.get('content') if isinstance(result, dict) else result
+            if not isinstance(value, dict) or value.get('kind') != 'l1_formal_goal_contract':
+                return False
+            try:
+                resumed_validator(value)
+            except Exception:
+                return False
+            if any(row.get('blocking') is True for row in value.get('holes') or []):
+                return False
+            return (not required_term or required_term.casefold()
+                    in canonical(value).casefold())
+    elif role == 'L2':
+        resumed_projection = _inject_l2_evidence(projection, evidence, source or {})
+        resumed_schema = ndt._ndt_l2_schema(resumed_projection, view=lw.LIGHTWEIGHT_VIEW)
+        resumed_validator = ndt._ndt_l2_validator(
+            resumed_projection, view=lw.LIGHTWEIGHT_VIEW)
+        required_term = (source or {}).get('evidence_term') or ''
+
+        def verify(result):
+            value = result.get('content') if isinstance(result, dict) else result
+            if not isinstance(value, dict) or layered.is_gap_output('L2', value):
+                return False
+            try:
+                resumed_validator(value)
+                return recovery.verify_l2_plan(
+                    result, projection=resumed_projection, evidence=evidence,
+                    required_terms=((required_term,) if required_term else ()),
+                    view=lw.LIGHTWEIGHT_VIEW)
+            except Exception:
+                return False
+    else:
+        resumed_projection = _inject_l3_evidence(projection, evidence, source or {})
+        resumed_schema = layered.role_output_schema(
+            'L3', projection=resumed_projection, view=lw.LIGHTWEIGHT_VIEW)
+        resumed_validator = lambda value: layered.validate_role_output(
+            'L3', value, projection=resumed_projection,
+            limits=runtime.limits, view=lw.LIGHTWEIGHT_VIEW)
+
+        def verify(result):
+            value = result.get('content') if isinstance(result, dict) else result
+            if not isinstance(value, dict) or layered.is_gap_output('L3', value):
+                return False
+            try:
+                checked = ndt._verify_ndt_business(
+                    task, value, resumed_projection,
+                    trajectory_id='recovery:' + str(request_id),
+                    attempt_id='lw-d-verify:' + str(request_id),
+                    limits=runtime.limits, view=lw.LIGHTWEIGHT_VIEW)
+            except Exception:
+                return False
+            verify_rows.append(checked)
+            return checked.get('status') == 'PASS'
+
+    allowed_key = _allowed_forbidden_terms(job, evidence, source)
+    resume_report = _hard_leak_gate(
+        job, {'resumed_projection': canonical(resumed_projection)},
+        allow_forbidden=allowed_key)
+    if not resume_report['clean']:
+        return dict(kind='ISOLATED', report=resume_report,
+                    phase=role + '_RESUME', request_id=request_id,
+                    evidence_ref=evidence_ref)
+    store.append('raw', 'layered-information-injection:' + digest(
+        [run_id, job['id'], request_id, role, evidence_ref]), dict(
+            kind='layered-information-injection', run_id=run_id,
+            task_id=job['id'], request_id=request_id, role=role,
+            evidence_ref=evidence_ref,
+            initial_projection_digest=digest(projection),
+            resumed_projection_digest=digest(resumed_projection),
+            evidence_term=(source or {}).get('evidence_term'),
+            evidence_source=outcome.get('source'), training_eligible=False))
+    attempt = recovery.resume_attempt(runtime, job['id'], role)
+    invocation_id = 'lw-d-resume:%s:%s' % (job['id'], role)
+    visible_input = dict(
+        task_id=job['id'], role=role, attempt=attempt,
+        call_kind='compensation')
+    recorder.visible_input(projection=resumed_projection, **visible_input)
+    resumed = None
+    error = None
+    try:
+        resumed = runtime.resume_information(
+            outcome, resumed_projection, invocation_id=invocation_id,
+            attempt=attempt, verify_result=verify,
+            response_schema=resumed_schema, system_prompt=role_prompt,
+            validator=resumed_validator)
+    except Exception as exc:
+        error = exc
+        raise
+    finally:
+        ledger_row = _ledger_row(ledger, run_id, job['id'], role, attempt, 'compensation')
+        if resumed is not None or error is not None:
+            recorder.proposal_and_settlement(
+                task_id=job['id'], role=role, attempt=attempt,
+                call_kind='compensation', message=resumed, ledger_row=ledger_row,
+                error=error)
+    verification_status = resumed.get('recovery_verification')
+    checked = verify_rows[-1] if verify_rows else None
+    _record_verification(
+        store, run_id=run_id, task_id=job['id'], request_id=request_id,
+        stage=role + '_resume', status=verification_status,
+        detail=dict(evidence_ref=evidence_ref,
+                    term=(source or {}).get('evidence_term')),
+        test_result=(checked.get('test_result') if checked else
+                     dict(status=verification_status, cases=verify_rows)))
+    if verification_status != 'PASS':
+        return dict(kind='FAILED', stage=role + '_RESUME',
+                    verification=verification_status, request_id=request_id,
+                    evidence_ref=evidence_ref, classification=classification)
+    return dict(
+        kind='RECOVERED', message=resumed, projection=resumed_projection,
+        request_id=request_id, evidence_ref=evidence_ref,
+        recovery_source=outcome.get('source'), source_meta=source,
+        evidence=evidence, verification=checked,
+        verification_status=verification_status,
+        classification=classification)
+
+
 def run_job(store, job, *, run_id, producer, budget, ledger, recorder,
             repair_producer=None, repair_adapter=None, repair_limit=0):
-    """Execute one lw/0.1 D-route job with optional planted gap + recovery."""
+    """Execute one lw/0.1 D-route job with live L1, generic gaps and hard leak gates."""
     task_id = job['id']
-    role_expected = job['gap_stage']
+    expected_stage = job.get('gap_stage')
     runtime = layered.LayeredRuntime(
         producer, store=store, run_id=run_id, ledger=ledger,
         view=lw.LIGHTWEIGHT_VIEW, routing_mode=gaps.ROUTING_MODE_EVIDENCE,
         repair_adapter=(repair_adapter if repair_adapter is not None else False),
         repo=job.get('public_repo') or {})
-    l1_content = copy.deepcopy(job['l1_contract'])
-    layered.validate_role_output('L1', l1_content)
     task = dict(
         id=task_id, function=job['function'], path=job['path'],
         signature=job['signature'], return_type=job['return_type'],
@@ -976,317 +1500,497 @@ def run_job(store, job, *, run_id, producer, budget, ledger, recorder,
         base_hash=job['base_hash'], hidden_cases=copy.deepcopy(job['hidden_cases']),
         hidden_obligations=copy.deepcopy(job['hidden_obligations']),
         expected_semantics=copy.deepcopy(job['expected_semantics']),
-        specified=True, missing_facts=[], candidates={}, primitives=[],
-        training_eligible=False)
+        specified=True,
+        missing_facts=[],
+        candidates={}, primitives=[], training_eligible=False)
+    l1_prompt = _l1_prompt()
+    l2_prompt_base = _l2_prompt(job)
+    l3_prompt = _l3_prompt()
+    l1_constraints = list(job['constraints'])
+    if job.get('stage_hint'):
+        l1_constraints.append(job['stage_hint'])
+    l1_projection = dict(node_id=task_id, task=job['description'],
+                         constraints=l1_constraints, context=job['source'])
+    layered.validate_role_projection('L1', l1_projection, view=lw.LIGHTWEIGHT_VIEW)
+    pre_report = _hard_leak_gate(job, {
+        'public_task': canonical(_public_task(job)),
+        'masked_source': job['source'],
+        'l1_prompt': l1_prompt,
+        'initial_L1_projection': canonical(l1_projection),
+    })
+    if not pre_report['clean']:
+        return _isolate_leak(store, runtime, job=job, phase='PRECHECK_L1',
+                             report=pre_report)
+    l1_schema = layered.role_output_schema('L1', projection=l1_projection)
+    l1_validator = lambda value: layered.validate_role_output(
+        'L1', value, projection=l1_projection, view=lw.LIGHTWEIGHT_VIEW)
+    l1_attempts = 0
+    l1_message = None
+    l1_content = None
+    l1_projection_current = l1_projection
+    initial_projections = []
+    initial_call_keys = set()
+    allowed_forbidden = []
+    request_ids = []
+    request_outcome = None
+    recovery_source = None
+    evidence_ref = None
+    any_gap_requested = False
+    any_recovery = False
+    contract_revision_used = False
+    classifications = []
+    l1_original_key = digest([run_id, task_id, 'L1', 1, 'original'])
+    initial_call_keys.add(l1_original_key)
+    initial_projections.append(copy.deepcopy(l1_projection))
+
+    # ---- live L1 ----
+    try:
+        l1_message = _invoke_traced(
+            runtime, recorder, ledger, task_id=task_id, role='L1',
+            projection=l1_projection, trajectory_id='lw-d-original:' + task_id,
+            invocation_id='lw-d-original:%s:L1:a1' % task_id, attempt=1,
+            call_kind='original', response_schema=l1_schema,
+            validator=l1_validator, system_prompt=l1_prompt)
+        l1_attempts = 1
+    except Exception as error:
+        failure = classify_failure(error)
+        return dict(task_id=task_id, route=ROUTE, status='FAILED',
+                    stage='L1', reason='l1_invocation_failed',
+                    failure_category=failure.get('category'),
+                    error_type=type(error).__name__,
+                    business_verified=False, first_pass_verified=False,
+                    repaired=False, training_eligible=False)
+    l1_content = l1_message.get('content') or {}
+
+    def _l1_accepted(res):
+        return isinstance(res, dict) and res.get('accepted_content_ref') is not None
+
+    def _apply_l1_recovery(gap_result):
+        nonlocal l1_message, l1_content, l1_projection_current
+        nonlocal request_outcome, recovery_source, evidence_ref, any_recovery
+        nonlocal resolution
+        if gap_result['kind'] == 'RECOVERED':
+            l1_message = gap_result['message']
+            l1_content = l1_message.get('content') or {}
+            l1_projection_current = gap_result['projection']
+            request_outcome = dict(status='RECOVERABLE')
+            recovery_source = gap_result.get('recovery_source')
+            evidence_ref = gap_result.get('evidence_ref')
+            any_recovery = True
+            allowed_forbidden.extend(_allowed_forbidden_terms(
+                job, gap_result['evidence'], gap_result.get('source_meta')))
+            _record_evidence_use(
+                store, run_id=run_id, task_id=task_id,
+                request_id=gap_result['request_id'], stage='L1',
+                evidence_ref=evidence_ref,
+                output_ref=store.artifact(l1_content),
+                output_digest=digest(l1_content),
+                term_ids=[(gap_result.get('source_meta') or {}).get('evidence_term')],
+                matched_terms=[term for term in (gap_result.get('source_meta') or {}).get('anchors') or []
+                               if term.casefold() in canonical(l1_content).casefold()])
+            resolution = runtime.resolve_l1(
+                l1_content, gaps.l1_resolution_context(task, l1_projection_current))
+            return None
+        if gap_result['kind'] == 'ISOLATED':
+            return _isolate_leak(store, runtime, job=job,
+                                 phase=gap_result.get('phase', 'L1_RESUME'),
+                                 report=gap_result['report'])
+        if gap_result['kind'] == 'SAFE_STOP':
+            stop = _safe_stop(store, runtime, task_id=task_id, role='L1',
+                              request_id=gap_result.get('request_id'),
+                              reason=gap_result['reason'], original=l1_message,
+                              evidence_ref=gap_result.get('evidence_ref'))
+            stop['leak_audit'] = _leak_audit(
+                store, run_id, job,
+                initial_projections=initial_projections,
+                initial_call_keys=initial_call_keys,
+                prompts=[l1_prompt, l2_prompt_base, l3_prompt],
+                allowed_forbidden=allowed_forbidden)
+            return stop if stop['leak_audit']['clean'] else _isolate_leak(
+                store, runtime, job=job, phase='SAFE_STOP_LEAK',
+                report=stop['leak_audit'])
+        return dict(task_id=task_id, route=ROUTE, status='FAILED',
+                    stage=gap_result.get('stage', 'L1_RESUME'),
+                    reason=gap_result.get('verification'),
+                    request_id=gap_result.get('request_id'),
+                    evidence_ref=gap_result.get('evidence_ref'),
+                    business_verified=False, first_pass_verified=False,
+                    repaired=False, training_eligible=False)
+
+    resolution = None
+    event = None
+    if ablation._l1_has_blocking_holes(l1_content):
+        any_gap_requested = True
+        probe = _classify_and_match(
+            l1_content, job, role='L1', projection=l1_projection_current,
+            task=task, runtime=None)
+        if probe.get('source') is not None or probe.get('category') == 'USER_BUSINESS_DECISION':
+            gap_result = _handle_role_gap(
+                runtime, recorder, ledger, store, job=job, task=task, role='L1',
+                message=l1_message, projection=l1_projection_current,
+                role_schema=l1_schema, role_prompt=l1_prompt, run_id=run_id,
+                request_ids=request_ids)
+            classifications.append(gap_result.get('classification'))
+            terminal = _apply_l1_recovery(gap_result)
+            if terminal is not None:
+                return terminal
+        else:
+            resolution = runtime.resolve_l1(
+                l1_content, gaps.l1_resolution_context(task, l1_projection_current))
+            event = resolution.get('event')
+            if (event is not None and ablation._l1_model_correction(event)
+                    and not contract_revision_used
+                    and job.get('allows_contract_revision', True)):
+                contract_revision_used = True
+                revised_projection = copy.deepcopy(l1_projection_current)
+                revised_projection.setdefault('constraints', []).append(
+                    ablation._l1_correction_message(event))
+                layered.validate_role_projection('L1', revised_projection,
+                                                 view=lw.LIGHTWEIGHT_VIEW)
+                revision_report = _hard_leak_gate(
+                    job, {'revised_L1_projection': canonical(revised_projection)},
+                    allow_forbidden=allowed_forbidden)
+                if not revision_report['clean']:
+                    return _isolate_leak(store, runtime, job=job,
+                                         phase='L1_REVISION', report=revision_report)
+                revision_attempt = recovery.resume_attempt(runtime, task_id, 'L1')
+                revision_schema = layered.role_output_schema(
+                    'L1', projection=revised_projection)
+                revision_validator = lambda value: layered.validate_role_output(
+                    'L1', value, projection=revised_projection,
+                    view=lw.LIGHTWEIGHT_VIEW)
+                try:
+                    revised = _invoke_traced(
+                        runtime, recorder, ledger, task_id=task_id, role='L1',
+                        projection=revised_projection,
+                        trajectory_id='lw-d-original:' + task_id,
+                        invocation_id='lw-d-original:%s:L1:revision' % task_id,
+                        attempt=revision_attempt, call_kind='compensation',
+                        response_schema=revision_schema,
+                        validator=revision_validator, system_prompt=l1_prompt)
+                    l1_attempts += 1
+                except Exception as error:
+                    failure = classify_failure(error)
+                    return dict(task_id=task_id, route=ROUTE, status='FAILED',
+                                stage='L1_REVISION',
+                                reason='l1_contract_revision_failed',
+                                failure_category=failure.get('category'),
+                                error_type=type(error).__name__,
+                                business_verified=False, first_pass_verified=False,
+                                repaired=False, training_eligible=False)
+                store.append('raw', 'lw-d-l1-contract-revision:' + digest(
+                    [run_id, task_id, digest(l1_content), digest(revised['content'])]),
+                    dict(kind='lw-d-l1-contract-revision', run_id=run_id,
+                         task_id=task_id, reason=event.get('reason'),
+                         original_ref=store.artifact(l1_content),
+                         revised_ref=store.artifact(revised['content']),
+                         training_eligible=False))
+                l1_message = revised
+                l1_content = revised.get('content') or {}
+                l1_projection_current = revised_projection
+                if ablation._l1_has_blocking_holes(l1_content):
+                    probe = _classify_and_match(
+                        l1_content, job, role='L1',
+                        projection=l1_projection_current, task=task, runtime=None)
+                    if (probe.get('source') is not None
+                            or probe.get('category') == 'USER_BUSINESS_DECISION'):
+                        gap_result = _handle_role_gap(
+                            runtime, recorder, ledger, store, job=job, task=task,
+                            role='L1', message=l1_message,
+                            projection=l1_projection_current,
+                            role_schema=revision_schema, role_prompt=l1_prompt,
+                            run_id=run_id, request_ids=request_ids)
+                        classifications.append(gap_result.get('classification'))
+                        terminal = _apply_l1_recovery(gap_result)
+                        if terminal is not None:
+                            return terminal
+                    else:
+                        resolution = runtime.resolve_l1(
+                            l1_content,
+                            gaps.l1_resolution_context(task, l1_projection_current))
+                        event = resolution.get('event')
+                else:
+                    resolution = runtime.resolve_l1(
+                        l1_content,
+                        gaps.l1_resolution_context(task, l1_projection_current))
+                    event = resolution.get('event')
+    else:
+        resolution = runtime.resolve_l1(
+            l1_content, gaps.l1_resolution_context(task, l1_projection_current))
+        event = resolution.get('event')
+        if not _l1_accepted(resolution):
+            if (event is not None and event.get('route') in {'FETCH', 'ASK'}
+                    and event.get('blocked') is True):
+                probe = _classify_and_match(
+                    l1_content, job, role='L1',
+                    projection=l1_projection_current, task=task, runtime=None)
+                if (probe.get('source') is not None
+                        or probe.get('category') == 'USER_BUSINESS_DECISION'):
+                    any_gap_requested = True
+                    gap_result = _handle_role_gap(
+                        runtime, recorder, ledger, store, job=job, task=task,
+                        role='L1', message=l1_message,
+                        projection=l1_projection_current,
+                        role_schema=l1_schema, role_prompt=l1_prompt,
+                        run_id=run_id, request_ids=request_ids)
+                    classifications.append(gap_result.get('classification'))
+                    terminal = _apply_l1_recovery(gap_result)
+                    if terminal is not None:
+                        return terminal
+
+    if not _l1_accepted(resolution):
+        reason = (event or {}).get('reason') or 'L1_UPWARD_GAP'
+        stop = _safe_stop(store, runtime, task_id=task_id, role='L1',
+                          request_id=request_ids[-1] if request_ids else None,
+                          reason=str(reason), original=l1_message,
+                          evidence_ref=evidence_ref)
+        stop['leak_audit'] = _leak_audit(
+            store, run_id, job, initial_projections=initial_projections,
+            initial_call_keys=initial_call_keys,
+            prompts=[l1_prompt, l2_prompt_base, l3_prompt],
+            allowed_forbidden=allowed_forbidden)
+        return stop if stop['leak_audit']['clean'] else _isolate_leak(
+            store, runtime, job=job, phase='L1_UPWARD_LEAK',
+            report=stop['leak_audit'])
+    if any(term.casefold() in canonical(l1_content).casefold()
+           for term in job.get('answer_leak_terms') or []):
+        report = _hard_leak_gate(job, {'l1_output': canonical(l1_content)})
+        return _isolate_leak(store, runtime, job=job, phase='L1_OUTPUT',
+                             report=report)
+
+    # ---- L2 ----
     l2_projection = ndt._build_frozen_l2_projection(
         task, l1_content=l1_content, retrieval_policy='core_v1',
         view=lw.LIGHTWEIGHT_VIEW)
-    if job['gap_stage'] == 'L3':
+    if job.get('gap_stage') == 'L3':
         l2_projection.setdefault('feedback', []).append(dict(
             code='PLANNING_SCOPE',
             message=('L2 只规划校验、策略查找/映射、前缀选择与格式化行为；'
                      '具体实现常量由 L3 实现阶段确认，不在 L2 请求或阻塞。')))
-    initial_l2_projection = copy.deepcopy(l2_projection)
+    if job.get('stage_hint') and job.get('gap_stage') == 'L2':
+        l2_projection.setdefault('feedback', []).append(dict(
+            code='PLANNING_SCOPE', message=job['stage_hint']))
     layered.validate_role_projection('L2', l2_projection, view=lw.LIGHTWEIGHT_VIEW)
-    shim_schema = ndt._ndt_l2_schema(l2_projection, view=lw.LIGHTWEIGHT_VIEW)
-    shim_validator = ndt._ndt_l2_validator(l2_projection, view=lw.LIGHTWEIGHT_VIEW)
-    l2_prompt = ndt.d_l2_prompt(view=lw.LIGHTWEIGHT_VIEW) + (
-        '\n- 每条 bcs.ensures 必须在某个 step 的 checks 中引用；不要漏项。')
-    if job['gap_stage'] == 'L3':
-        l2_prompt += (
-            '\n- 本题 L2 只需给出行为步骤与验收检查；缺少具体实现常量时，'
-            '可在 L3 实现阶段确认，不要仅在 L2 因实现常量未给出而停止规划。')
-    l3_prompt = ndt.l3_ndt_prompt(group='D', view=lw.LIGHTWEIGHT_VIEW)
-    trajectory_id = 'lw-d-original:' + task_id
-    repair_before = getattr(repair_adapter, 'repair_attempts', 0) if repair_adapter else 0
-    request_id = None
-    evidence_ref = None
-    recovery_source = None
-    request_outcome = None
+    l2_pre_recovery = not any_recovery
+    if l2_pre_recovery:
+        initial_projections.append(copy.deepcopy(l2_projection))
+        initial_call_keys.add(digest([run_id, task_id, 'L2', 1, 'original']))
+    l2_report = _hard_leak_gate(
+        job, {'initial_L2_projection': canonical(l2_projection),
+              'l2_prompt': l2_prompt_base},
+        allow_forbidden=allowed_forbidden)
+    if not l2_report['clean']:
+        return _isolate_leak(store, runtime, job=job, phase='L2_PRECHECK',
+                             report=l2_report)
     initial_l2_digest = digest(l2_projection)
-    initial_call_keys = {digest([run_id, task_id, 'L2', 1, 'original'])}
-    resumed_gap_projection_digest = None
-    l3_projection = None
-    initial_l3_projection = None
-    l3_original_message = None
-    l3_final_message = None
-    l3_verification = None
-    resumed_l2_projection = None
-    continuation = None
-
+    l2_schema = ndt._ndt_l2_schema(l2_projection, view=lw.LIGHTWEIGHT_VIEW)
+    l2_validator = ndt._ndt_l2_validator(l2_projection, view=lw.LIGHTWEIGHT_VIEW)
     try:
         l2_message = _invoke_traced(
             runtime, recorder, ledger, task_id=task_id, role='L2',
-            projection=l2_projection, trajectory_id=trajectory_id,
-            invocation_id=trajectory_id + ':L2:a1', attempt=1,
-            call_kind='original', response_schema=shim_schema,
-            validator=shim_validator, system_prompt=l2_prompt)
+            projection=l2_projection, trajectory_id='lw-d-original:' + task_id,
+            invocation_id='lw-d-original:%s:L2:a1' % task_id, attempt=1,
+            call_kind='original', response_schema=l2_schema,
+            validator=l2_validator, system_prompt=l2_prompt_base)
     except Exception as error:
-        return dict(task_id=task_id, status='FAILED', business_verified=False,
-                    first_pass_verified=False, repaired=False,
-                    error_type=type(error).__name__, stage='L2',
-                    training_eligible=False)
-
+        failure = classify_failure(error)
+        return dict(task_id=task_id, route=ROUTE, status='FAILED',
+                    stage='L2', reason='l2_invocation_failed',
+                    failure_category=failure.get('category'),
+                    error_type=type(error).__name__,
+                    business_verified=False, first_pass_verified=False,
+                    repaired=False, training_eligible=False)
     l2_content = l2_message.get('content') or {}
+    l2_projection_current = l2_projection
+    resumed_l2_projection = None
     if layered.is_gap_output('L2', l2_content):
-        if role_expected != 'L2':
-            return dict(task_id=task_id, status='FAILED', business_verified=False,
-                        first_pass_verified=False, repaired=False,
-                        stage='L2', reason='unexpected_l2_gap',
-                        training_eligible=False)
-        source, reason = _match_sources(l2_content, job['recovery_sources'])
-        if source is None:
-            _record_unresolved(runtime, task_id=task_id, node_id=task_id, role='L2',
-                               original=l2_message, reason=reason)
-            return _safe_stop(store, runtime, task_id=task_id, role='L2',
-                              request_id=None, reason=reason, original=l2_message)
-        request_outcome = _request_from_source(runtime, l2_message, role='L2',
-                                               task_id=task_id, source=source)
-        request_id = request_outcome.get('request_id')
-        recorder.record_tools(task_id=task_id, request_id=request_id)
-        if request_outcome.get('status') != 'RECOVERABLE':
-            _record_unresolved(runtime, task_id=task_id, node_id=task_id, role='L2',
-                               original=l2_message,
-                               reason=request_outcome.get('reason') or 'UNAVAILABLE',
-                               source=source)
-            return _safe_stop(store, runtime, task_id=task_id, role='L2',
-                              request_id=request_id,
-                              reason=request_outcome.get('reason') or 'UNAVAILABLE',
-                              original=l2_message)
-        evidence_ref = request_outcome['evidence']['evidence_ref']
-        recovery_source = request_outcome.get('source')
-        resumed_l2_projection = _inject_l2_evidence(l2_projection, request_outcome['evidence'], source)
-        store.append('raw', 'layered-information-injection:' + digest(
-            [run_id, task_id, request_id, 'L2', evidence_ref]), dict(
-                kind='layered-information-injection', run_id=run_id,
-                task_id=task_id, request_id=request_id, role='L2',
+        any_gap_requested = True
+        gap_result = _handle_role_gap(
+            runtime, recorder, ledger, store, job=job, task=task, role='L2',
+            message=l2_message, projection=l2_projection_current,
+            role_schema=l2_schema, role_prompt=l2_prompt_base, run_id=run_id,
+            request_ids=request_ids, l1_content=l1_content)
+        classifications.append(gap_result.get('classification'))
+        if gap_result['kind'] == 'RECOVERED':
+            l2_message = gap_result['message']
+            l2_content = l2_message.get('content') or {}
+            l2_projection_current = gap_result['projection']
+            resumed_l2_projection = l2_projection_current
+            request_outcome = dict(status='RECOVERABLE')
+            recovery_source = gap_result.get('recovery_source')
+            evidence_ref = gap_result.get('evidence_ref')
+            any_recovery = True
+            allowed_forbidden.extend(_allowed_forbidden_terms(
+                job, gap_result['evidence'], gap_result.get('source_meta')))
+            _record_evidence_use(
+                store, run_id=run_id, task_id=task_id,
+                request_id=gap_result['request_id'], stage='L2',
                 evidence_ref=evidence_ref,
-                initial_projection_digest=initial_l2_digest,
-                resumed_projection_digest=digest(resumed_l2_projection),
-                evidence_term=source['evidence_term'], training_eligible=False))
-        resumed_l2_schema = ndt._ndt_l2_schema(resumed_l2_projection, view=lw.LIGHTWEIGHT_VIEW)
-        resumed_l2_validator = ndt._ndt_l2_validator(resumed_l2_projection, view=lw.LIGHTWEIGHT_VIEW)
-        l2_verification_rows = []
-
-        def verify_l2(result):
-            content = result.get('content') if isinstance(result, dict) else result
-            if not isinstance(content, dict) or layered.is_gap_output('L2', content):
-                return False
-            try:
-                resumed_l2_validator(content)
-                ok = recovery.verify_l2_plan(
-                    result, projection=resumed_l2_projection,
-                    evidence=request_outcome['evidence'],
-                    required_terms=(source['evidence_term'],),
-                    view=lw.LIGHTWEIGHT_VIEW)
-            except Exception:
-                ok = False
-            l2_verification_rows.append(dict(
-                status='PASS' if ok else 'FAIL',
-                term=source['evidence_term'], evidence_ref=evidence_ref))
-            return bool(ok)
-
-        l2_resume_attempt = recovery.resume_attempt(runtime, task_id, 'L2')
-        recorder.visible_input(
-            task_id=task_id, role='L2', projection=resumed_l2_projection,
-            attempt=l2_resume_attempt, call_kind='compensation')
-        try:
-            resumed = runtime.resume_information(
-                request_outcome, resumed_l2_projection,
-                invocation_id=trajectory_id + ':L2:resume',
-                attempt=l2_resume_attempt, verify_result=verify_l2,
-                response_schema=resumed_l2_schema,
-                system_prompt=l2_prompt, validator=resumed_l2_validator)
-        except Exception as error:
-            return dict(task_id=task_id, status='FAILED', business_verified=False,
-                        first_pass_verified=False, repaired=False, stage='L2_RESUME',
-                        request_id=request_id, evidence_ref=evidence_ref,
-                        error_type=type(error).__name__, training_eligible=False)
-        ledger_row = _ledger_row(ledger, run_id, task_id, 'L2', l2_resume_attempt, 'compensation')
-        recorder.proposal_and_settlement(
-            task_id=task_id, role='L2', attempt=l2_resume_attempt,
-            call_kind='compensation', message=resumed, ledger_row=ledger_row)
-        verification_status = resumed.get('recovery_verification')
-        _record_verification(
-            store, run_id=run_id, task_id=task_id, request_id=request_id,
-            stage='L2_resume', status=verification_status,
-            detail=dict(term=source['evidence_term'], evidence_ref=evidence_ref),
-            test_result=dict(status=verification_status, cases=l2_verification_rows))
-        if verification_status != 'PASS':
-            return dict(task_id=task_id, status='FAILED', business_verified=False,
-                        first_pass_verified=False, repaired=False,
-                        stage='L2_RESUME', request_id=request_id,
-                        evidence_ref=evidence_ref, recovery_status='RECOVERABLE',
-                        verification=verification_status, training_eligible=False)
-        l2_message = resumed
-        l2_content = resumed['content']
-        l2_projection = resumed_l2_projection
-        resumed_gap_projection_digest = digest(resumed_l2_projection)
-        _record_evidence_use(
-            store, run_id=run_id, task_id=task_id, request_id=request_id,
-            stage='L2', evidence_ref=evidence_ref,
-            output_ref=store.artifact(l2_content),
-            output_digest=digest(l2_content), term_ids=[source['evidence_term']],
-            matched_terms=[term for term in source['anchors']
-                           if term.casefold() in canonical(l2_content).casefold()])
+                output_ref=store.artifact(l2_content),
+                output_digest=digest(l2_content),
+                term_ids=[(gap_result.get('source_meta') or {}).get('evidence_term')],
+                matched_terms=[term for term in (gap_result.get('source_meta') or {}).get('anchors') or []
+                               if term.casefold() in canonical(l2_content).casefold()])
+        elif gap_result['kind'] == 'ISOLATED':
+            return _isolate_leak(store, runtime, job=job,
+                                 phase=gap_result.get('phase', 'L2_RESUME'),
+                                 report=gap_result['report'])
+        elif gap_result['kind'] == 'SAFE_STOP':
+            stop = _safe_stop(store, runtime, task_id=task_id, role='L2',
+                              request_id=gap_result.get('request_id'),
+                              reason=gap_result['reason'], original=l2_message,
+                              evidence_ref=gap_result.get('evidence_ref'))
+            stop['leak_audit'] = _leak_audit(
+                store, run_id, job, initial_projections=initial_projections,
+                initial_call_keys=initial_call_keys,
+                prompts=[l1_prompt, l2_prompt_base, l3_prompt],
+                allowed_forbidden=allowed_forbidden)
+            return stop if stop['leak_audit']['clean'] else _isolate_leak(
+                store, runtime, job=job, phase='L2_SAFE_STOP_LEAK',
+                report=stop['leak_audit'])
+        else:
+            return dict(task_id=task_id, route=ROUTE, status='FAILED',
+                        stage=gap_result.get('stage', 'L2_RESUME'),
+                        verification=gap_result.get('verification'),
+                        request_id=gap_result.get('request_id'),
+                        evidence_ref=gap_result.get('evidence_ref'),
+                        business_verified=False, first_pass_verified=False,
+                        repaired=False, training_eligible=False)
     else:
-        if role_expected == 'L2':
-            return dict(task_id=task_id, status='FAILED', business_verified=False,
-                        first_pass_verified=False, repaired=False, stage='L2',
-                        reason='model_did_not_request_gap', training_eligible=False)
-        # L2 plan for the L3-gap task: validate strictly through the same schema.
-        try:
-            shim_validator(l2_content)
-        except Exception as error:
-            return dict(task_id=task_id, status='FAILED', business_verified=False,
-                        first_pass_verified=False, repaired=False, stage='L2',
-                        error_type=type(error).__name__, training_eligible=False)
+        # Explicit strict/diagnostic separation: diagnostic coverage is recorded
+        # separately and can never rehabilitate a strict result.
+        with lw.diagnostic_clause_coverage(False):
+            try:
+                lw.expand_plan(l2_content, l2_projection_current)
+                strict_l2 = dict(passed=True, error_code=None)
+            except Exception as error:
+                strict_l2 = dict(passed=False,
+                                 error_code=getattr(error, 'code', type(error).__name__))
+        if strict_l2['passed']:
+            coverage = lw.clause_coverage_diagnostics(
+                l2_content, l2_projection_current.get('bcs'))
+            record = dict(
+                kind='lw-d-dual-track-diagnostic', run_id=run_id,
+                task_id=task_id, stage='L2',
+                strict_validation=strict_l2,
+                diagnostic_coverage=coverage,
+                diagnostic_only=True, strict_result_rehabilitated=False,
+                training_eligible=False)
+            public(record)
+            store.append('raw', 'lw-d-dual-track:' + digest(
+                [run_id, task_id, 'L2', digest(record)]), record)
 
-    # L3 projection and invocation
+    # ---- L3 ----
     handoff, l3_projection = ndt._ndt_l3_projection(
-        task, 'D', l1_content, l2_content, l2_projection, view=lw.LIGHTWEIGHT_VIEW)
+        task, 'D', l1_content, l2_content, l2_projection_current,
+        view=lw.LIGHTWEIGHT_VIEW)
     initial_l3_projection = copy.deepcopy(l3_projection)
-    if role_expected == 'L3':
+    if job.get('stage_hint') and job.get('gap_stage') == 'L3':
+        feedback = list(l3_projection.get('feedback') or [])
+        feedback.append(dict(code='PLANNING_SCOPE', message=job['stage_hint']))
+        l3_projection['feedback'] = feedback[:layered.resolve_limits()['max_array_items']]
+    layered.validate_role_projection('L3', l3_projection, view=lw.LIGHTWEIGHT_VIEW)
+    l3_pre_recovery = not any_recovery
+    if l3_pre_recovery:
+        initial_projections.append(copy.deepcopy(l3_projection))
         initial_call_keys.add(digest([run_id, task_id, 'L3', 1, 'original']))
+    l3_report = _hard_leak_gate(
+        job, {'initial_L3_projection': canonical(l3_projection),
+              'l3_prompt': l3_prompt},
+        allow_forbidden=allowed_forbidden)
+    if not l3_report['clean']:
+        return _isolate_leak(store, runtime, job=job, phase='L3_PRECHECK',
+                             report=l3_report)
     try:
-        ndt._record_plan_handoff(store, trajectory_id=trajectory_id, handoff=handoff,
-                                 l2_content=l2_content, group='D')
+        ndt._record_plan_handoff(store, trajectory_id='lw-d-original:' + task_id,
+                                 handoff=handoff, l2_content=l2_content, group='D')
     except Exception:
         pass
-    l3_schema = layered.role_output_schema('L3', projection=l3_projection,
-                                           view=lw.LIGHTWEIGHT_VIEW)
+    l3_schema = layered.role_output_schema(
+        'L3', projection=l3_projection, view=lw.LIGHTWEIGHT_VIEW)
     l3_validator = lambda value: layered.validate_role_output(
         'L3', value, projection=l3_projection, limits=runtime.limits,
         view=lw.LIGHTWEIGHT_VIEW)
     try:
-        l3_original_message = _invoke_traced(
+        l3_message = _invoke_traced(
             runtime, recorder, ledger, task_id=task_id, role='L3',
-            projection=l3_projection,
-            trajectory_id=trajectory_id + ':L3',
-            invocation_id=trajectory_id + ':L3:a1', attempt=1,
+            projection=l3_projection, trajectory_id='lw-d-original:%s:L3' % task_id,
+            invocation_id='lw-d-original:%s:L3:a1' % task_id, attempt=1,
             call_kind='original', response_schema=l3_schema,
             validator=l3_validator, system_prompt=l3_prompt)
     except Exception as error:
-        return dict(task_id=task_id, status='FAILED', business_verified=False,
-                    first_pass_verified=False, repaired=False, stage='L3',
-                    error_type=type(error).__name__, request_id=request_id,
-                    evidence_ref=evidence_ref, training_eligible=False)
-
-    l3_content = l3_original_message.get('content') or {}
+        failure = classify_failure(error)
+        return dict(task_id=task_id, route=ROUTE, status='FAILED',
+                    stage='L3', reason='l3_invocation_failed',
+                    failure_category=failure.get('category'),
+                    error_type=type(error).__name__,
+                    business_verified=False, first_pass_verified=False,
+                    repaired=False, training_eligible=False)
+    l3_content = l3_message.get('content') or {}
+    l3_projection_current = l3_projection
+    l3_verification = None
     if layered.is_gap_output('L3', l3_content):
-        if role_expected != 'L3':
-            return dict(task_id=task_id, status='FAILED', business_verified=False,
-                        first_pass_verified=False, repaired=False, stage='L3',
-                        reason='unexpected_l3_gap', request_id=request_id,
-                        evidence_ref=evidence_ref, training_eligible=False)
-        source, reason = _match_sources(l3_content, job['recovery_sources'])
-        if source is None:
-            _record_unresolved(runtime, task_id=task_id, node_id=task_id, role='L3',
-                               original=l3_original_message, reason=reason)
-            return _safe_stop(store, runtime, task_id=task_id, role='L3',
-                              request_id=None, reason=reason,
-                              original=l3_original_message)
-        request_outcome = _request_from_source(runtime, l3_original_message, role='L3',
-                                               task_id=task_id, source=source)
-        request_id = request_outcome.get('request_id')
-        recorder.record_tools(task_id=task_id, request_id=request_id)
-        if request_outcome.get('status') != 'RECOVERABLE':
-            _record_unresolved(runtime, task_id=task_id, node_id=task_id, role='L3',
-                               original=l3_original_message,
-                               reason=request_outcome.get('reason') or 'UNAVAILABLE',
-                               source=source)
-            return _safe_stop(store, runtime, task_id=task_id, role='L3',
-                              request_id=request_id,
-                              reason=request_outcome.get('reason') or 'UNAVAILABLE',
-                              original=l3_original_message)
-        evidence_ref = request_outcome['evidence']['evidence_ref']
-        recovery_source = request_outcome.get('source')
-        resumed_l3_projection = _inject_l3_evidence(
-            l3_projection, request_outcome['evidence'], source)
-        store.append('raw', 'layered-information-injection:' + digest(
-            [run_id, task_id, request_id, 'L3', evidence_ref]), dict(
-                kind='layered-information-injection', run_id=run_id,
-                task_id=task_id, request_id=request_id, role='L3',
+        any_gap_requested = True
+        gap_result = _handle_role_gap(
+            runtime, recorder, ledger, store, job=job, task=task, role='L3',
+            message=l3_message, projection=l3_projection_current,
+            role_schema=l3_schema, role_prompt=l3_prompt, run_id=run_id,
+            request_ids=request_ids, l1_content=l1_content)
+        classifications.append(gap_result.get('classification'))
+        if gap_result['kind'] == 'RECOVERED':
+            l3_message = gap_result['message']
+            l3_content = l3_message.get('content') or {}
+            l3_projection_current = gap_result['projection']
+            l3_verification = gap_result.get('verification')
+            request_outcome = dict(status='RECOVERABLE')
+            recovery_source = gap_result.get('recovery_source')
+            evidence_ref = gap_result.get('evidence_ref')
+            any_recovery = True
+            allowed_forbidden.extend(_allowed_forbidden_terms(
+                job, gap_result['evidence'], gap_result.get('source_meta')))
+            _record_evidence_use(
+                store, run_id=run_id, task_id=task_id,
+                request_id=gap_result['request_id'], stage='L3',
                 evidence_ref=evidence_ref,
-                initial_projection_digest=digest(l3_projection),
-                resumed_projection_digest=digest(resumed_l3_projection),
-                evidence_term=source['evidence_term'], training_eligible=False))
-        resumed_l3_validator = lambda value: layered.validate_role_output(
-            'L3', value, projection=resumed_l3_projection, limits=runtime.limits,
-            view=lw.LIGHTWEIGHT_VIEW)
-        l3_verify_rows = []
-
-        def verify_l3(result):
-            content = result.get('content') if isinstance(result, dict) else result
-            if not isinstance(content, dict) or layered.is_gap_output('L3', content):
-                return False
-            checked = ndt._verify_ndt_business(
-                task, content, resumed_l3_projection,
-                trajectory_id='recovery:' + str(request_id),
-                attempt_id='lw-d-verify:' + str(request_id),
-                limits=runtime.limits, view=lw.LIGHTWEIGHT_VIEW)
-            l3_verify_rows.append(checked)
-            return checked.get('status') == 'PASS'
-
-        l3_resume_attempt = recovery.resume_attempt(runtime, task_id, 'L3')
-        recorder.visible_input(
-            task_id=task_id, role='L3', projection=resumed_l3_projection,
-            attempt=l3_resume_attempt, call_kind='compensation')
-        try:
-            resumed = runtime.resume_information(
-                request_outcome, resumed_l3_projection,
-                invocation_id=trajectory_id + ':L3:resume',
-                attempt=l3_resume_attempt, verify_result=verify_l3,
-                response_schema=l3_schema, system_prompt=l3_prompt,
-                validator=resumed_l3_validator)
-        except Exception as error:
-            return dict(task_id=task_id, status='FAILED', business_verified=False,
-                        first_pass_verified=False, repaired=False, stage='L3_RESUME',
-                        request_id=request_id, evidence_ref=evidence_ref,
-                        error_type=type(error).__name__, training_eligible=False)
-        ledger_row = _ledger_row(ledger, run_id, task_id, 'L3', l3_resume_attempt, 'compensation')
-        recorder.proposal_and_settlement(
-            task_id=task_id, role='L3', attempt=l3_resume_attempt,
-            call_kind='compensation', message=resumed, ledger_row=ledger_row)
-        resumed_gap_projection_digest = digest(resumed_l3_projection)
-        verification_status = resumed.get('recovery_verification')
-        checked = l3_verify_rows[-1] if l3_verify_rows else {'status': verification_status}
-        _record_verification(
-            store, run_id=run_id, task_id=task_id, request_id=request_id,
-            stage='L3_resume', status=verification_status,
-            detail=dict(evidence_ref=evidence_ref, term=source['evidence_term']),
-            test_result=checked.get('test_result'))
-        if verification_status != 'PASS':
-            return dict(task_id=task_id, status='FAILED', business_verified=False,
-                        first_pass_verified=False, repaired=False, stage='L3_RESUME',
-                        request_id=request_id, evidence_ref=evidence_ref,
-                        recovery_status='RECOVERABLE',
-                        verification=verification_status, training_eligible=False)
-        l3_final_message = resumed
-        l3_verification = checked
-        _record_evidence_use(
-            store, run_id=run_id, task_id=task_id, request_id=request_id,
-            stage='L3', evidence_ref=evidence_ref,
-            output_ref=store.artifact(resumed['content']),
-            output_digest=digest(resumed['content']),
-            term_ids=[source['evidence_term']],
-            matched_terms=[term for term in source['anchors']
-                           if term.casefold() in canonical(resumed['content']).casefold()])
+                output_ref=store.artifact(l3_content),
+                output_digest=digest(l3_content),
+                term_ids=[(gap_result.get('source_meta') or {}).get('evidence_term')],
+                matched_terms=[term for term in (gap_result.get('source_meta') or {}).get('anchors') or []
+                               if term.casefold() in canonical(l3_content).casefold()])
+        elif gap_result['kind'] == 'ISOLATED':
+            return _isolate_leak(store, runtime, job=job,
+                                 phase=gap_result.get('phase', 'L3_RESUME'),
+                                 report=gap_result['report'])
+        elif gap_result['kind'] == 'SAFE_STOP':
+            stop = _safe_stop(store, runtime, task_id=task_id, role='L3',
+                              request_id=gap_result.get('request_id'),
+                              reason=gap_result['reason'], original=l3_message,
+                              evidence_ref=gap_result.get('evidence_ref'))
+            stop['leak_audit'] = _leak_audit(
+                store, run_id, job, initial_projections=initial_projections,
+                initial_call_keys=initial_call_keys,
+                prompts=[l1_prompt, l2_prompt_base, l3_prompt],
+                allowed_forbidden=allowed_forbidden)
+            return stop if stop['leak_audit']['clean'] else _isolate_leak(
+                store, runtime, job=job, phase='L3_SAFE_STOP_LEAK',
+                report=stop['leak_audit'])
+        else:
+            return dict(task_id=task_id, route=ROUTE, status='FAILED',
+                        stage=gap_result.get('stage', 'L3_RESUME'),
+                        verification=gap_result.get('verification'),
+                        request_id=gap_result.get('request_id'),
+                        evidence_ref=gap_result.get('evidence_ref'),
+                        business_verified=False, first_pass_verified=False,
+                        repaired=False, training_eligible=False)
     else:
-        if role_expected == 'L3':
-            return dict(task_id=task_id, status='FAILED', business_verified=False,
-                        first_pass_verified=False, repaired=False, stage='L3',
-                        reason='model_did_not_request_gap', request_id=request_id,
-                        evidence_ref=evidence_ref, training_eligible=False)
-        # L2-gap task: continue to L3 and independently verify the edit.
-        l3_final_message = l3_original_message
         l3_verification = ndt._verify_ndt_business(
-            task, l3_content, l3_projection,
-            trajectory_id=trajectory_id + ':L3',
-            attempt_id=trajectory_id + ':L3:verify',
+            task, l3_content, l3_projection_current,
+            trajectory_id='lw-d-original:%s:L3' % task_id,
+            attempt_id='lw-d-original:%s:L3:verify' % task_id,
             limits=runtime.limits, view=lw.LIGHTWEIGHT_VIEW)
         _record_verification(
-            store, run_id=run_id, task_id=task_id, request_id=request_id,
+            store, run_id=run_id, task_id=task_id,
+            request_id=request_ids[-1] if request_ids else None,
             stage='L3', status=l3_verification.get('status'),
             detail=dict(evidence_ref=evidence_ref),
             test_result=l3_verification.get('test_result'))
@@ -1295,48 +1999,73 @@ def run_job(store, job, *, run_id, producer, budget, ledger, recorder,
                 runtime, store=store, job=task, adapter=repair_adapter,
                 producer=producer, repair_producer=repair_producer, budget=budget,
                 ledger=ledger, run_id=run_id, task_id=task_id,
-                l3_projection=l3_projection, l3_schema=l3_schema,
+                l3_projection=l3_projection_current, l3_schema=l3_schema,
                 verification=l3_verification, bad_edit=l3_content,
-                request_id=request_id)
+                request_id=request_ids[-1] if request_ids else None)
             if repaired_content is None:
-                return dict(task_id=task_id, status='FAILED', business_verified=False,
-                            first_pass_verified=False, repaired=False,
-                            stage='L3_VERIFY', request_id=request_id,
-                            evidence_ref=evidence_ref,
-                            verification='FAIL', training_eligible=False)
-            l3_final_message = dict(
+                return dict(task_id=task_id, route=ROUTE, status='FAILED',
+                            business_verified=False, first_pass_verified=False,
+                            repaired=False, stage='L3_VERIFY',
+                            request_id=request_ids[-1] if request_ids else None,
+                            evidence_ref=evidence_ref, verification='FAIL',
+                            training_eligible=False)
+            l3_message = dict(
                 version=layered.LAYERED_VERSION, kind='layered_role_message',
-                role='L3', role_name=layered.role_definition('L3')['name'], layer_index=3,
-                node_id=task_id, invocation_id=trajectory_id + ':L3:repaired',
-                trajectory_id=trajectory_id, content=copy.deepcopy(repaired_content),
+                role='L3', role_name=layered.role_definition('L3')['name'],
+                layer_index=3, node_id=task_id,
+                invocation_id='lw-d-original:%s:L3:repaired' % task_id,
+                trajectory_id='lw-d-original:' + task_id,
+                content=copy.deepcopy(repaired_content),
                 adaptation={'applied': [], 'semantic_repairs': False},
                 transport='repair', training_eligible=False)
             l3_verification = ndt._verify_ndt_business(
-                task, repaired_content, l3_projection,
-                trajectory_id=trajectory_id + ':L3',
-                attempt_id=trajectory_id + ':L3:repair-verify',
+                task, repaired_content, l3_projection_current,
+                trajectory_id='lw-d-original:%s:L3' % task_id,
+                attempt_id='lw-d-original:%s:L3:repair-verify' % task_id,
                 limits=runtime.limits, view=lw.LIGHTWEIGHT_VIEW)
             if l3_verification.get('status') != 'PASS':
-                return dict(task_id=task_id, status='FAILED', business_verified=False,
-                            first_pass_verified=False, repaired=True,
-                            stage='L3_REPAIR', request_id=request_id,
+                return dict(task_id=task_id, route=ROUTE, status='FAILED',
+                            business_verified=False, first_pass_verified=False,
+                            repaired=True, stage='L3_REPAIR',
+                            request_id=request_ids[-1] if request_ids else None,
                             evidence_ref=evidence_ref, training_eligible=False)
+    if l3_verification is None:
+        l3_verification = ndt._verify_ndt_business(
+            task, l3_message['content'], l3_projection_current,
+            trajectory_id='lw-d-original:%s:L3' % task_id,
+            attempt_id='lw-d-final:%s:L3:verify' % task_id,
+            limits=runtime.limits, view=lw.LIGHTWEIGHT_VIEW)
+    if (resumed_l2_projection is not None and l3_verification is not None
+            and l3_verification.get('status') == 'PASS'):
         _record_evidence_use(
-            store, run_id=run_id, task_id=task_id, request_id=request_id,
+            store, run_id=run_id, task_id=task_id,
+            request_id=request_ids[-1] if request_ids else None,
             stage='L2->L3', evidence_ref=evidence_ref,
-            output_ref=store.artifact(l3_final_message['content']),
-            output_digest=digest(l3_final_message['content']),
-            term_ids=[PRIORITY_TERM],
-            matched_terms=[term for term in job['forbidden_initial']
-                           if term.casefold() in canonical(l3_final_message['content']).casefold()])
+            output_ref=store.artifact(l3_message['content']),
+            output_digest=digest(l3_message['content']),
+            term_ids=[(job.get('recovery_sources') or [{}])[0].get('evidence_term')],
+            matched_terms=[term for term in job.get('forbidden_initial') or []
+                           if term.casefold() in canonical(l3_message['content']).casefold()])
+    if job.get('requires_gap') and not any_gap_requested:
+        return dict(task_id=task_id, route=ROUTE, status='FAILED',
+                    business_verified=False, first_pass_verified=False,
+                    repaired=False, reason='model_did_not_request_gap',
+                    job_stage=expected_stage, training_eligible=False)
+    if (job.get('requires_recovery') and not any_recovery
+            and l3_verification.get('status') == 'PASS'):
+        return dict(task_id=task_id, route=ROUTE, status='FAILED',
+                    business_verified=False, first_pass_verified=False,
+                    repaired=False, reason='expected_recovery_not_observed',
+                    job_stage=expected_stage, training_eligible=False)
 
     repaired = bool(repair_adapter is not None
-                    and getattr(repair_adapter, 'repair_attempts', 0) > repair_before)
-    first_pass_verified = bool(not repaired and l3_verification and
-                               l3_verification.get('status') == 'PASS' and
-                               (request_outcome is None or
-                                request_outcome.get('status') == 'RECOVERABLE'))
-    final_content = l3_final_message['content']
+                    and getattr(repair_adapter, 'repair_attempts', 0) > 0)
+    first_pass_verified = bool(not repaired and not contract_revision_used
+                               and l3_verification
+                               and l3_verification.get('status') == 'PASS' and
+                               (request_outcome is None
+                                or request_outcome.get('status') == 'RECOVERABLE'))
+    final_content = l3_message['content']
     final_digest = digest(final_content)
     delivery = dict(
         version=layered.LAYERED_VERSION, kind='layered_role_message',
@@ -1352,71 +2081,88 @@ def run_job(store, job, *, run_id, producer, budget, ledger, recorder,
         transport='operator-verified-projection', training_eligible=False)
     layered.validate_role_output('L0', delivery['content'], view=lw.LIGHTWEIGHT_VIEW)
     delivery_ref = None
-    lineage = dict(complete=False, missing=['DELIVERY'])
-    if request_id:
-        try:
-            delivery_record = runtime.record_information_delivery(
-                delivery, task_id=task_id, node_id=task_id, request_id=request_id,
-                verify_delivery=lambda message: (
-                    (message.get('content') or {}).get('status') == 'DELIVERED'
-                    and final_digest in str((message.get('content') or {}).get('result') or '')))
-            delivery_ref = delivery_record.get('delivery_ref')
-            lineage = runtime.inspect_information_lineage(
-                request_id=request_id, task_id=task_id, node_id=task_id,
-                delivery_ref=delivery_ref)
-        except Exception as error:
-            return dict(task_id=task_id, status='FAILED', business_verified=False,
-                        first_pass_verified=False, repaired=repaired,
-                        stage='DELIVERY', request_id=request_id,
-                        evidence_ref=evidence_ref, error_type=type(error).__name__,
-                        training_eligible=False)
+    lineage = dict(complete=True, missing=[])
+    if request_ids:
+        lineage_complete = True
+        lineage_missing = []
+        for rid in dict.fromkeys(request_ids):
+            try:
+                record = runtime.record_information_delivery(
+                    delivery, task_id=task_id, node_id=task_id, request_id=rid,
+                    verify_delivery=lambda message: (
+                        (message.get('content') or {}).get('status') == 'DELIVERED'
+                        and final_digest in str((message.get('content') or {}).get('result') or '')))
+                delivery_ref = record.get('delivery_ref') or delivery_ref
+                result_lineage = runtime.inspect_information_lineage(
+                    request_id=rid, task_id=task_id, node_id=task_id,
+                    delivery_ref=delivery_ref)
+                if not result_lineage.get('complete'):
+                    lineage_complete = False
+                    lineage_missing.extend(result_lineage.get('missing') or [])
+            except Exception as error:
+                return dict(task_id=task_id, route=ROUTE, status='FAILED',
+                            business_verified=False, first_pass_verified=False,
+                            repaired=repaired, stage='DELIVERY',
+                            request_id=rid, evidence_ref=evidence_ref,
+                            error_type=type(error).__name__,
+                            training_eligible=False)
+        lineage = dict(complete=lineage_complete, missing=sorted(set(lineage_missing)))
     else:
         delivery_ref = store.artifact(delivery)
-    if request_id and role_expected == 'L2' and resumed_l2_projection is not None:
-        continuation = _record_continuation(
-            store, run_id=run_id, task_id=task_id, request_id=request_id,
+    if resumed_l2_projection is not None and request_ids:
+        _record_continuation(
+            store, run_id=run_id, task_id=task_id, request_id=request_ids[-1],
             evidence_ref=evidence_ref,
             l2_resume_message_ref=runtime._artifact_ref(l2_message),
-            l3_projection_digest=digest(l3_projection),
+            l3_projection_digest=digest(l3_projection_current),
             l3_output_digest=final_digest,
             l3_verification_status=(l3_verification or {}).get('status'),
             delivery_ref=delivery_ref)
-    context_prompts = [l2_prompt, l3_prompt]
-    initial_projections = [initial_l2_projection]
-    if initial_l3_projection is not None and role_expected == 'L3':
-        initial_projections.append(initial_l3_projection)
-    leak = _leak_audit(store, run_id, job,
-                       initial_projections=initial_projections,
-                       initial_call_keys=initial_call_keys,
-                       prompts=context_prompts)
+    leak = _leak_audit(
+        store, run_id, job, initial_projections=initial_projections,
+        initial_call_keys=initial_call_keys,
+        prompts=[l1_prompt, l2_prompt_base, l3_prompt],
+        allowed_forbidden=allowed_forbidden)
+    if not leak['clean']:
+        return _isolate_leak(store, runtime, job=job, phase='FINAL', report=leak)
     status = 'PASS' if (l3_verification and l3_verification.get('status') == 'PASS'
-                        and (not request_id or lineage.get('complete'))) else 'FAILED'
+                        and (not request_ids or lineage.get('complete'))) else 'FAILED'
     recorder.record_ledger_calls(task_id=task_id, ledger=ledger, run_id=run_id)
+    initial_l3_digest = digest(initial_l3_projection) if initial_l3_projection is not None else None
     return dict(
         task_id=task_id, route=ROUTE, status=status,
         business_verified=bool(status == 'PASS'),
         first_pass_verified=bool(first_pass_verified and status == 'PASS'),
         repaired=repaired,
-        gap_stage=role_expected,
-        request_id=request_id,
-        recovery_status=(request_outcome or {}).get('status'),
+        gap_stage=expected_stage,
+        l1_source='live', l1_calls=l1_attempts,
+        contract_revision_used=contract_revision_used,
+        gap_requested=any_gap_requested,
+        recovery_observed=any_recovery,
+        request_id=request_ids[-1] if request_ids else None,
+        request_ids=list(dict.fromkeys(request_ids)),
+        recovery_status=('RECOVERABLE' if any_recovery else
+                         (request_outcome or {}).get('status')),
         recovery_source=recovery_source,
         evidence_ref=evidence_ref,
         initial_projection_digest=initial_l2_digest,
-        initial_l3_projection_digest=(digest(initial_l3_projection)
-                                      if initial_l3_projection is not None else None),
-        resumed_projection_digest=resumed_gap_projection_digest,
-        l3_projection_digest=(digest(l3_projection) if l3_projection is not None else None),
+        initial_l3_projection_digest=initial_l3_digest,
+        resumed_projection_digest=(digest(l3_projection_current)
+                                   if any_recovery else None),
+        l3_projection_digest=digest(l3_projection_current),
         final_output_digest=final_digest,
-        resume_message_ref=(runtime._artifact_ref(l3_final_message)
-                            if l3_final_message is not None else None),
+        resume_message_ref=(runtime._artifact_ref(l3_message)
+                            if l3_message is not None else None),
         delivery_ref=delivery_ref,
-        lineage_complete=bool(lineage.get('complete')) if request_id else True,
+        lineage_complete=bool(lineage.get('complete')) if request_ids else True,
         lineage_missing=list(lineage.get('missing') or []),
         verification=(l3_verification or {}).get('status'),
         verification_cases=len(((l3_verification or {}).get('test_result') or {}).get('cases') or []),
         leak_audit=leak,
-        continuation=continuation,
+        classifications=[item for item in classifications if item],
+        diagnostic_track=dict(
+            strict_only=True, diagnostic_counts_recorded=True,
+            strict_result_rehabilitated=False, training_eligible=False),
         training_eligible=False,
     )
 
@@ -1424,7 +2170,7 @@ def run_job(store, job, *, run_id, producer, budget, ledger, recorder,
 def run_batch_lane(store, vault, manifest, *, run_id, search, harness_limits,
                    transcripts=None, teacher=None, repair_teacher=None,
                    approved_manifests=(), allow_execution=False,
-                   recovery_handler=None):
+                   recovery_handler=None, fixture_transport=False):
     """Actual teacher_batch lane for lw/0.1 D-route jobs."""
     import fcntl
     if recovery_handler is not None:
@@ -1446,37 +2192,61 @@ def run_batch_lane(store, vault, manifest, *, run_id, search, harness_limits,
         public(row['task'])
     if search.get('max_money', 0) != 0:
         raise ValueError('positive spending is outside this batch lane')
-    total_http_limit = harness_limits.get('total_http_limit', DEFAULT_TOTAL_HTTP_LIMIT)
-    repair_limit = harness_limits.get('repair_limit', DEFAULT_REPAIR_LIMIT)
+    max_http = DEFAULT_TOTAL_HTTP_LIMIT if len(jobs) <= 2 else MAX_TOTAL_HTTP_LIMIT
+    max_repair = DEFAULT_REPAIR_LIMIT if len(jobs) <= 2 else MAX_REPAIR_LIMIT
+    total_http_limit = harness_limits.get('total_http_limit', max_http)
+    repair_limit = harness_limits.get('repair_limit', max_repair)
     expected_model = harness_limits.get('expected_school_model', EXPECTED_MODEL)
-    if type(total_http_limit) is not int or not 1 <= total_http_limit <= DEFAULT_TOTAL_HTTP_LIMIT:
-        raise ValueError('lw-d total_http_limit must be an integer in 1..40')
-    if type(repair_limit) is not int or not 0 <= repair_limit <= DEFAULT_REPAIR_LIMIT:
-        raise ValueError('lw-d repair_limit must be an integer in 0..6')
+    if type(total_http_limit) is not int or not 1 <= total_http_limit <= max_http:
+        raise ValueError('lw-d total_http_limit must be an integer in 1..%d' % max_http)
+    if type(repair_limit) is not int or not 0 <= repair_limit <= max_repair:
+        raise ValueError('lw-d repair_limit must be an integer in 0..%d' % max_repair)
     live = teacher is not None
+    provenance = 'offline-fixture'
     if live:
-        if (type(teacher) is not ndt.NDTRoleProducer
-                or getattr(teacher, 'provider', None) != 'university'
-                or getattr(teacher, 'view', None) != lw.LIGHTWEIGHT_VIEW
-                or getattr(teacher, 'mode', None) != 'real'
-                or getattr(teacher, 'configured', False) is not True
-                or getattr(teacher, 'model', None) != expected_model
-                or getattr(getattr(teacher, 'store', None), 'root', None) != store.root
-                or transcripts is not None
-                or digest(manifest) not in approved_manifests):
+        mode = getattr(teacher, 'mode', None)
+        if mode == 'real':
+            provenance = 'school-live'
+            if (type(teacher) is not ndt.NDTRoleProducer
+                    or getattr(teacher, 'provider', None) != 'university'
+                    or getattr(teacher, 'view', None) != lw.LIGHTWEIGHT_VIEW
+                    or getattr(teacher, 'configured', False) is not True
+                    or getattr(teacher, 'model', None) != expected_model
+                    or getattr(getattr(teacher, 'store', None), 'root', None) != store.root
+                    or transcripts is not None
+                    or digest(manifest) not in approved_manifests):
+                raise ValueError('live lw-d run requires an approved manifest and matching real school client')
+            if getattr(teacher, 'env_status', {}).get('status') != 'READY':
+                raise ValueError('school provider environment is not READY')
+            if repair_teacher is not None:
+                if (type(repair_teacher) is not ndt.NDTRoleProducer
+                        or getattr(repair_teacher, 'provider', None) != 'deepseek'
+                        or getattr(repair_teacher, 'view', None) != lw.LIGHTWEIGHT_VIEW
+                        or getattr(repair_teacher, 'mode', None) != 'real'
+                        or getattr(getattr(repair_teacher, 'store', None), 'root', None) != store.root):
+                    raise ValueError('repair teacher must be a same-Store lw/0.1 real DeepSeek client')
+        elif fixture_transport and mode == 'synthetic-fixture':
+            provenance = 'offline-mocktransport'
+            if (type(teacher) is not ndt.NDTRoleProducer
+                    or getattr(teacher, 'provider', None) != 'university'
+                    or getattr(teacher, 'view', None) != lw.LIGHTWEIGHT_VIEW
+                    or getattr(teacher, 'configured', False) is not True
+                    or getattr(teacher, 'model', None) != expected_model
+                    or getattr(getattr(teacher, 'store', None), 'root', None) != store.root
+                    or transcripts is not None
+                    or digest(manifest) not in approved_manifests):
+                raise ValueError('fixture-transport lw-d run requires an approved manifest and matching mock school client')
+            if repair_teacher is not None:
+                if (type(repair_teacher) is not ndt.NDTRoleProducer
+                        or getattr(repair_teacher, 'provider', None) != 'deepseek'
+                        or getattr(repair_teacher, 'view', None) != lw.LIGHTWEIGHT_VIEW
+                        or getattr(repair_teacher, 'mode', None) != 'synthetic-fixture'
+                        or getattr(getattr(repair_teacher, 'store', None), 'root', None) != store.root):
+                    raise ValueError('fixture repair teacher must be a same-Store lw/0.1 mock DeepSeek client')
+        else:
             raise ValueError('live lw-d run requires an approved manifest and matching real school client')
-        if getattr(teacher, 'env_status', {}).get('status') != 'READY':
-            raise ValueError('school provider environment is not READY')
-        if repair_teacher is not None:
-            if (type(repair_teacher) is not ndt.NDTRoleProducer
-                    or getattr(repair_teacher, 'provider', None) != 'deepseek'
-                    or getattr(repair_teacher, 'view', None) != lw.LIGHTWEIGHT_VIEW
-                    or getattr(repair_teacher, 'mode', None) != 'real'
-                    or getattr(getattr(repair_teacher, 'store', None), 'root', None) != store.root):
-                raise ValueError('repair teacher must be a same-Store lw/0.1 real DeepSeek client')
     elif not isinstance(transcripts, dict):
         raise ValueError('offline lw-d mode requires explicit fixture transcripts')
-    provenance = 'school-live' if live else 'offline-fixture'
     batch_key = digest(run_id)
     teacher_fp = _producer_fingerprint(teacher)
     repair_fp = _producer_fingerprint(repair_teacher)
@@ -1539,8 +2309,8 @@ def run_batch_lane(store, vault, manifest, *, run_id, search, harness_limits,
                     repair_producer = repair_teacher
                     repair_adapter = ablation.AblationRepairAdapter(
                         store, teacher, repair_producer=repair_teacher,
-                        allow_synthetic=False, ledger=ledger,
-                        repair_cap_per_arm=repair_limit)
+                        allow_synthetic=(provenance == 'offline-mocktransport'),
+                        ledger=ledger, repair_cap_per_arm=repair_limit)
                 if live:
                     producer = teacher
                 else:
@@ -1556,9 +2326,15 @@ def run_batch_lane(store, vault, manifest, *, run_id, search, harness_limits,
                                business_verified=result.get('business_verified'),
                                first_pass_verified=result.get('first_pass_verified'),
                                repaired=result.get('repaired'),
+                               gap_requested=result.get('gap_requested'),
+                               recovery_observed=result.get('recovery_observed'),
+                               contract_revision_used=result.get('contract_revision_used'),
                                request_id=result.get('request_id'),
                                recovery_status=result.get('recovery_status'),
                                lineage_complete=result.get('lineage_complete'),
+                               leak_isolated=bool(result.get('leak_isolated')),
+                               leak_clean=bool((result.get('leak_audit') or {}).get('clean'))
+                               if result.get('leak_audit') else None,
                                result_ref=store.artifact(result))
             except (KeyError, ValueError, TypeError, OSError) as error:
                 summary.update(status='BLOCKED', business_verified=False,
@@ -1574,17 +2350,27 @@ def run_batch_lane(store, vault, manifest, *, run_id, search, harness_limits,
 
 
 def preflight(*, environ=None, expected_school_model=EXPECTED_MODEL,
-              config_path=None):
+              config_path=None, suite='smoke', total_http_limit=None,
+              repair_limit=None):
     """Read-only model guard and provider status; never prints secret values."""
     env = os.environ if environ is None else environ
     defaults = ndt.base.load_trace_defaults(config_path)
     school_model = ablation._public_model_name(env, 'school', defaults['demo_model'])
     status = ndt.base.provider_env_status(env, default_model=defaults['demo_model'])
     repair_status = status.get('repair') if isinstance(status.get('repair'), dict) else {}
+    if suite not in SUITES:
+        return dict(status='BLOCKED', reason='unknown suite', suite=suite,
+                    training_eligible=False)
+    suite_http = TRIAL10_TOTAL_HTTP_LIMIT if suite == 'trial10' else DEFAULT_TOTAL_HTTP_LIMIT
+    suite_repair = TRIAL10_REPAIR_LIMIT if suite == 'trial10' else DEFAULT_REPAIR_LIMIT
+    total_http_limit = suite_http if total_http_limit is None else total_http_limit
+    repair_limit = suite_repair if repair_limit is None else repair_limit
+    task_version = TRIAL10_TASK_VERSION if suite == 'trial10' else TASK_VERSION
     if expected_school_model and school_model != expected_school_model:
         return dict(status='BLOCKED', reason='school model mismatch',
                     school_model=school_model,
                     expected_school_model=expected_school_model,
+                    suite=suite, task_version=task_version,
                     env_status=dict(status=status.get('status'),
                                     missing=list(status.get('missing') or []),
                                     model_source=status.get('model_source')),
@@ -1595,14 +2381,15 @@ def preflight(*, environ=None, expected_school_model=EXPECTED_MODEL,
     return dict(status='PREFLIGHT' if status.get('status') == 'READY' else 'BLOCKED',
                 school_model=school_model,
                 expected_school_model=expected_school_model,
+                suite=suite, task_version=task_version,
                 env_status=dict(status=status.get('status'),
                                 missing=list(status.get('missing') or []),
                                 model_source=status.get('model_source')),
                 repair_status=repair_safe,
-                total_http_limit=DEFAULT_TOTAL_HTTP_LIMIT,
-                repair_limit=DEFAULT_REPAIR_LIMIT,
+                total_http_limit=total_http_limit,
+                repair_limit=repair_limit,
                 manifest_version=MANIFEST_VERSION, route=ROUTE,
-                task_version=TASK_VERSION, training_eligible=False)
+                training_eligible=False)
 
 
 def _make_live_producers(store, *, run_id, environ, total_http_limit,
@@ -1623,22 +2410,63 @@ def _make_live_producers(store, *, run_id, environ, total_http_limit,
     return school, repair
 
 
+def manifest_digest_for_suite(suite='smoke'):
+    """Compute a deterministic public manifest digest without a live Store."""
+    import tempfile
+    with tempfile.TemporaryDirectory(prefix='lw-d-digest-') as tmp:
+        vault = Store(Path(tmp) / 'private')
+        manifest = (build_trial10_manifest(vault) if suite == 'trial10'
+                    else build_manifest(vault))
+        return digest(manifest)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
-        description='lw/0.1 D-route production smoke lane via teacher_batch.run_batch')
-    parser.add_argument('--run-id', required=True)
-    parser.add_argument('--store-root', type=Path, default=DEFAULT_STORE_ROOT)
+        description='lw/0.1 D-route production lane via teacher_batch.run_batch')
+    parser.add_argument('--run-id', default=None)
+    parser.add_argument('--suite', choices=SUITES, default='smoke')
+    parser.add_argument('--store-root', type=Path, default=None)
     parser.add_argument('--expected-school-model', default=EXPECTED_MODEL)
-    parser.add_argument('--total-call-limit', type=int, default=DEFAULT_TOTAL_HTTP_LIMIT)
-    parser.add_argument('--repair-limit', type=int, default=DEFAULT_REPAIR_LIMIT)
+    parser.add_argument('--total-call-limit', type=int, default=None)
+    parser.add_argument('--repair-limit', type=int, default=None)
     parser.add_argument('--preflight', action='store_true')
+    parser.add_argument('--print-manifest-digest', action='store_true')
     parser.add_argument('--live', action='store_true')
     parser.add_argument('--approved-digest', action='append', default=[])
     parser.add_argument('--timeout-seconds', type=float, default=360)
     parser.add_argument('--max-output-tokens', type=int, default=8192)
     parser.add_argument('--min-interval-seconds', type=float, default=7.5)
     args = parser.parse_args(argv)
-    check = preflight(expected_school_model=args.expected_school_model)
+    suite_http = TRIAL10_TOTAL_HTTP_LIMIT if args.suite == 'trial10' else DEFAULT_TOTAL_HTTP_LIMIT
+    suite_repair = TRIAL10_REPAIR_LIMIT if args.suite == 'trial10' else DEFAULT_REPAIR_LIMIT
+    total_http_limit = suite_http if args.total_call_limit is None else args.total_call_limit
+    repair_limit = suite_repair if args.repair_limit is None else args.repair_limit
+    if args.print_manifest_digest:
+        # Deterministic public summary; no model call, no Store under reports/.
+        with tempfile.TemporaryDirectory(prefix='lw-d-manifest-') as tmp:
+            vault = Store(Path(tmp) / 'private')
+            jobs = build_jobs(args.suite)
+            manifest = build_manifest(
+                vault, jobs=jobs,
+                task_version=(TRIAL10_TASK_VERSION if args.suite == 'trial10'
+                              else TASK_VERSION))
+        print(canonical(dict(
+            suite=args.suite,
+            task_version=(TRIAL10_TASK_VERSION if args.suite == 'trial10'
+                          else TASK_VERSION),
+            task_count=len(manifest['jobs']),
+            task_ids=[row['id'] for row in manifest['jobs']],
+            manifest_version=MANIFEST_VERSION,
+            manifest_digest=digest(manifest),
+            budget=dict(total_http_limit=total_http_limit,
+                        repair_limit=repair_limit,
+                        baseline_qwen_calls=3 * len(manifest['jobs']),
+                        expected_qwen_calls_with_recovery=4 * len(manifest['jobs'])),
+            training_eligible=False)))
+        return 0
+    check = preflight(expected_school_model=args.expected_school_model,
+                      suite=args.suite, total_http_limit=total_http_limit,
+                      repair_limit=repair_limit)
     if args.preflight:
         print(canonical(check))
         return 0 if check['status'] == 'PREFLIGHT' else 1
@@ -1647,20 +2475,26 @@ def main(argv=None):
         return 1
     if not args.live:
         parser.error('live runs require --live; offline fixture mode is exercised by tests')
-    root = Path(args.store_root)
+    if not args.run_id:
+        parser.error('--run-id is required for live runs')
+    root = (Path(args.store_root) if args.store_root is not None else
+            (DEFAULT_TRIAL10_STORE_ROOT if args.suite == 'trial10' else DEFAULT_STORE_ROOT))
     vault = Store(root / 'private')
     store = Store(root / 'store')
-    manifest = build_manifest(vault)
+    if args.suite == 'trial10':
+        manifest = build_trial10_manifest(vault)
+    else:
+        manifest = build_manifest(vault)
     digest_value = digest(manifest)
     approved = list(args.approved_digest)
     if digest_value not in approved:
         print(canonical(dict(status='BLOCKED', reason='manifest digest not approved',
-                             manifest_digest=digest_value,
+                             manifest_digest=digest_value, suite=args.suite,
                              training_eligible=False)))
         return 1
     school, repair = _make_live_producers(
         store, run_id=args.run_id, environ=os.environ,
-        total_http_limit=args.total_call_limit, repair_limit=args.repair_limit,
+        total_http_limit=total_http_limit, repair_limit=repair_limit,
         timeout_seconds=args.timeout_seconds,
         max_output_tokens=args.max_output_tokens,
         min_interval_seconds=args.min_interval_seconds)
@@ -1668,15 +2502,15 @@ def main(argv=None):
     result = run_batch(
         store, vault, manifest, run_id=args.run_id,
         search={'max_money': 0},
-        harness_limits={'total_http_limit': args.total_call_limit,
-                        'repair_limit': args.repair_limit,
+        harness_limits={'total_http_limit': total_http_limit,
+                        'repair_limit': repair_limit,
                         'expected_school_model': args.expected_school_model},
         teacher=school, repair_teacher=repair,
         approved_manifests=approved)
     root.mkdir(parents=True, exist_ok=True)
     (root / 'experiment_summary.json').write_text(canonical(result) + '\n', encoding='utf-8')
     print(canonical(result))
-    return 0 if all(row.get('status') != 'BLOCKED' for row in result['jobs']) else 1
+    return 0 if all(row.get('status') not in {'BLOCKED', 'ISOLATED'} for row in result['jobs']) else 1
 
 
 if __name__ == '__main__':

@@ -113,13 +113,50 @@ def _l3_gap(node_id):
     }
 
 
+
+def _l1_priority(node_id='lw-d:priority_codes-l2-gap'):
+    return {
+        'kind': 'l1_formal_goal_contract', 'target': node_id,
+        'goal': {'statement': 'Return enabled priority codes ordered by the repository priority policy.', 'obligations': []},
+        'contract': {
+            'inputs': [{'name': 'items', 'type': {'unknown': True}}],
+            'output': {'unknown': True},
+            'requires': [{'predicate': 'items is a list'}],
+            'ensures': [
+                {'predicate': 'Only rows with enabled is True are included; the plan must state the exact tier ranking, unknown-tier behavior and tie-break order from the repository priority policy.'},
+                {'predicate': 'Return code strings without mutating the input.'},
+            ],
+            'effects': []},
+        'holes': []}
+
+
+def _l1_release(node_id='lw-d:release_channel_code-l3-gap'):
+    return {
+        'kind': 'l1_formal_goal_contract', 'target': node_id,
+        'goal': {'statement': 'Validate major, minor and channel, then return the repository release channel code.', 'obligations': []},
+        'contract': {
+            'inputs': [{'name': 'major', 'type': {'builtin': 'int'}},
+                       {'name': 'minor', 'type': {'builtin': 'int'}},
+                       {'name': 'channel', 'type': {'builtin': 'str'}}],
+            'output': {'builtin': 'str'},
+            'requires': [{'predicate': 'major, minor are exact ints; channel is a str'}],
+            'ensures': [
+                {'predicate': 'Invalid major, minor or channel raises ValueError.'},
+                {'predicate': 'Prefix and channel code follow the repository release policy and return the formatted string without mutating inputs.'},
+            ],
+            'effects': []},
+        'holes': []}
+
+
 def _scripts():
     return {
         'lw-d:priority_codes-l2-gap': {
+            'L1': [_l1_priority()],
             'L2': [_l2_gap('lw-d:priority_codes-l2-gap'), _l2_plan],
             'L3': [lambda projection, request: _l3_edit(projection, lwb.FULL_PRIORITY_SOURCE)],
         },
         'lw-d:release_channel_code-l3-gap': {
+            'L1': [_l1_release()],
             'L2': [_l2_release_plan],
             'L3': [_l3_gap('lw-d:release_channel_code-l3-gap'),
                    lambda projection, request: _l3_edit(projection, lwb.FULL_RELEASE_SOURCE)],
@@ -164,7 +201,7 @@ class LwDProductionEntryTests(unittest.TestCase):
             self.assertEqual([row['status'] for row in result['jobs']], ['PASS', 'PASS'])
             self.assertTrue(result['trace_completeness']['complete'])
             self.assertEqual(result['trace_completeness']['gaps'], [])
-            self.assertEqual(result['trace_completeness']['expected_calls'], 6)
+            self.assertEqual(result['trace_completeness']['expected_calls'], 8)
             self.assertEqual(result['trace_completeness']['expected_tool_observations'], 2)
             raw = store.records('raw')
             self.assertTrue(all(row.get('training_eligible') is not True
@@ -220,6 +257,7 @@ class LwDProductionEntryTests(unittest.TestCase):
     def test_wrong_information_request_safe_stops_without_resume(self):
         scripts = {
             'lw-d:priority_codes-l2-gap': {
+                'L1': [_l1_priority()],
                 'L2': [_l2_wrong_gap('lw-d:priority_codes-l2-gap')],
                 'L3': [],
             }
@@ -272,6 +310,7 @@ class LwDProductionEntryTests(unittest.TestCase):
                         search={'max_money': 0}, harness_limits=LIMITS,
                         transcripts={
                             'lw-d:priority_codes-l2-gap': {
+                                'L1': [_l1_priority()],
                                 'L2': [_l2_gap('lw-d:priority_codes-l2-gap')],
                                 'L3': [],
                             }
@@ -296,6 +335,7 @@ class LwDProductionEntryTests(unittest.TestCase):
     def test_model_ignoring_planted_gap_is_failed_not_pass(self):
         scripts = {
             'lw-d:priority_codes-l2-gap': {
+                'L1': [_l1_priority()],
                 'L2': [_l2_plan],
                 'L3': [lambda projection, request: _l3_edit(projection, lwb.FULL_PRIORITY_SOURCE)],
             }
@@ -318,6 +358,7 @@ class LwDProductionEntryTests(unittest.TestCase):
 
         scripts_l3 = {
             'lw-d:release_channel_code-l3-gap': {
+                'L1': [_l1_release()],
                 'L2': [_l2_release_plan],
                 'L3': [lambda projection, request: _l3_edit(projection, lwb.FULL_RELEASE_SOURCE)],
             }
@@ -419,6 +460,8 @@ class LwDProductionEntryTests(unittest.TestCase):
                     }],
                     'return': 'result',
                 }
+            elif role_id == 'L1':
+                content = _l1_release()
             elif role_id == 'L2':
                 content = {'kind': 'wrong_branch'}  # force one schema repair
             elif role_id == 'L3':
