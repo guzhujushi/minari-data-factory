@@ -1,0 +1,89 @@
+{
+  "schema_version": "df-real-repo-source-expansion-0.1",
+  "version": "df-real-repo-source-expansion-0.1",
+  "policy": {
+    "clone_allowed": false,
+    "network_calls_allowed": false,
+    "fixed_commit_required": true,
+    "user_approval_required": true,
+    "existing_verdicts_unchanged": true,
+    "llama_hard_block_unchanged": true,
+    "tqdm_compound_license_not_collapsed": true
+  },
+  "existing_pool_verdicts_expected": {
+    "sources_total": 12,
+    "selected_local_authored": 1,
+    "skipped_no_local_snapshot": 7,
+    "skipped_license_review_required": 3,
+    "blocked_license": 1
+  },
+  "existing_pool": [
+    {"repo": "local:behavior-prototype", "verdict": "selected_local_authored", "license": "LicenseRef-local-authored-internal", "approval_status": "OFFLINE_FIXTURE_ONLY_NO_FORMAL_TRAINING"},
+    {"repo": "streamlink/streamlink", "verdict": "skipped_no_local_snapshot", "license": "BSD-2-Clause", "fixed_commit": "c1226bdda3ba84767cad70b86126424bedb85721", "approval_status": "PENDING_USER_APPROVAL_NOT_CLONED"},
+    {"repo": "more-itertools/more-itertools", "verdict": "skipped_no_local_snapshot", "license": "MIT", "fixed_commit": "aa9977698a5e6ae15d3fdfac08a5fc5621c4e179", "approval_status": "PENDING_USER_APPROVAL_NOT_CLONED"},
+    {"repo": "PyCQA/isort", "verdict": "skipped_no_local_snapshot", "license": "MIT", "fixed_commit": "e45081c143d000978be92d086e47d770a876b994", "approval_status": "PENDING_USER_APPROVAL_NOT_CLONED"},
+    {"repo": "gorakhargosh/watchdog", "verdict": "skipped_no_local_snapshot", "license": "Apache-2.0", "fixed_commit": "0867957e1b3883f19cd8f93df8b8fa7e5d4ebe30", "approval_status": "PENDING_USER_APPROVAL_NOT_CLONED"},
+    {"repo": "waditu/tushare", "verdict": "skipped_no_local_snapshot", "license": "BSD-3-Clause", "fixed_commit": "093856995af0811d3ebbe8c179b8febf4ae706f0", "approval_status": "PENDING_USER_APPROVAL_NOT_CLONED"},
+    {"repo": "cookiecutter/cookiecutter", "verdict": "skipped_no_local_snapshot", "license": "BSD-3-Clause", "fixed_commit": "c88fbe921c97c58b65f1883ba90a0ab53cc91b34", "approval_status": "PENDING_USER_APPROVAL_NOT_CLONED"},
+    {"repo": "Farama-Foundation/Gymnasium", "verdict": "skipped_no_local_snapshot", "license": "MIT", "fixed_commit": "ee658619cf3731725469ac463dfeba1397ae8a94", "approval_status": "PENDING_USER_APPROVAL_NOT_CLONED"},
+    {"repo": "tqdm/tqdm", "verdict": "skipped_license_review_required", "license": "MPL-2.0 AND MIT", "fixed_commit": "9cf5a12b1f955468a17f0ba3c59092b23e4258ac", "approval_status": "PENDING_LICENSE_REVIEW_COMPOUND_NOT_COLLAPSED"},
+    {"repo": "donnemartin/gitsome", "verdict": "skipped_license_review_required", "license": "Apache-2.0 (self file; scope/deps review)", "fixed_commit": "d7c57abc7cb66e9c910a844f15d4536866da3310", "approval_status": "PENDING_LICENSE_REVIEW"},
+    {"repo": "mahmoud/boltons", "verdict": "skipped_license_review_required", "license": "BSD-3-Clause-style (contributor-only wording; review)", "fixed_commit": "d31d821d56c8f7756af9c30a864077f2e5855321", "approval_status": "PENDING_LICENSE_REVIEW"},
+    {"repo": "meta-llama/llama-models", "verdict": "blocked_license", "license": "LicenseRef-model-specific-custom", "fixed_commit": "0e0b8c519242d5833d8c11bffc1232b77ad7f301", "approval_status": "HARD_BLOCKED_LLAMA3_CURRENT_SCOPE"}
+  ],
+  "candidates": [
+    {
+      "repo": "pallets/click",
+      "language": "Python",
+      "license": "BSD-3-Clause (df2-screening metadata)",
+      "license_evidence_ref": "reports/data_factory/df2-screening/README.md",
+      "fixed_commit": "08b803cf32ceb2ae6a772c62d5da42757a897d44",
+      "fixed_commit_required": true,
+      "contamination": "EXCLUDED_BY_EXCLUSION_V0_1",
+      "contamination_evidence_ref": "reports/data_factory/df2-screening/README.md",
+      "scale": "179 files (df2-screening audit; not cloned in this ticket)",
+      "approval_status": "BLOCKED_CONTAMINATION_NOT_CLONED",
+      "clone_performed": false,
+      "network_calls": 0
+    },
+    {
+      "repo": "Z3Prover/z3",
+      "language": "C++/Python",
+      "license": "MIT per roadmap note; local fixed-commit LICENSE review still required",
+      "license_evidence_ref": "reports/data_factory/DATA_FACTORY_UNBLOCKING_AND_PRODUCTION_ROADMAP_20261212.md",
+      "fixed_commit": null,
+      "fixed_commit_required": true,
+      "contamination": "UNKNOWN_PENDING_REVIEW",
+      "scale": "UNKNOWN_PENDING_FIXED_COMMIT_CHECKOUT",
+      "approval_status": "PENDING_USER_APPROVAL_NOT_CLONED",
+      "clone_performed": false,
+      "network_calls": 0
+    },
+    {
+      "repo": "pschanely/CrossHair",
+      "language": "Python",
+      "license": "MIT with Apache/PSF exceptions per roadmap note; local LICENSE review required",
+      "license_evidence_ref": "reports/data_factory/DATA_FACTORY_UNBLOCKING_AND_PRODUCTION_ROADMAP_20261212.md",
+      "fixed_commit": null,
+      "fixed_commit_required": true,
+      "contamination": "UNKNOWN_PENDING_REVIEW",
+      "scale": "UNKNOWN_PENDING_FIXED_COMMIT_CHECKOUT",
+      "approval_status": "PENDING_USER_APPROVAL_NOT_CLONED",
+      "clone_performed": false,
+      "network_calls": 0
+    },
+    {
+      "repo": "python/cpython",
+      "language": "C/Python",
+      "license": "PSF License Version 2 (local provenance excerpt); scope and size review required",
+      "license_evidence_ref": "reports/data_factory/a1-followup-20261206/08-third-party-provenance.json",
+      "fixed_commit": null,
+      "fixed_commit_required": true,
+      "contamination": "UNKNOWN_PENDING_REVIEW",
+      "scale": "LARGE_REPOSITORY_PENDING_CHECKOUT_APPROVAL",
+      "approval_status": "PENDING_USER_APPROVAL_NOT_CLONED",
+      "clone_performed": false,
+      "network_calls": 0
+    }
+  ]
+}

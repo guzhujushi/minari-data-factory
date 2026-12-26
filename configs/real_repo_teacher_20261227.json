@@ -1,0 +1,39 @@
+{
+  "version": "df-real-repo-teacher-0.1",
+  "fim_config_path": "configs/real_repo_fim_20261226.json",
+  "source_expansion_path": "configs/real_repo_source_expansion_20261227.json",
+  "task_kinds": [
+    "completion",
+    "repair",
+    "refactor",
+    "continuation"
+  ],
+  "roles": [
+    "L1",
+    "L2",
+    "L3"
+  ],
+  "max_claims": 3,
+  "max_teacher_calls": 24,
+  "chunk_chars": 4000,
+  "max_context_chunks": 48,
+  "task_notes": {
+    "fim:cp-join-type": {
+      "completion": "Complete the masked function body using the visible prefix, suffix, dependency context and docstring contract; return one bounded patch against the masked snapshot line.",
+      "refactor": "Refactor the visible implementation while preserving observable behavior, signature, docstring and existing dependencies; return one bounded replacement for the function body."
+    },
+    "fim:history-join-type": {
+      "completion": "Complete the masked function body at the current revision from the visible context and public contract; observe any cache-invalidation or tool-availability instructions in the condition payload.",
+      "repair": "Repair the function so it also joins iterator, iterable and generator member types using the existing element_type helper semantics, while preserving all existing join behavior."
+    },
+    "fim:a7bc4fd45182d84e975190453dbd72dd715d01d1ad52ef5d5dcb42d82001323e": {
+      "continuation": "Continue the file after the visible prefix by implementing the required helper declarations (finite_member, union_type, element_type, instantiate_type) with the stated signatures while preserving all existing definitions above the marker."
+    }
+  },
+  "primary_samples": {
+    "completion": "fim:cp-join-type",
+    "history": "fim:history-join-type",
+    "refactor": "fim:cp-join-type",
+    "continuation": "fim:a7bc4fd45182d84e975190453dbd72dd715d01d1ad52ef5d5dcb42d82001323e"
+  }
+}
