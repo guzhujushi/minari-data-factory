@@ -36,6 +36,7 @@ from .trace_capture import (
     verify_trace_completeness,
 )
 from .trace_ledger import TraceLedger, classify_failure
+from .lw_d_role_worker import LwDRoleWorker
 
 MANIFEST_VERSION = 'lw-d-batch-v1'
 ROUTE = 'lw/0.1-D'
@@ -1157,7 +1158,10 @@ def _inject_l3_evidence(projection, evidence, source):
 def _l1_prompt():
     base = layered.load_role_template('L1', view=lw.LIGHTWEIGHT_VIEW)
     return (base + '\n\n[本入口为 lw/0.1 D 路线] 只返回 l1_formal_goal_contract；'
-            '缺少仓库策略常量时用 blocking hole 请求，不猜测具体值。')
+            '先从当前任务提取可确定的目标、接口与义务。只有缺失事实使这些目标或契约'
+            '无法被可靠表达时，才标记 blocking hole 并上行请求。若缺少的只是 L2 规划'
+            '或 L3 实现所需的仓库策略常量，可保留对应的待核义务并交给下层请求；'
+            '不要猜测常量，也不要仅为预设的缺口层次而请求。')
 
 
 def _l2_prompt(job):
@@ -1388,16 +1392,24 @@ def _ledger_row(ledger, run_id, task_id, role, attempt, call_kind):
 def _invoke_traced(runtime, recorder, ledger, *, task_id, role, projection,
                    trajectory_id, invocation_id, attempt, call_kind,
                    response_schema=None, validator=None, system_prompt=None):
+    worker = getattr(runtime, '_lw_d_role_worker', None)
     recorder.visible_input(task_id=task_id, role=role, projection=projection,
                            attempt=attempt, call_kind=call_kind)
     message = None
     error = None
     try:
-        message = runtime.invoke(
-            role, projection, trajectory_id=trajectory_id,
-            invocation_id=invocation_id, task_id=task_id, attempt=attempt,
-            call_kind=call_kind, response_schema=response_schema,
-            validator=validator, system_prompt=system_prompt)
+        if worker is not None:
+            message = worker.invoke(
+                runtime, role, projection, trajectory_id=trajectory_id,
+                invocation_id=invocation_id, task_id=task_id, attempt=attempt,
+                call_kind=call_kind, response_schema=response_schema,
+                validator=validator, system_prompt=system_prompt)
+        else:
+            message = runtime.invoke(
+                role, projection, trajectory_id=trajectory_id,
+                invocation_id=invocation_id, task_id=task_id, attempt=attempt,
+                call_kind=call_kind, response_schema=response_schema,
+                validator=validator, system_prompt=system_prompt)
         return message
     except Exception as exc:
         error = exc
@@ -1655,6 +1667,9 @@ def _handle_role_gap(runtime, recorder, ledger, store, *, job, task, role, messa
         if request_id:
             request_ids.append(request_id)
         recorder.record_tools(task_id=job['id'], request_id=request_id)
+        worker = getattr(runtime, '_lw_d_role_worker', None)
+        if outcome.get('status') == 'ASK_USER' and answer is None and worker is not None:
+            answer = worker.operator_answer(request_id)
         if outcome.get('status') == 'ASK_USER' and answer is not None:
             outcome = _request_from_source(
                 runtime, message, role=role, task_id=job['id'], source=None,
@@ -1662,6 +1677,8 @@ def _handle_role_gap(runtime, recorder, ledger, store, *, job, task, role, messa
                 user_answer=copy.deepcopy(answer.get('value')),
                 user_answer_source=str(answer.get('source') or 'operator-owned'))
             recorder.record_tools(task_id=job['id'], request_id=request_id)
+        if worker is not None:
+            worker.on_request(outcome)
         if outcome.get('status') != 'RECOVERABLE':
             _record_unresolved(runtime, task_id=job['id'], node_id=job['id'], role=role,
                                original=message, reason='USER_INPUT_REQUIRED',
@@ -1677,6 +1694,9 @@ def _handle_role_gap(runtime, recorder, ledger, store, *, job, task, role, messa
         if request_id:
             request_ids.append(request_id)
         recorder.record_tools(task_id=job['id'], request_id=request_id)
+        worker = getattr(runtime, '_lw_d_role_worker', None)
+        if worker is not None:
+            worker.on_request(outcome)
         if outcome.get('status') != 'RECOVERABLE':
             failure_reason = outcome.get('reason') or outcome.get('status') or 'UNAVAILABLE'
             _record_unresolved(runtime, task_id=job['id'], node_id=job['id'], role=role,
@@ -1870,11 +1890,14 @@ def _handle_role_gap(runtime, recorder, ledger, store, *, job, task, role, messa
     resumed = None
     error = None
     try:
-        resumed = runtime.resume_information(
-            outcome, resumed_projection, invocation_id=invocation_id,
-            attempt=attempt, verify_result=verify,
-            response_schema=resumed_schema, system_prompt=role_prompt,
-            validator=resumed_validator)
+        worker = getattr(runtime, '_lw_d_role_worker', None)
+        resume_call = (worker.resume_information if worker is not None
+                       else lambda runtime, recovery, projection, **details:
+                       runtime.resume_information(recovery, projection, **details))
+        resumed = resume_call(
+            runtime, outcome, resumed_projection, invocation_id=invocation_id,
+            attempt=attempt, verify_result=verify, response_schema=resumed_schema,
+            system_prompt=role_prompt, validator=resumed_validator)
     except Exception as exc:
         error = exc
         raise
@@ -1967,8 +1990,9 @@ def _handle_role_gap(runtime, recorder, ledger, store, *, job, task, role, messa
         repaired=bool(repair_state.get('attempted')),
         repair_status=repair_state.get('status'))
 
-def run_job(store, job, *, run_id, producer, budget, ledger, recorder,
-            repair_producer=None, repair_adapter=None, repair_limit=0):
+def _run_job_flow(store, job, *, run_id, producer, budget, ledger, recorder,
+                  repair_producer=None, repair_adapter=None, repair_limit=0,
+                  role_worker=None):
     """Execute one lw/0.1 D-route job with live L1, generic gaps and hard leak gates."""
     task_id = job['id']
     expected_stage = job.get('gap_stage')
@@ -1977,6 +2001,7 @@ def run_job(store, job, *, run_id, producer, budget, ledger, recorder,
         view=lw.LIGHTWEIGHT_VIEW, routing_mode=gaps.ROUTING_MODE_EVIDENCE,
         repair_adapter=(repair_adapter if repair_adapter is not None else False),
         repo=job.get('public_repo') or {})
+    runtime._lw_d_role_worker = role_worker
     task = dict(
         id=task_id, function=job['function'], path=job['path'],
         signature=job['signature'], return_type=job['return_type'],
@@ -2682,6 +2707,87 @@ def run_job(store, job, *, run_id, producer, budget, ledger, recorder,
     )
 
 
+def run_job(store, job, *, run_id, producer, budget, ledger, recorder,
+            repair_producer=None, repair_adapter=None, repair_limit=0,
+            role_worker=None):
+    """Run one job; production supplies a RoleQueue worker for every role."""
+    try:
+        result = _run_job_flow(
+            store, job, run_id=run_id, producer=producer, budget=budget,
+            ledger=ledger, recorder=recorder, repair_producer=repair_producer,
+            repair_adapter=repair_adapter, repair_limit=repair_limit,
+            role_worker=role_worker)
+    except Exception:
+        if role_worker is not None:
+            role_worker.finish(dict(status='FAILED', training_eligible=False))
+        raise
+    if role_worker is not None:
+        result = dict(result, role_queue=role_worker.finish(result))
+    return dict(result, evaluation_stages=_evaluation_stages(result))
+
+
+def _evaluation_stages(result):
+    """Keep raw, assembly, recovery, repair and business outcomes distinct."""
+    passed = result.get('status') == 'PASS' and result.get('business_verified') is True
+    injected = bool(((result.get('ref_track') or {}).get('runtime_injected_refs') or []))
+    recovered = bool(result.get('recovery_observed'))
+    repaired = bool(result.get('repaired'))
+    raw = bool(passed and not recovered and not repaired
+               and not result.get('contract_revision_used') and not injected
+               and not result.get('gap_requested'))
+    return dict(raw_model_pass=raw,
+                runtime_assembly_pass=bool(passed and injected),
+                recovery_pass=bool(passed and recovered),
+                repair_pass=bool(passed and repaired),
+                business_pass=bool(passed),
+                runtime_injected_ids_are_semantic_judgment=False,
+                l0_deterministic_delivery_is_teacher_supervision=False,
+                training_eligible=False)
+
+
+def _failure_attribution(result):
+    if result.get('status') == 'PASS':
+        return None
+    category = str(result.get('failure_category') or result.get('category') or '').upper()
+    reason = str(result.get('reason') or result.get('recovery_status') or '').upper()
+    verification = str(result.get('verification') or '').upper()
+    if 'PERMISSION' in category or 'PERMISSION' in reason or 'DENIED' in reason:
+        return 'PERMISSION_DENIED'
+    if 'TOOL' in category or 'TOOL' in reason:
+        return 'TOOL_FAILURE'
+    if ('UNKNOWN' in category or 'INSUFFICIENT' in category
+            or reason in {'USER_INPUT_REQUIRED', 'NO_TRUSTED_SOURCE'}
+            or result.get('status') == 'SAFE_STOP'):
+        return 'UNKNOWN_INSUFFICIENT_INFO'
+    if 'SCHEMA' in category or 'FORMAT' in category:
+        return 'FORMAT_ERROR'
+    if (reason in {'MODEL_DID_NOT_REQUEST_GAP', 'EXPECTED_RECOVERY_NOT_OBSERVED'}
+            or 'BUSINESS' in category or 'MODEL_ERROR' in category
+            or verification in {'FAIL', 'FAILED'}):
+        return 'REAL_FAILURE'
+    return 'INFRASTRUCTURE'
+
+
+def _evaluation_statistics(results):
+    stages = ('raw_model_pass', 'runtime_assembly_pass', 'recovery_pass',
+              'repair_pass', 'business_pass')
+    rows = [_evaluation_stages(row) for row in results]
+    attribution = {key: 0 for key in ('UNKNOWN_INSUFFICIENT_INFO',
+                                      'REAL_FAILURE', 'FORMAT_ERROR',
+                                      'TOOL_FAILURE', 'PERMISSION_DENIED',
+                                      'INFRASTRUCTURE')}
+    for row in results:
+        key = _failure_attribution(row)
+        if key is not None:
+            attribution[key] += 1
+    return dict(tasks=len(results),
+                stage_counts={key: sum(bool(row[key]) for row in rows)
+                              for key in stages},
+                failure_attribution=attribution,
+                stage_counts_overlap_by_design=True,
+                training_eligible=False)
+
+
 def run_batch_lane(store, vault, manifest, *, run_id, search, harness_limits,
                    transcripts=None, teacher=None, repair_teacher=None,
                    approved_manifests=(), allow_execution=False,
@@ -2865,11 +2971,23 @@ def run_batch_lane(store, vault, manifest, *, run_id, search, harness_limits,
                     producer = teacher
                 else:
                     producer = ScriptedLWProducer(transcripts[row['id']])
+                role_worker = LwDRoleWorker(
+                    store, run_id=run_id, job=job,
+                    max_claims=total_http_limit)
+                if role_worker.waits_for_feedback():
+                    pending = dict(summary, status='WAITING_FEEDBACK',
+                                   business_verified=False,
+                                   first_pass_verified=False, repaired=False,
+                                   failure_category='UNKNOWN_INSUFFICIENT_INFO',
+                                   training_eligible=False)
+                    rows.append(pending)
+                    task_results.append(pending)
+                    continue
                 result = run_job(
                     store, job, run_id=run_id, producer=producer,
                     budget=budget, ledger=ledger, recorder=recorder,
                     repair_producer=repair_producer, repair_adapter=repair_adapter,
-                    repair_limit=repair_limit)
+                    repair_limit=repair_limit, role_worker=role_worker)
                 task_results.append(result)
                 recorder.record_ledger_calls(task_id=row['id'], ledger=ledger,
                                               run_id=run_id)
@@ -2910,6 +3028,7 @@ def run_batch_lane(store, vault, manifest, *, run_id, search, harness_limits,
                 for item in reconciled_in_flight],
             counts_as_model_trace=False, training_eligible=False)
     return dict(run_id=run_id, mode=provenance, route=ROUTE, jobs=rows,
+                evaluation_statistics=_evaluation_statistics(task_results),
                 ref_track=_summarize_ref_track(task_results),
                 in_flight_reconciliation=reconciliation_summary,
                 budget=budget.snapshot(),

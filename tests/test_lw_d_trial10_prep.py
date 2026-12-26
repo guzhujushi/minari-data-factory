@@ -322,6 +322,11 @@ class LwDTrial10PrepTests(unittest.TestCase):
             self.assertEqual(result['trace_completeness']['gaps'], [])
             self.assertEqual(result['trace_completeness']['expected_calls'], 40)
             self.assertEqual(result['trace_completeness']['expected_tool_observations'], 10)
+            stats = result['evaluation_statistics']
+            self.assertEqual(stats['stage_counts']['business_pass'], 10)
+            self.assertEqual(stats['stage_counts']['recovery_pass'], 10)
+            self.assertEqual(stats['stage_counts']['raw_model_pass'], 0)
+            self.assertEqual(sum(stats['failure_attribution'].values()), 0)
             self.assertIs(result['training_eligible'], False)
             raw = _all_raw(store)
             self.assertTrue(all(row.get('training_eligible') is not True
@@ -340,8 +345,25 @@ class LwDTrial10PrepTests(unittest.TestCase):
                 self.assertFalse(saved['leak_audit']['canary_present'])
                 self.assertFalse(saved['diagnostic_track']['strict_result_rehabilitated'])
                 self.assertIs(saved['training_eligible'], False)
+                self.assertGreaterEqual(saved['role_queue']['queue_states']['L1']['DONE'], 1)
+                self.assertGreaterEqual(saved['role_queue']['queue_states']['L2']['DONE'], 1)
+                self.assertGreaterEqual(saved['role_queue']['queue_states']['L3']['DONE'], 1)
+                self.assertGreaterEqual(saved['role_queue']['queue_states']['L0']['DONE'], 2)
+                self.assertFalse(saved['evaluation_stages']['l0_deterministic_delivery_is_teacher_supervision'])
+                self.assertFalse(saved['evaluation_stages']['runtime_injected_ids_are_semantic_judgment'])
+                candidates = [store.read(ref) for ref in saved['role_queue']['candidate_refs']]
+                for candidate in candidates:
+                    self.assertFalse(candidate['runtime_assembly']['model_generated'])
+                    self.assertIs(candidate['admission']['training_eligible'], False)
+                    if candidate['role'] == 'L0':
+                        self.assertFalse(candidate['teacher_content']['model_generated'])
+                    else:
+                        self.assertTrue(candidate['teacher_content']['raw_model_refs'])
             classifications = [row for row in raw
                                if row.get('kind') == 'layered-information-classification']
+            self.assertEqual({role: sum(row.get('role') == role for row in classifications)
+                              for role in ('L1', 'L2', 'L3')},
+                             {'L1': 3, 'L2': 4, 'L3': 3})
             nonpreset = [row for row in classifications
                          if row.get('task_id') == 'lw-t10:rollout_channel-nonpreset'
                          and row.get('preset') is False

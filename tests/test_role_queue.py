@@ -131,6 +131,14 @@ class RoleQueueTests(unittest.TestCase):
         candidate["admission"]["training_eligible"] = True
         with self.assertRaises(ValueError):
             self.q.complete("one", message_id="bad-completion", candidate_record=candidate)
+        self.store.append("raw", "forged-parent", {
+            "version": "role-queue-0.1", "task_id": "task",
+            "work_item_id": "one", "training_eligible": False})
+        with self.assertRaises(ValueError):
+            self.q.enqueue(work_item_id="forged-child", task_id="task", role="L2",
+                           node_id="node", invocation_id="invoke:forged",
+                           candidate_id="c", revision="r",
+                           parent_refs=["forged-parent"])
 
     def test_expired_feedback_and_recovery_budget(self):
         self.q.enqueue(work_item_id="expired", task_id="task", role="L3",
@@ -146,6 +154,67 @@ class RoleQueueTests(unittest.TestCase):
             self.q.feedback("expired", request_id="r1", revision="r",
                             message_id="f", feedback={"fact": 1})
         self.assertEqual(self.q.get("expired")["status"], "WAITING")
+
+    def test_upstream_l0_feedback_resumes_only_matching_suspended_role(self):
+        self.add()
+        self.add("other", "c2")
+        self.q.claim("L1")
+        self.q.claim("L1")
+        self.q.suspend("one", request_id="req", message_id="suspend",
+                       request={"missing": "policy"})
+        upstream = self.q.submit_upstream(
+            "one", request_id="req", message_id="upstream",
+            work_item_id="l0", task_id="task", role="L0", node_id="node",
+            invocation_id="invoke:l0", candidate_id="c3", revision="rev1")
+        self.assertEqual(upstream["status"], "READY")
+        self.q.claim("L0")
+        self.q.complete("l0", message_id="done-l0", candidate_record=self.candidate())
+        with self.assertRaises(ValueError):
+            self.q.feedback_from_upstream(
+                "other", request_id="req", revision="rev1", message_id="wrong",
+                upstream_work_item_id="l0", feedback={"fact": 1})
+        self.q.feedback_from_upstream(
+            "one", request_id="req", revision="rev1", message_id="feedback",
+            upstream_work_item_id="l0", feedback={"fact": 1})
+        self.assertEqual(self.q.get("one")["status"], "READY")
+        self.assertEqual(self.q.claim("L1")["work_item_id"], "one")
+        self.assertEqual(self.q.get("one")["feedback"]["fact"], 1)
+
+    def test_operator_answer_requires_scoped_evidence_after_ask_user(self):
+        self.add()
+        self.q.claim("L1")
+        self.q.suspend("one", request_id="ask", message_id="suspend-ask",
+                       request={"category": "USER_BUSINESS_DECISION"})
+        self.q.submit_upstream(
+            "one", request_id="ask", message_id="upstream-ask",
+            work_item_id="l0-ask", task_id="task", role="L0", node_id="node",
+            invocation_id="invoke:l0-ask", candidate_id="c3", revision="rev1")
+        self.q.claim("L0")
+        candidate = self.candidate()
+        candidate["verification"]["status"] = "ASK_USER"
+        self.q.complete("l0-ask", message_id="done-ask", candidate_record=candidate)
+        with self.assertRaises(ValueError):
+            self.q.feedback_from_upstream(
+                "one", request_id="ask", revision="rev1", message_id="wrong-ask",
+                upstream_work_item_id="l0-ask", feedback={"value": "guess"})
+        self.store.append("raw", "wrong-answer", {
+            "kind": "role-operator-answer", "decision": "ACCEPTED",
+            "run_id": "run", "task_id": "other", "work_item_id": "one",
+            "request_id": "ask", "source": "operator", "value": "fact",
+            "training_eligible": False})
+        with self.assertRaises(ValueError):
+            self.q.feedback_from_operator(
+                "one", request_id="ask", revision="rev1",
+                message_id="wrong-source", answer_ref="wrong-answer")
+        self.store.append("raw", "answer", {
+            "kind": "role-operator-answer", "decision": "ACCEPTED",
+            "run_id": "run", "task_id": "task", "work_item_id": "one",
+            "request_id": "ask", "source": "operator", "value": "fact",
+            "training_eligible": False})
+        self.q.feedback_from_operator(
+            "one", request_id="ask", revision="rev1",
+            message_id="accepted-answer", answer_ref="answer")
+        self.assertEqual(self.q.claim("L1")["work_item_id"], "one")
 
 
 if __name__ == "__main__":

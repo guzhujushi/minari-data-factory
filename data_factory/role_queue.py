@@ -139,8 +139,26 @@ class RoleQueue:
             prior = self.store.get("raw", ref)
             if (not prior or prior.get("version") != VERSION
                     or prior.get("task_id") != str(task_id)
-                    or prior.get("training_eligible") is not False):
+                    or prior.get("training_eligible") is not False
+                    or (prior.get("kind") == "role-queue-request"
+                        and (role != "L0" or prior.get("role") == "L0"))):
                 raise ValueError("parent reference has no valid candidate evidence")
+            if prior.get("kind") == "role-queue-request":
+                waiting = self.get(prior.get("work_item_id"))
+                if (waiting is None or waiting["status"] != "WAITING"
+                        or waiting["request_id"] != prior.get("request_id")
+                        or prior.get("run_id") != self.run_id
+                        or ref != "role-request:" + digest(
+                            [self.run_id, prior.get("request_id")])):
+                    raise ValueError("upstream request is no longer suspended")
+            else:
+                parent_id = prior.get("work_item_id")
+                parent = self.get(parent_id)
+                if (not parent_id or parent is None or parent["status"] != "DONE"
+                        or prior.get("run_id") != self.run_id
+                        or ref != "role-candidate:" + digest([self.run_id, parent_id])
+                        or parent["result_ref"] != digest(prior)):
+                    raise ValueError("parent reference has no completed candidate")
         payload = payload or {}
         safe(dict(parent_refs=parents, source_evidence=evidence, payload=payload))
         incoming = (str(task_id), role, str(node_id), str(invocation_id),
@@ -216,6 +234,15 @@ class RoleQueue:
         if not request_id:
             raise ValueError("request_id required")
         safe(request)
+        row = self.get(work_item_id)
+        if row is None or row["status"] not in {"CLAIMED", "WAITING"}:
+            raise ValueError("suspend requires claimed work")
+        self.store.append("raw", "role-request:" + digest([self.run_id, request_id]),
+                          dict(version=VERSION, kind="role-queue-request",
+                               run_id=self.run_id, task_id=row["task_id"],
+                               work_item_id=work_item_id, request_id=request_id,
+                               role=row["role"], request=request,
+                               training_eligible=False))
         with self.store.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             if not self._message(db, message_id=message_id, work_item_id=work_item_id,
@@ -228,6 +255,66 @@ class RoleQueue:
                        "WHERE run_id=? AND work_item_id=?",
                        (request_id, utc_now(), self.run_id, work_item_id))
         return self.get(work_item_id)
+
+    def submit_upstream(self, waiting_work_item_id, *, request_id, message_id, **child):
+        """Submit an L0 information task linked to a suspended role request."""
+        waiting = self.get(waiting_work_item_id)
+        if (waiting is None or waiting["status"] != "WAITING"
+                or waiting["request_id"] != request_id or child.get("role") != "L0"
+                or child.get("task_id") != waiting["task_id"]):
+            raise ValueError("upstream submission requires the matching suspended role")
+        request_ref = "role-request:" + digest([self.run_id, request_id])
+        if not self.store.get("raw", request_ref):
+            raise ValueError("suspended request record unavailable")
+        child["parent_refs"] = [request_ref]
+        result = self.enqueue(**child)
+        with self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            self._message(db, message_id=message_id, work_item_id=child["work_item_id"],
+                          kind="UPSTREAM", payload=[waiting_work_item_id, request_id,
+                                                     child["work_item_id"]])
+        return result
+
+    def feedback_from_upstream(self, waiting_work_item_id, *, request_id,
+                               revision, message_id, upstream_work_item_id, feedback):
+        upstream = self.get(upstream_work_item_id)
+        request_ref = "role-request:" + digest([self.run_id, request_id])
+        candidate = (self.store.read(upstream["result_ref"])
+                     if upstream is not None and upstream.get("result_ref") else None)
+        if (upstream is None or upstream["status"] != "DONE"
+                or upstream["role"] != "L0" or upstream["task_id"] !=
+                (self.get(waiting_work_item_id) or {}).get("task_id")
+                or upstream["parent_refs"] != [request_ref]
+                or (candidate or {}).get("verification", {}).get("status")
+                not in {"RECOVERABLE", "PASS"}):
+            raise ValueError("feedback requires a completed matching L0 request")
+        return self.feedback(waiting_work_item_id, request_id=request_id,
+                             revision=revision, message_id=message_id,
+                             feedback=dict(feedback, upstream_result_ref=upstream["result_ref"]))
+
+    def feedback_from_operator(self, waiting_work_item_id, *, request_id,
+                               revision, message_id, answer_ref):
+        """Resume an ASK_USER request only with a saved, work-scoped answer."""
+        item = self.get(waiting_work_item_id)
+        answer = self.store.get("raw", answer_ref)
+        if (item is None or item["status"] != "WAITING"
+                or item["request_id"] != request_id
+                or not isinstance(answer, dict)
+                or answer.get("kind") != "role-operator-answer"
+                or answer.get("decision") != "ACCEPTED"
+                or answer.get("run_id") != self.run_id
+                or answer.get("task_id") != item["task_id"]
+                or answer.get("work_item_id") != waiting_work_item_id
+                or answer.get("request_id") != request_id
+                or answer.get("training_eligible") is not False
+                or not answer.get("source") or "value" not in answer):
+            raise ValueError("operator feedback requires accepted work-scoped answer evidence")
+        return self.feedback(waiting_work_item_id, request_id=request_id,
+                             revision=revision, message_id=message_id,
+                             feedback=dict(request_id=request_id,
+                                           answer_ref=answer_ref,
+                                           status="OPERATOR_ANSWER",
+                                           training_eligible=False))
 
     def feedback(self, work_item_id, *, request_id, revision, message_id, feedback):
         safe(feedback)
@@ -266,6 +353,7 @@ class RoleQueue:
                       node_id=item["node_id"], invocation_id=item["invocation_id"],
                       candidate_id=item["candidate_id"], role=item["role"],
                       parent_refs=item["parent_refs"], revision=item["revision"],
+                      source_evidence=item["source_evidence"],
                       training_eligible=False)
         ref = self.store.artifact(record)
         with self.store.connect() as db:
@@ -326,11 +414,12 @@ class RoleQueue:
                 self.store.append("raw", record_id, self.store.read(ref))
         with self.store.connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            for row in db.execute("SELECT work_item_id,claim_count FROM role_work WHERE "
+            for row in db.execute("SELECT work_item_id,task_id,role,claim_count FROM role_work WHERE "
                                   "run_id=? AND status='CLAIMED'", (self.run_id,)).fetchall():
-                work_id, count = row
+                work_id, task_id, role, count = row
                 calls = [c for c in self.ledger.in_flight_calls(self.run_id)
-                         if c["task_id"] == self.ledger_task_id(work_id)]
+                         if (c["task_id"] == self.ledger_task_id(work_id)
+                             or (c["task_id"] == task_id and c["layer"] == role))]
                 status = "NEEDS_RECONCILIATION" if calls else (
                     "READY" if count < self.max_claims else "FAILED")
                 db.execute("UPDATE role_work SET status=?,updated_at=? WHERE run_id=? AND work_item_id=?",
