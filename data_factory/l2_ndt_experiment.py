@@ -2043,7 +2043,13 @@ class NDTRoleProducer(ablation.AblationRoleProducer):
             result = self._post_result(system=system, visible=visible,
                                        role_id=role_id, kind='repair')
             return {'data': result['content'], 'transport': result['transport'],
-                    'usage': result['usage']}
+                    'usage': result['usage'],
+                    'model': result.get('model'),
+                    'model_version': result.get('model_version'),
+                    'model_version_source': result.get('model_version_source'),
+                    'sampling': result.get('sampling'),
+                    'request': {'system': system, 'visible': copy.deepcopy(visible),
+                                'response_schema': copy.deepcopy(response_schema)}}
         finally:
             self._active_context = {}
 
@@ -2079,11 +2085,12 @@ class NDTRoleProducer(ablation.AblationRoleProducer):
                 {'role': 'system', 'content': system},
                 {'role': 'user', 'content': canonical(visible)},
             ],
-            'temperature': 0,
+            'temperature': self._temperature,
             'stream': False,
             'response_format': {'type': 'json_object'},
             'max_tokens': self._max_output_tokens,
         }
+        body.update(self.sampling_body_fields())
         headers = {'Authorization': 'Bearer ' + self._api_key, 'Content-Type': 'application/json'}
         prompt_text = system + '\n' + canonical(visible)
         prompt_estimate = conservative_token_estimate(prompt_text)
@@ -2144,12 +2151,21 @@ class NDTRoleProducer(ablation.AblationRoleProducer):
                                 self.token_ledger.finalize(
                                     reservation, actual_tokens=normalized['total_tokens'],
                                     status='COMPLETED', estimated=normalized['estimated'])
+                            served_model = (payload.get('model')
+                                            if isinstance(payload, dict) else None)
+                            model_version = (served_model
+                                             if isinstance(served_model, str) and served_model
+                                             else self._model)
                             return {
                                 'content': content,
                                 'usage': usage,
                                 'transport': ('http' if self._transport is None
                                               else 'http_fixture'),
                                 'model': self._model,
+                                'model_version': model_version,
+                                'model_version_source': ('provider_response' if served_model
+                                                         else 'configured'),
+                                'sampling': self.sampling_descriptor(),
                             }
             if reservation is not None:
                 # Failed/unknown outcome: keep the conservative full reservation.
@@ -2182,8 +2198,16 @@ class NDTRoleProducer(ablation.AblationRoleProducer):
 def _build_frozen_l2_projection(task, *, l1_content=None,
                                 retrieval_top_n=DEFAULT_RETRIEVAL_TOP_N,
                                 retrieval_max_chars=DEFAULT_RETRIEVAL_MAX_CHARS,
-                                retrieval_policy=RETRIEVAL_POLICY, view='legacy'):
-    """Build the single real retrieval projection shared by N, D and T."""
+                                retrieval_policy=RETRIEVAL_POLICY, view='legacy',
+                                capture=None):
+    """Build the single real retrieval projection shared by N, D and T.
+
+    When ``capture`` is a dict, the full evidence-bearing projection and the
+    model-facing compact projection are recorded there before the compact view
+    discards the retrieval sidecar.  Callers then freeze the full projection
+    with ``_freeze_projection_record`` instead of losing ranking/filter/omit
+    evidence at the lightweight wire boundary.
+    """
     symbols = list(task.get('symbols') or [])
     projection = dict(
         node_id=task['id'],
@@ -2207,6 +2231,9 @@ def _build_frozen_l2_projection(task, *, l1_content=None,
     # operator-authorized bindable primitives.
     projection['primitives'] = []
     projection = bp.apply_candidate_permissions(projection)
+    if isinstance(capture, dict):
+        capture['full_projection'] = copy.deepcopy(projection)
+        capture['compact_projection'] = None
     if layered.normalize_view(view) == layered.LIGHTWEIGHT_VIEW:
         if not isinstance(l1_content, dict):
             return projection  # L1 has not run; preflight supplies a placeholder.
@@ -2256,6 +2283,8 @@ def _build_frozen_l2_projection(task, *, l1_content=None,
         layered.validate_role_projection('L2', compact, view=layered.LIGHTWEIGHT_VIEW)
         # Retrieval evidence remains in the frozen record; only the bounded
         # candidate aliases enter the compact model projection.
+        if isinstance(capture, dict):
+            capture['compact_projection'] = copy.deepcopy(compact)
         return compact
     return projection
 
@@ -2319,6 +2348,24 @@ def _freeze_projection_record(task, projection, *, l1_digest=None):
     injection = evidence.get('injection') if isinstance(evidence.get('injection'), dict) else {}
     catalog = evidence.get('catalog') if isinstance(evidence.get('catalog'), dict) else {}
     providers = evidence.get('providers') if isinstance(evidence.get('providers'), dict) else {}
+    executor = evidence.get('executor') if isinstance(evidence.get('executor'), dict) else {}
+    ranked_ids = list(ranking.get('ranked_ids') or [])
+    filtered_rows = copy.deepcopy(ranking.get('filtered') or [])
+    omitted_ids = list(injection.get('omitted_ids') or [])
+    candidates = list(pp.get('formal_candidates') or []) + list(pp.get('reference_candidates') or [])
+    cache_identities = {
+        str(row.get('id')): row.get('cache_identity')
+        for row in candidates
+        if isinstance(row, dict) and row.get('id') is not None
+        and row.get('cache_identity') is not None
+    }
+    snapshot_version = digest(dict(
+        catalog_digest=catalog.get('digest'),
+        catalog_count=catalog.get('count'),
+        provider_digest=providers.get('digest'),
+        provider_count=providers.get('count'),
+        executor_snapshot_digest=executor.get('snapshot_digest'),
+    ))
     record = dict(
         version=VERSION, kind=FROZEN_PROJECTION_KIND, task_id=task['id'],
         projection_digest=digest(projection),
@@ -2326,13 +2373,24 @@ def _freeze_projection_record(task, projection, *, l1_digest=None):
         l1_completed=l1_digest is not None,
         retrieval_policy=query.get('policy') or 'legacy',
         tokenization=_retrieval_tokenization_descriptor(),
+        retriever=evidence.get('retriever'),
+        top_n=evidence.get('top_n'),
+        max_chars=evidence.get('max_chars'),
+        min_score=evidence.get('min_score'),
         catalog_digest=catalog.get('digest'),
+        catalog_count=catalog.get('count'),
         provider_digest=providers.get('digest'),
+        provider_count=providers.get('count'),
+        executor_snapshot_digest=executor.get('snapshot_digest'),
+        catalog_snapshot_version=snapshot_version,
         query_digest=query.get('digest'),
         query_core_terms=list(query.get('core_terms') or []),
         query_core_terms_total=len(query.get('core_terms') or []),
         raw_count=ranking.get('raw_count'),
+        ranked_ids=ranked_ids,
+        filtered=filtered_rows,
         filtered_reasons=copy.deepcopy(ranking.get('filtered_reasons') or {}),
+        kept_count=ranking.get('kept_count'),
         returned_count=injection.get('returned_count'),
         abstained=injection.get('abstained'),
         abstain_reason_code=injection.get('abstain_reason_code'),
@@ -2341,8 +2399,16 @@ def _freeze_projection_record(task, projection, *, l1_digest=None):
         reference_count=injection.get('reference_count'),
         plan_ref_count=injection.get('plan_ref_count'),
         injected_ids=list(injection.get('injected_ids') or []),
+        truncated=injection.get('truncated'),
+        truncation_reason=injection.get('truncation_reason'),
+        top_n_omitted_count=injection.get('top_n_omitted_count'),
+        context_omitted_count=injection.get('context_omitted_count'),
+        omitted_count=injection.get('omitted_count'),
+        omitted_ids=omitted_ids,
         primitive_permissions=copy.deepcopy(projection.get('primitive_permissions') or {}),
+        cache_identities=cache_identities,
         catalog=copy.deepcopy(catalog),
+        providers=copy.deepcopy(providers),
         binding_authorized=False, executable=False, training_eligible=False,
         projection=copy.deepcopy(projection),
     )

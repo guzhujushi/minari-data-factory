@@ -2056,6 +2056,14 @@ class LayeredTrajectory:
                 versions[key] = value
         return versions
 
+    def view_versions(self, entry=None):
+        """Return canonical version fields used by lw-view-record rows."""
+        return self._view_versions(entry or {})
+
+    def find_view(self, invocation):
+        """Return the stored view record for an invocation, if present."""
+        return self._find_view_record(invocation)
+
     def _find_view_record(self, invocation):
         target = str(invocation)
         for row in self.views:
@@ -2099,7 +2107,7 @@ class LayeredTrajectory:
         invocation = entry.get('invocation_id') or entry.get('attempt_id') or 'unknown'
         projection_ref = entry.get('projection_ref')
         raw_ref = entry.get('raw_ref')
-        expanded_ref = entry.get('expanded_ref')
+        expanded_ref = entry.get('expanded_ref') or entry.get('adapted_ref')
         if expanded_ref is None and isinstance(entry.get('expanded_summary'), dict):
             expanded_ref = self._store_artifact_safe(entry['expanded_summary'])
         event_ref = entry.get('event_ref') or entry.get('event_id')
@@ -2122,16 +2130,30 @@ class LayeredTrajectory:
             reasons['check_refs'] = 'not_applicable'
         if not source_refs:
             reasons['source_refs'] = 'not_applicable'
-        return self.record_view(dict(
+        parent = entry.get('parent')
+        parent_refs = list(entry.get('parent_refs') or [])
+        if parent is not None and parent not in parent_refs:
+            parent_refs.insert(0, parent)
+        row = dict(
             run=str(run), node=str(node), origin=str(origin),
-            parent=entry.get('parent'), arm=str(arm), invocation=str(invocation),
+            parent=parent, arm=str(arm), invocation=str(invocation),
             projection_ref=projection_ref, raw_ref=raw_ref,
             expanded_ref=expanded_ref, event_ref=event_ref,
             check_refs=check_refs, source_refs=source_refs,
             versions=self._view_versions(entry),
             purpose=str(entry.get('purpose') or self.purpose),
             training_eligible=False, null_reasons=reasons,
-        ))
+        )
+        row['parent_refs'] = parent_refs
+        for key in ('role', 'status', 'call_kind', 'attempt', 'model_generated',
+                    'transport', 'template_digest', 'schema_digest',
+                    'projection_digest', 'raw_digest', 'message_digest',
+                    'input_ref', 'sampling', 'model_version',
+                    'model_version_source', 'provider', 'model', 'view_extra'):
+            value = entry.get(key)
+            if value is not None:
+                row[key] = copy.deepcopy(value)
+        return self.record_view(row)
 
     def record_invocation(self, *, role_id, trajectory_id, invocation_id, node_id, status,
                           projection=None, raw=None, adapted=None, message=None,
@@ -2139,7 +2161,11 @@ class LayeredTrajectory:
                           schema_digest=None, error=None, repair=None,
                           harness_context_fill=None,
                           run_id=None, attempt=None, call_kind=None,
-                          view=None, expanded_summary=None):
+                          view=None, expanded_summary=None, parent=None,
+                          parent_refs=None, model_generated=None, input_ref=None,
+                          sampling=None, model_version=None,
+                          model_version_source=None, provider=None, model=None,
+                          source_refs=None, check_refs=None, view_extra=None):
         profile = role_definition(role_id)
         entry = dict(
             version=LAYERED_VERSION, kind='layered-role-trajectory',
@@ -2175,6 +2201,23 @@ class LayeredTrajectory:
             entry['repair'] = copy.deepcopy(repair)
         if harness_context_fill is not None:
             entry['harness_context_fill'] = copy.deepcopy(harness_context_fill)
+        if parent is not None:
+            entry['parent'] = parent
+        if parent_refs:
+            entry['parent_refs'] = list(parent_refs)
+        if model_generated is not None:
+            entry['model_generated'] = bool(model_generated)
+        for field, value in (('input_ref', input_ref), ('sampling', sampling),
+                             ('model_version', model_version),
+                             ('model_version_source', model_version_source),
+                             ('provider', provider), ('model', model),
+                             ('view_extra', view_extra)):
+            if value is not None:
+                entry[field] = copy.deepcopy(value)
+        if source_refs:
+            entry['source_refs'] = copy.deepcopy(list(source_refs))
+        if check_refs:
+            entry['check_refs'] = copy.deepcopy(list(check_refs))
         for field, value in (('projection_ref', projection), ('raw_ref', raw),
                              ('adapted_ref', adapted), ('message_ref', message)):
             ref = self._artifact(value)
@@ -2209,7 +2252,8 @@ class LayeredTrajectory:
                 run = parent_view.get('run', run)
         event_ref = entry.get('event_id')
         reasons = {
-            'parent': 'no_invocation_parent' if from_invocation else 'root',
+            'parent': ('no_invocation_parent' if from_invocation else 'root')
+            if parent is None else None,
             'projection_ref': 'not_produced',
             'raw_ref': 'handoff_message_not_raw_response',
             'expanded_ref': 'not_produced',
@@ -2220,12 +2264,17 @@ class LayeredTrajectory:
         reasons = {key: value for key, value in reasons.items() if value is not None}
         return self.record_view(dict(
             run=str(run), node=str(node), origin=str(origin), parent=parent,
+            parent_refs=[parent] if parent is not None else [],
             arm=str(arm), invocation=invocation, projection_ref=None,
             raw_ref=None, expanded_ref=None, event_ref=event_ref,
             check_refs=[], source_refs=[],
             versions=self._view_versions(entry),
             purpose=str(entry.get('purpose') or self.purpose),
             training_eligible=False, null_reasons=reasons,
+            from_role=entry.get('from_role'), to_role=entry.get('to_role'),
+            direction=entry.get('direction'), handoff_kind=entry.get('handoff_kind'),
+            message_digest=entry.get('message_digest'),
+            model_generated=False, runtime_assembled=True,
         ))
 
     def record_handoff(self, *, trajectory_id, from_role, to_role, message, node_id,
@@ -2283,15 +2332,26 @@ class LayeredTrajectory:
             'source_refs': 'not_applicable',
         }
         reasons = {key: value for key, value in reasons.items() if value is not None}
-        return self.record_view(dict(
-            run=str(run), node=str(node), origin=str(origin), parent=None,
+        parent = entry.get('parent')
+        parent_refs = list(entry.get('parent_refs') or [])
+        if parent is not None and parent not in parent_refs:
+            parent_refs.insert(0, parent)
+        if parent is not None:
+            reasons.pop('parent', None)
+        row = dict(
+            run=str(run), node=str(node), origin=str(origin), parent=parent,
             arm=str(arm), invocation=str(invocation), projection_ref=None,
             raw_ref=raw_ref, expanded_ref=None, event_ref=event_ref,
             check_refs=check_refs, source_refs=[],
             versions=self._view_versions(entry),
             purpose=str(entry.get('purpose') or self.purpose),
             training_eligible=False, null_reasons=reasons,
-        ))
+            model_generated=False, runtime_assembled=True,
+            status=entry.get('status'), stage=entry.get('stage'),
+            role=entry.get('role'), patch_digest=entry.get('patch_digest'),
+        )
+        row['parent_refs'] = parent_refs
+        return self.record_view(row)
 
     def record_verification(self, result):
         """Append a sanitized L3 verification result; never formal training evidence."""
@@ -2441,7 +2501,8 @@ class StatelessRoleInvoker:
 
     def invoke(self, role_id, projection, *, trajectory_id=None, invocation_id=None,
                run_id=None, task_id=None, attempt=1, call_kind='original',
-               response_schema=None, system_prompt=None, validator=None):
+               response_schema=None, system_prompt=None, validator=None,
+               parent=None, parent_refs=None):
         profile = role_definition(role_id)
         trajectory_id = trajectory_id or ('trajectory-' + uuid.uuid4().hex)
         invocation_id = invocation_id or ('inv-' + uuid.uuid4().hex)
@@ -2461,6 +2522,9 @@ class StatelessRoleInvoker:
             if cached_call and not cached_call.get('completed'):
                 raise RuntimeError('trace call is in flight; refusing to duplicate model call')
 
+        input_ref = None
+        call_input_digest = None
+        call_meta = {}
         try:
             request = self.build_request(role_id, projection,
                                          response_schema=response_schema,
@@ -2475,7 +2539,8 @@ class StatelessRoleInvoker:
                 self._remember(role_id=role_id, trajectory_id=trajectory_id, invocation_id=invocation_id,
                                node_id=node_id, status='REJECTED', projection=safe_projection,
                                template_digest=template_digest, error=error,
-                               run_id=effective_run_id, attempt=attempt, call_kind=call_kind)
+                               run_id=effective_run_id, attempt=attempt, call_kind=call_kind,
+                               parent=parent, parent_refs=parent_refs)
             except Exception:
                 pass
             raise
@@ -2483,6 +2548,35 @@ class StatelessRoleInvoker:
         schema_digest = digest(request['response_schema'])
         prompt_material = self._prompt_material(request)
         provider_name, model_name = _producer_identity(self.producer)
+        call_input = dict(
+            kind='layered-call-input', version=LAYERED_VERSION, role=role_id,
+            template_digest=template_digest, schema_digest=schema_digest,
+            projection=copy.deepcopy(request['projection']),
+            response_schema=copy.deepcopy(request['response_schema']),
+            role_definition=copy.deepcopy(request['role']),
+            session_policy=copy.deepcopy(request['session_policy']),
+            system_prompt_digest=digest(request['system_prompt']),
+            training_eligible=False,
+        )
+        try:
+            public(call_input)
+            if self.store is not None:
+                input_ref = self.store.artifact(call_input)
+                call_input_digest = digest(call_input)
+        except (ValueError, TypeError, OSError):
+            input_ref, call_input_digest = None, None
+
+        def _remember_ctx(**kwargs):
+            kwargs.setdefault('parent', parent)
+            kwargs.setdefault('parent_refs', parent_refs)
+            kwargs.setdefault('provider', provider_name)
+            kwargs.setdefault('model', model_name)
+            if input_ref is not None:
+                kwargs.setdefault('input_ref', input_ref)
+            for meta_key in ('sampling', 'model_version', 'model_version_source'):
+                if call_meta.get(meta_key) is not None:
+                    kwargs.setdefault(meta_key, copy.deepcopy(call_meta[meta_key]))
+            return self._remember(**kwargs)
         raw = None
         raw_safe = False
         adapted = None
@@ -2521,10 +2615,18 @@ class StatelessRoleInvoker:
                 raise ValueError('completed ledger call has no raw response artifact')
             raw = self.store.read(raw_ref)
             transport = replay_call.get('transport') or 'ledger-replay'
+            for meta_key in ('sampling', 'model_version', 'model_version_source'):
+                if replay_call.get(meta_key) is not None:
+                    call_meta[meta_key] = copy.deepcopy(replay_call[meta_key])
 
         if not ledger_already_recorded:
             try:
                 response = self._call_producer(request)
+                if isinstance(response, dict):
+                    for meta_key in ('sampling', 'model_version',
+                                     'model_version_source'):
+                        if response.get(meta_key) is not None:
+                            call_meta[meta_key] = copy.deepcopy(response[meta_key])
             except Exception as error:
                 if type(error).__name__ == 'CallCapReached':
                     # No model call was issued.  With an active ledger this is a
@@ -2536,7 +2638,7 @@ class StatelessRoleInvoker:
                             pass
                     if not ledger_active:
                         try:
-                            self._remember(
+                            _remember_ctx(
                                 role_id=role_id, trajectory_id=trajectory_id,
                                 invocation_id=invocation_id, node_id=node_id,
                                 status='REJECTED', projection=request['projection'],
@@ -2558,6 +2660,12 @@ class StatelessRoleInvoker:
                             outcome='ENVIRONMENT_INFRASTRUCTURE',
                             started_at=started_at,
                             duration_ms=int((time.monotonic() - started_monotonic) * 1000),
+                            sampling=call_meta.get('sampling'),
+                            model_version=call_meta.get('model_version'),
+                            model_version_source=call_meta.get('model_version_source'),
+                            input_ref=input_ref, input_digest=call_input_digest,
+                            template_digest=template_digest,
+                            schema_digest=schema_digest,
                         )
                         self.ledger.record_route(
                             run_id=effective_run_id, task_id=effective_task_id,
@@ -2572,7 +2680,7 @@ class StatelessRoleInvoker:
                     except Exception:
                         pass
                 try:
-                    self._remember(
+                    _remember_ctx(
                         role_id=role_id, trajectory_id=trajectory_id,
                         invocation_id=invocation_id, node_id=node_id,
                         status='REJECTED', projection=request['projection'],
@@ -2627,6 +2735,12 @@ class StatelessRoleInvoker:
                         error=error, outcome=decision['category'],
                         started_at=started_at,
                         duration_ms=int((time.monotonic() - started_monotonic) * 1000),
+                        sampling=call_meta.get('sampling'),
+                        model_version=call_meta.get('model_version'),
+                        model_version_source=call_meta.get('model_version_source'),
+                        input_ref=input_ref, input_digest=call_input_digest,
+                        template_digest=template_digest,
+                        schema_digest=schema_digest,
                     )
                 except Exception:
                     pass
@@ -2728,7 +2842,7 @@ class StatelessRoleInvoker:
                             if expanded_summary is not None:
                                 envelope['expanded_summary'] = copy.deepcopy(expanded_summary)
                             public(envelope)
-                            self._remember(role_id=role_id, trajectory_id=trajectory_id, invocation_id=invocation_id,
+                            _remember_ctx(role_id=role_id, trajectory_id=trajectory_id, invocation_id=invocation_id,
                                            node_id=node_id, status='ACCEPTED', projection=request['projection'],
                                            raw=raw if raw_safe else None, adapted=repaired_value, message=message,
                                            adaptation=adaptation_report, transport='repair',
@@ -2737,7 +2851,8 @@ class StatelessRoleInvoker:
                                            harness_context_fill=repair_fill_summary,
                                            run_id=effective_run_id, attempt=attempt, call_kind=call_kind,
                                            view=(self.view if self.view != LEGACY_VIEW else None),
-                                           expanded_summary=expanded_summary)
+                                           expanded_summary=expanded_summary,
+                                           model_generated=True)
                             return envelope
                     except Exception as repair_error:
                         repair_summary = dict(status='REPAIR_ERROR', verified=False,
@@ -2781,7 +2896,8 @@ class StatelessRoleInvoker:
                                     run_id=effective_run_id, attempt=attempt, call_kind=call_kind)
                     if repair_summary is not None:
                         remember['repair'] = copy.deepcopy(repair_summary)
-                    self._remember(**remember)
+                    remember['model_generated'] = bool(raw_safe)
+                    _remember_ctx(**remember)
                 except Exception:
                     pass
             raise
@@ -2798,6 +2914,12 @@ class StatelessRoleInvoker:
                     outcome=('UNKNOWN_INSUFFICIENT_INFO' if unknown_output else 'VALID'),
                     started_at=started_at,
                     duration_ms=int((time.monotonic() - started_monotonic) * 1000),
+                    sampling=call_meta.get('sampling'),
+                    model_version=call_meta.get('model_version'),
+                    model_version_source=call_meta.get('model_version_source'),
+                    input_ref=input_ref, input_digest=call_input_digest,
+                    template_digest=template_digest,
+                    schema_digest=schema_digest,
                 )
             except Exception:
                 pass
@@ -2833,7 +2955,7 @@ class StatelessRoleInvoker:
         if expanded_summary is not None:
             envelope['expanded_summary'] = copy.deepcopy(expanded_summary)
         public(envelope)
-        self._remember(role_id=role_id, trajectory_id=trajectory_id, invocation_id=invocation_id,
+        _remember_ctx(role_id=role_id, trajectory_id=trajectory_id, invocation_id=invocation_id,
                        node_id=node_id, status='ACCEPTED', projection=request['projection'],
                        raw=raw if raw_safe else None, adapted=adapted['value'], message=message,
                        adaptation=adapted['report'], transport=transport,
@@ -2841,7 +2963,8 @@ class StatelessRoleInvoker:
                        harness_context_fill=fill_summary,
                        run_id=effective_run_id, attempt=attempt, call_kind=call_kind,
                        view=(self.view if self.view != LEGACY_VIEW else None),
-                       expanded_summary=expanded_summary)
+                       expanded_summary=expanded_summary,
+                       model_generated=bool(raw_safe))
         recorded = True
         return envelope
 
@@ -3630,12 +3753,14 @@ class LayeredRuntime:
 
     def invoke(self, role_id, projection, *, trajectory_id=None, invocation_id=None,
                run_id=None, task_id=None, attempt=1, call_kind='original',
-               response_schema=None, system_prompt=None, validator=None):
+               response_schema=None, system_prompt=None, validator=None,
+               parent=None, parent_refs=None):
         return self.invoker.invoke(role_id, projection, trajectory_id=trajectory_id,
                                    invocation_id=invocation_id, run_id=run_id,
                                    task_id=task_id, attempt=attempt, call_kind=call_kind,
                                    response_schema=response_schema,
-                                   system_prompt=system_prompt, validator=validator)
+                                   system_prompt=system_prompt, validator=validator,
+                                   parent=parent, parent_refs=parent_refs)
 
     def request_information(self, message, **details):
         from .bidirectional_recovery import request

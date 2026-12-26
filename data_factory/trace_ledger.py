@@ -462,7 +462,9 @@ class TraceLedger:
     def finish(self, key, *, status, completed=True, provider=None, model=None,
                usage=None, prompt_text="", completion_text="", transport=None,
                raw=None, result=None, error=None, outcome=None, started_at=None,
-               finished_at=None, duration_ms=None):
+               finished_at=None, duration_ms=None, sampling=None,
+               model_version=None, model_version_source=None, input_ref=None,
+               input_digest=None, template_digest=None, schema_digest=None):
         """Persist the immutable call result and update its lookup row."""
         existing = self.get(key) or {}
         if existing.get("completed"):
@@ -514,6 +516,18 @@ class TraceLedger:
             "error": _safe_failure(error),
             "training_eligible": False,
         }
+        optional = {
+            "sampling": sampling,
+            "model_version": model_version,
+            "model_version_source": model_version_source,
+            "input_ref": input_ref,
+            "input_digest": input_digest,
+            "template_digest": template_digest,
+            "schema_digest": schema_digest,
+        }
+        for key_name, value in optional.items():
+            if value is not None:
+                record[key_name] = copy.deepcopy(value)
         public(record)
         record_id = "trace-ledger-call:" + key
         record["record_id"] = record_id
@@ -549,7 +563,10 @@ class TraceLedger:
                     provider="UNKNOWN", model="UNKNOWN", status="ACCEPTED",
                     completed=True, usage=None, prompt_text="", completion_text="",
                     transport=None, raw=None, result=None, error=None, outcome=None,
-                    started_at=None, finished_at=None, duration_ms=None):
+                    started_at=None, finished_at=None, duration_ms=None,
+                    sampling=None, model_version=None, model_version_source=None,
+                    input_ref=None, input_digest=None, template_digest=None,
+                    schema_digest=None):
         """Convenience wrapper used by fixtures to record one settled call."""
         key = self.idempotency_key(run_id, task_id, layer, attempt, call_kind)
         existing = self.get(key)
@@ -569,7 +586,12 @@ class TraceLedger:
                            prompt_text=prompt_text, completion_text=completion_text,
                            transport=transport, raw=raw, result=result, error=error,
                            outcome=outcome, started_at=started_at,
-                           finished_at=finished_at, duration_ms=duration_ms)
+                           finished_at=finished_at, duration_ms=duration_ms,
+                           sampling=sampling, model_version=model_version,
+                           model_version_source=model_version_source,
+                           input_ref=input_ref, input_digest=input_digest,
+                           template_digest=template_digest,
+                           schema_digest=schema_digest)
 
     def completed_calls(self, run_id=None):
         query = ("SELECT idempotency_key,run_id,task_id,layer,attempt,call_kind,provider,model,status,"

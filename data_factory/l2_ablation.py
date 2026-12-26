@@ -614,9 +614,24 @@ class AblationRoleProducer(base.UniversityRoleProducer):
                  rate_limit_backoff_seconds=DEFAULT_RATE_LIMIT_BACKOFF_SECONDS,
                  retry_backoff_cap_seconds=DEFAULT_RETRY_BACKOFF_CAP_SECONDS,
                  sleep=time.sleep, store=None, run_id=None, arm=None,
-                 retry_tracker=None):
+                 retry_tracker=None, temperature=DEFAULT_TEMPERATURE,
+                 top_p=None, seed=None, candidate_count=1):
         if type(max_transport_retries) is not int or max_transport_retries < 0:
             raise ValueError('max_transport_retries must be nonnegative')
+        if (isinstance(temperature, bool) or not isinstance(temperature, (int, float))
+                or temperature < 0):
+            raise ValueError('temperature must be a nonnegative number')
+        if top_p is not None and (isinstance(top_p, bool) or not isinstance(top_p, (int, float))
+                                  or not 0 < top_p <= 1):
+            raise ValueError('top_p must be in (0, 1]')
+        if seed is not None and (isinstance(seed, bool) or not isinstance(seed, int)):
+            raise ValueError('seed must be an integer')
+        if isinstance(candidate_count, bool) or not isinstance(candidate_count, int) or candidate_count < 1:
+            raise ValueError('candidate_count must be a positive integer')
+        self._temperature = temperature
+        self._top_p = top_p
+        self._seed = seed
+        self._candidate_count = candidate_count
         super().__init__(environ=environ, transport=transport, budget=budget,
                          timeout_seconds=timeout_seconds,
                          max_output_tokens=max_output_tokens,
@@ -641,11 +656,66 @@ class AblationRoleProducer(base.UniversityRoleProducer):
         self._active_context = {}
         self.request_parameters = dict(
             model=(self.model if self.configured else 'UNKNOWN'),
-            temperature=DEFAULT_TEMPERATURE,
+            temperature=temperature,
+            top_p=top_p,
+            seed=seed,
+            candidate_count=candidate_count,
             stream=False,
             response_format={'type': 'json_object'},
             max_tokens=int(max_output_tokens),
             timeout_seconds=float(timeout_seconds),
+        )
+
+    def sampling_body_fields(self):
+        fields = {}
+        if self._top_p is not None:
+            fields['top_p'] = self._top_p
+        if self._seed is not None:
+            fields['seed'] = self._seed
+        if self._candidate_count > 1:
+            fields['n'] = self._candidate_count
+        return fields
+
+    def sampling_descriptor(self, *, body_fields=None):
+        """Return the actual sampling/decoding parameters sent for one call."""
+        fields = dict(body_fields if body_fields is not None else self.sampling_body_fields())
+        sent = ['temperature', 'max_tokens', 'stream', 'response_format']
+        for key in ('top_p', 'seed', 'n'):
+            if key in fields:
+                sent.append(key)
+        not_sent = {}
+        if 'top_p' not in fields:
+            not_sent['top_p'] = 'not_configured'
+        if 'seed' not in fields:
+            not_sent['seed'] = 'not_configured'
+        if 'n' not in fields:
+            not_sent['n'] = 'single_candidate' if self._candidate_count == 1 else 'not_sent'
+        body = dict(
+            model=(self._model if self.configured else 'UNKNOWN'),
+            temperature=self._temperature,
+            stream=False,
+            response_format={'type': 'json_object'},
+            max_tokens=int(self._max_output_tokens),
+        )
+        body.update(fields)
+        return dict(
+            schema='lw-sampling-0.1',
+            source='producer_config',
+            temperature=self._temperature,
+            top_p=self._top_p,
+            seed=self._seed,
+            candidate_count=self._candidate_count,
+            max_tokens=int(self._max_output_tokens),
+            stream=False,
+            response_format={'type': 'json_object'},
+            timeout_seconds=float(self._timeout),
+            max_transport_retries=int(self.max_transport_retries),
+            supported_parameters=['temperature', 'top_p', 'seed', 'candidate_count',
+                                  'max_tokens', 'stream', 'response_format'],
+            sent_parameters=sent,
+            not_sent=not_sent,
+            request_fields_digest=digest(body),
+            training_eligible=False,
         )
 
     def _set_context(self, task_id, layer, kind):
@@ -705,11 +775,12 @@ class AblationRoleProducer(base.UniversityRoleProducer):
                 {'role': 'system', 'content': system},
                 {'role': 'user', 'content': canonical(visible)},
             ],
-            'temperature': DEFAULT_TEMPERATURE,
+            'temperature': self._temperature,
             'stream': False,
             'response_format': {'type': 'json_object'},
             'max_tokens': self._max_output_tokens,
         }
+        body.update(self.sampling_body_fields())
         headers = {'Authorization': 'Bearer ' + self._api_key, 'Content-Type': 'application/json'}
         last_error = None
         for attempt_index in range(self.max_transport_retries + 1):
@@ -751,6 +822,7 @@ class AblationRoleProducer(base.UniversityRoleProducer):
                                 'usage': usage,
                                 'transport': 'http' if self._transport is None else 'http_fixture',
                                 'model': self._model,
+                                'sampling': self.sampling_descriptor(),
                             }
             last_error = error
             reason, _ = self._transient(error)

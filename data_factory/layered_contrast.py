@@ -517,7 +517,12 @@ class UniversityRoleProducer:
             'output_instruction': 'Return exactly one JSON object matching response_schema. Do not add prose.',
         }
         result = self._post_result(system=system, visible=visible, role_id=role_id, kind='initial')
-        return {'data': result['content'], 'transport': result['transport'], 'usage': result['usage']}
+        payload = {'data': result['content'], 'transport': result['transport'],
+                   'usage': result['usage']}
+        for key in ('model', 'model_version', 'model_version_source', 'sampling', 'request'):
+            if key in result:
+                payload[key] = result[key]
+        return payload
 
     def repair(self, *, role_id, response_schema, packet):
         template = layered.load_role_template(role_id)
@@ -538,7 +543,15 @@ class UniversityRoleProducer:
             'repair_instruction': 'Return one corrected JSON object matching response_schema only.',
         }
         result = self._post_result(system=system, visible=visible, role_id=role_id, kind='repair')
-        return {'data': result['content'], 'transport': result['transport'], 'usage': result['usage']}
+        payload = {'data': result['content'], 'transport': result['transport'],
+                   'usage': result['usage']}
+        for key in ('model', 'model_version', 'model_version_source', 'sampling', 'request'):
+            if key in result:
+                payload[key] = result[key]
+        if 'request' not in payload:
+            payload['request'] = {'system': system, 'visible': copy.deepcopy(visible),
+                                  'response_schema': copy.deepcopy(response_schema)}
+        return payload
 
 
 class DeepSeekRepairProducer(UniversityRoleProducer):
@@ -626,7 +639,8 @@ class RoleRepairAdapter:
                     operation_id=operation_id, reason=str(reason), training_eligible=False)
 
     def _record_result(self, item, *, operation_id, status, verified, role_id,
-                       transport, adaptation=None, failure_detail=None):
+                       transport, adaptation=None, failure_detail=None,
+                       input_ref=None, raw_ref=None, call_meta=None):
         result = dict(
             kind='layered-contrast-repair-result', version=VERSION,
             item_id=item['item_id'], operation_id=operation_id, role=role_id,
@@ -634,6 +648,15 @@ class RoleRepairAdapter:
             adaptation=copy.deepcopy(adaptation), failure=failure_detail,
             call_kind='repair', training_eligible=False,
         )
+        if input_ref is not None:
+            result['input_ref'] = input_ref
+        if raw_ref is not None:
+            result['raw_ref'] = raw_ref
+        for key in ('provider', 'model', 'model_version', 'model_version_source'):
+            if isinstance(call_meta, dict) and call_meta.get(key) is not None:
+                result[key] = call_meta[key]
+        if isinstance(call_meta, dict) and call_meta.get('sampling') is not None:
+            result['sampling'] = copy.deepcopy(call_meta['sampling'])
         public(result)
         record_id = 'layered-contrast-repair:' + digest([item['item_id'], operation_id]) + ':result'
         self.store.append('raw', record_id, result)
@@ -684,6 +707,58 @@ class RoleRepairAdapter:
         self.replayed_repairs += 1
         return copy.deepcopy(outcome)
 
+    def _repair_input(self, *, role_id, item_id, operation_id, template, schema, packet,
+                      raw_result):
+        """Persist the exact repair input (or a digest-only fallback) without secrets."""
+        meta = raw_result if isinstance(raw_result, dict) else {}
+        request = meta.get('request') if isinstance(meta.get('request'), dict) else {}
+        visible = (copy.deepcopy(request.get('visible'))
+                   if request.get('visible') is not None
+                   else copy.deepcopy(packet.get('visible') or {}))
+        system_text = request.get('system') if isinstance(request.get('system'), str) else template
+        payload = dict(
+            kind='repair-call-input', version=VERSION, role=role_id,
+            item_id=item_id, operation_id=operation_id,
+            system_prompt=system_text,
+            system_prompt_digest=digest(system_text or ''),
+            visible=visible,
+            response_schema=copy.deepcopy(schema),
+            failure=copy.deepcopy(packet.get('failure')),
+            last_failed_candidate=copy.deepcopy(packet.get('last_failed_candidate')),
+            training_eligible=False,
+        )
+        try:
+            public(payload)
+            return self.store.artifact(payload), payload
+        except (ValueError, TypeError):
+            safe_payload = copy.deepcopy(payload)
+            safe_payload.pop('system_prompt', None)
+            safe_payload['system_prompt_withheld'] = 'sensitive prompt: digest only'
+            public(safe_payload)
+            return self.store.artifact(safe_payload), safe_payload
+
+    def _repair_call_metadata(self, raw_result, *, provider_name, model_name):
+        meta = raw_result if isinstance(raw_result, dict) else {}
+        descriptor = getattr(self.repair_producer, 'sampling_descriptor', None)
+        sampling = meta.get('sampling')
+        if sampling is None and callable(descriptor):
+            try:
+                sampling = descriptor()
+            except Exception:
+                sampling = None
+        model_version = meta.get('model_version')
+        source = meta.get('model_version_source')
+        if model_version is None:
+            model_version = getattr(self.repair_producer, 'model', None) or model_name
+            source = 'configured'
+        return dict(
+            provider=meta.get('provider') or provider_name,
+            model=model_name,
+            model_version=model_version,
+            model_version_source=source,
+            sampling=copy.deepcopy(sampling),
+        )
+
     def stage(self, item_id, *, operation_id, operator_enabled=False, execution_ready=False,
               response_schema=None, validate=None, validate_label=None, ledger_context=None):
         if not operator_enabled or not execution_ready or not callable(validate):
@@ -724,6 +799,27 @@ class RoleRepairAdapter:
         prompt_material = template + '\n' + canonical(dict(
             role=role_id, response_schema=schema, repair_packet=packet,
         ))
+        template_digest = digest(template or '')
+        schema_digest = digest(schema)
+
+        def _persist_repair_input(result_obj):
+            try:
+                ref, payload = self._repair_input(
+                    role_id=role_id, item_id=item_id, operation_id=operation_id,
+                    template=template, schema=schema, packet=packet,
+                    raw_result=result_obj)
+                return ref, digest(payload)
+            except Exception:
+                return None, None
+
+        def _raw_artifact_ref(value):
+            if value is None:
+                return None
+            try:
+                public(value)
+                return self.store.artifact(value)
+            except (ValueError, TypeError):
+                return None
 
         ledger_active = False
         ledger_key = None
@@ -781,11 +877,20 @@ class RoleRepairAdapter:
                                 failure_detail=detail)
             if ledger_active:
                 try:
+                    call_meta = self._repair_call_metadata(
+                        None, provider_name=provider_name, model_name=model_name)
+                    input_ref, input_digest = _persist_repair_input(None)
                     self.ledger.finish(
                         ledger_key, status='PROVIDER_ERROR', completed=True,
-                        provider=provider_name, model=model_name, usage=None,
+                        provider=call_meta.get('provider') or provider_name,
+                        model=call_meta.get('model') or model_name, usage=None,
                         prompt_text=prompt_material, completion_text='',
                         transport=transport, result=copy.deepcopy(outcome), error=error,
+                        sampling=call_meta.get('sampling'),
+                        model_version=call_meta.get('model_version'),
+                        model_version_source=call_meta.get('model_version_source'),
+                        input_ref=input_ref, input_digest=input_digest,
+                        template_digest=template_digest, schema_digest=schema_digest,
                     )
                 except Exception:
                     pass
@@ -801,11 +906,20 @@ class RoleRepairAdapter:
                                 failure_detail=detail)
             if ledger_active:
                 try:
+                    call_meta = self._repair_call_metadata(
+                        None, provider_name=provider_name, model_name=model_name)
+                    input_ref, input_digest = _persist_repair_input(None)
                     self.ledger.finish(
                         ledger_key, status='PROVIDER_ERROR', completed=True,
-                        provider=provider_name, model=model_name, usage=None,
+                        provider=call_meta.get('provider') or provider_name,
+                        model=call_meta.get('model') or model_name, usage=None,
                         prompt_text=prompt_material, completion_text='',
                         transport=transport, result=copy.deepcopy(outcome), error=error,
+                        sampling=call_meta.get('sampling'),
+                        model_version=call_meta.get('model_version'),
+                        model_version_source=call_meta.get('model_version_source'),
+                        input_ref=input_ref, input_digest=input_digest,
+                        template_digest=template_digest, schema_digest=schema_digest,
                     )
                 except Exception:
                     pass
@@ -819,6 +933,10 @@ class RoleRepairAdapter:
             raw = raw_result
             usage = None
             actual_transport = transport
+        call_meta = self._repair_call_metadata(
+            raw_result, provider_name=provider_name, model_name=model_name)
+        input_ref, input_digest = _persist_repair_input(raw_result)
+        raw_output_ref = _raw_artifact_ref(raw)
         self.repair_attempts += 1
         completion_material = raw if isinstance(raw, str) else canonical(raw)
         try:
@@ -834,19 +952,30 @@ class RoleRepairAdapter:
             detail = _safe_failure(error, 'layered_contrast.repair')
             outcome = dict(status='REJECTED', verified=False, item_id=item_id,
                            operation_id=operation_id, error_type=type(error).__name__,
-                           transport=actual_transport, training_eligible=False)
+                           transport=actual_transport, input_ref=input_ref,
+                           raw_ref=raw_output_ref, training_eligible=False)
+            for key in ('provider', 'model', 'model_version', 'model_version_source'):
+                if call_meta.get(key) is not None:
+                    outcome[key] = call_meta[key]
             self._record_result(item, operation_id=operation_id, status='REJECTED',
                                 verified=False, role_id=role_id, transport=actual_transport,
-                                failure_detail=detail)
+                                failure_detail=detail, input_ref=input_ref,
+                                raw_ref=raw_output_ref, call_meta=call_meta)
             if ledger_active:
                 try:
                     self.ledger.finish(
                         ledger_key, status='REJECTED', completed=True,
-                        provider=provider_name, model=model_name, usage=usage,
+                        provider=call_meta.get('provider') or provider_name,
+                        model=call_meta.get('model') or model_name, usage=usage,
                         prompt_text=prompt_material, completion_text=completion_material,
                         transport=actual_transport,
                         raw=raw if isinstance(raw, (str, dict, list, int, float, bool, type(None))) else None,
                         result=copy.deepcopy(outcome), error=error,
+                        sampling=call_meta.get('sampling'),
+                        model_version=call_meta.get('model_version'),
+                        model_version_source=call_meta.get('model_version_source'),
+                        input_ref=input_ref, input_digest=input_digest,
+                        template_digest=template_digest, schema_digest=schema_digest,
                     )
                 except Exception:
                     pass
@@ -855,19 +984,30 @@ class RoleRepairAdapter:
         outcome = dict(status='VERIFIED', verified=True, item_id=item_id,
                        operation_id=operation_id, output=copy.deepcopy(value),
                        adaptation=copy.deepcopy(adapted['report']),
-                       transport=actual_transport, training_eligible=False)
+                       transport=actual_transport, input_ref=input_ref,
+                       raw_ref=raw_output_ref, training_eligible=False)
+        for key in ('provider', 'model', 'model_version', 'model_version_source'):
+            if call_meta.get(key) is not None:
+                outcome[key] = call_meta[key]
         self._record_result(item, operation_id=operation_id, status='VERIFIED',
                             verified=True, role_id=role_id, transport=actual_transport,
-                            adaptation=adapted['report'])
+                            adaptation=adapted['report'], input_ref=input_ref,
+                            raw_ref=raw_output_ref, call_meta=call_meta)
         if ledger_active:
             try:
                 self.ledger.finish(
                     ledger_key, status='VERIFIED', completed=True,
-                    provider=provider_name, model=model_name, usage=usage,
+                    provider=call_meta.get('provider') or provider_name,
+                    model=call_meta.get('model') or model_name, usage=usage,
                     prompt_text=prompt_material, completion_text=completion_material,
                     transport=actual_transport,
                     raw=raw if isinstance(raw, (str, dict, list, int, float, bool, type(None))) else None,
                     result=copy.deepcopy(outcome), outcome='VALID',
+                    sampling=call_meta.get('sampling'),
+                    model_version=call_meta.get('model_version'),
+                    model_version_source=call_meta.get('model_version_source'),
+                    input_ref=input_ref, input_digest=input_digest,
+                    template_digest=template_digest, schema_digest=schema_digest,
                 )
             except Exception:
                 pass

@@ -427,6 +427,10 @@ def build_run_manifest(
     tool_definitions: Any = None,
     visible_scope: Any = None,
     budget_caps: Any = None,
+    sampling: Any = None,
+    model_version: Any = None,
+    model_version_source: Any = None,
+    unknown_reasons: Any = None,
 ) -> dict:
     """Build a sanitized, immutable-ready TRACE run manifest (pure function)."""
 
@@ -444,6 +448,9 @@ def build_run_manifest(
         "tool_definitions": tool_definitions,
         "visible_scope": visible_scope,
         "budget_caps": budget_caps,
+        "sampling": sampling,
+        "model_version": model_version,
+        "model_version_source": model_version_source,
     }
     sanitized, redactions, replay_exact = redact_payload(inputs)
 
@@ -466,12 +473,19 @@ def build_run_manifest(
         "tool_definitions_digest": "UNKNOWN",
         "visible_scope": _unknown_if_missing(sanitized["visible_scope"]),
         "budget_caps": _unknown_if_missing(sanitized["budget_caps"]),
+        "sampling": _unknown_if_missing(sanitized["sampling"]),
+        "sampling_digest": "UNKNOWN",
+        "model_version": _unknown_if_missing(sanitized["model_version"]),
+        "model_version_source": _unknown_if_missing(sanitized["model_version_source"]),
+        "visible_scope_digest": "UNKNOWN",
+        "unknown_reasons": copy.deepcopy(unknown_reasons or {}),
         "redactions": redactions,
         "replay_exact": replay_exact,
         "training_eligible": False,
     }
     manifest, _ = _store_safe_manifest_view(manifest)
-    for field in ("search", "harness_limits", "tool_definitions"):
+    for field in ("search", "harness_limits", "tool_definitions",
+                  "sampling", "visible_scope"):
         value = manifest[field]
         manifest[f"{field}_digest"] = (
             "UNKNOWN" if value == "UNKNOWN" else _digest_value(value)
@@ -1211,6 +1225,20 @@ def record_view(store: Any, row: dict) -> str:
     quarantine_reasons.extend(_parent_reasons(store, parent))
     if parent is None:
         null_reasons.setdefault("parent", "root")
+    parent_refs = []
+    supplied_parent_refs = row.get("parent_refs")
+    if supplied_parent_refs is not None:
+        if not isinstance(supplied_parent_refs, (list, tuple)):
+            raise ValueError("record_view parent_refs must be a list")
+        for index, ref in enumerate(supplied_parent_refs):
+            if not isinstance(ref, str) or not ref.strip():
+                quarantine_reasons.append(f"invalid_parent_ref:{index}")
+                continue
+            parent_refs.append(ref)
+            for reason in _parent_reasons(store, ref):
+                quarantine_reasons.append(f"parent_refs[{index}]:{reason}")
+    if not parent_refs and "parent_refs" in row:
+        null_reasons.setdefault("parent_refs", "root")
     for field in ("projection_ref", "raw_ref", "expanded_ref", "event_ref"):
         value = row.get(field)
         if value is None:
@@ -1275,6 +1303,8 @@ def record_view(store: Any, row: dict) -> str:
     body["replay_exact"] = replay_exact
     body["redaction_rules_version"] = REDACTION_RULES_VERSION
     body["parent"] = copy.deepcopy(redacted.get("parent"))
+    if "parent_refs" in row or parent_refs:
+        body["parent_refs"] = copy.deepcopy(parent_refs)
     for field in ("projection_ref", "raw_ref", "expanded_ref", "event_ref"):
         body[field] = copy.deepcopy(redacted.get(field))
     body["check_refs"] = copy.deepcopy(redacted.get("check_refs"))

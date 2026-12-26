@@ -328,7 +328,8 @@ def resume_attempt(runtime, task_id, role):
 
 
 def resume(runtime, recovery, projection, *, invocation_id=None, verify_result=None,
-           attempt=None, response_schema=None, system_prompt=None, validator=None):
+           attempt=None, response_schema=None, system_prompt=None, validator=None,
+           parent=None, parent_refs=None):
     """Resume exactly the original role/node with a caller-built closed projection.
 
     Optional ``response_schema``/``system_prompt``/``validator`` let a caller
@@ -360,7 +361,8 @@ def resume(runtime, recovery, projection, *, invocation_id=None, verify_result=N
                                 call_kind='compensation',
                                 response_schema=response_schema,
                                 system_prompt=system_prompt,
-                                validator=validator)
+                                validator=validator,
+                                parent=parent, parent_refs=parent_refs)
     except Exception as error:
         _record(runtime, request_id, 'RESUME_FAILED', task_id=recovery['task_id'],
                 node_id=node, role=role, error_type=type(error).__name__)

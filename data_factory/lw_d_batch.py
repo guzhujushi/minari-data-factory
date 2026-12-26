@@ -36,7 +36,8 @@ from .trace_capture import (
     verify_trace_completeness,
 )
 from .trace_ledger import TraceLedger, classify_failure
-from .lw_d_role_worker import LwDRoleWorker
+from .lw_d_role_worker import (
+    LwDRoleWorker, _find_invocation_view, record_role_decision_candidate)
 
 MANIFEST_VERSION = 'lw-d-batch-v1'
 ROUTE = 'lw/0.1-D'
@@ -464,11 +465,30 @@ class ScriptedLWProducer:
     """Offline fixture producer keyed by role (original then resumed calls)."""
 
     mode = 'offline-fixture'
+    provider = 'offline-fixture'
+    model = 'offline-fixture'
+    model_version = 'offline-fixture'
+    model_version_source = 'offline-fixture'
+    configured = False
+    temperature = None
+    top_p = None
+    seed = None
+    candidate_count = 1
 
     def __init__(self, scripts):
         self.scripts = copy.deepcopy(scripts)
         self.used = {role: 0 for role in ('L1', 'L2', 'L3')}
         self.fingerprint = digest(_fingerprint_value(scripts))
+
+    def sampling_descriptor(self):
+        return dict(
+            schema='lw-sampling-0.1', source='offline-fixture', applies=False,
+            provider='offline-fixture', model='offline-fixture',
+            temperature=None, top_p=None, seed=None, candidate_count=1,
+            max_tokens=None, stream=False, response_format=None,
+            supported_parameters=[], sent_parameters=[],
+            not_sent={'live_sampling': 'offline-fixture: no model call issued'},
+            training_eligible=False)
 
     def propose(self, request):
         role = (request.get('role') or {}).get('id')
@@ -483,19 +503,36 @@ class ScriptedLWProducer:
         self.used[role] += 1
         content = item(request.get('projection') or {}, request) if callable(item) else item
         return dict(data=copy.deepcopy(content), transport='offline-fixture',
-                    usage={'prompt_tokens': 0, 'completion_tokens': 0, 'total_tokens': 0})
+                    usage={'prompt_tokens': 0, 'completion_tokens': 0, 'total_tokens': 0},
+                    model=self.model, model_version=self.model_version,
+                    model_version_source=self.model_version_source,
+                    sampling=self.sampling_descriptor())
 
 
 class LwTraceRecorder:
     """Append TRACE completeness records for the lw/0.1 D-route lane."""
 
-    def __init__(self, store, run_id, *, mode):
+    def __init__(self, store, run_id, *, mode, sampling=None, model_version=None,
+                 manifest=None):
         self.store, self.run_id, self.mode = store, run_id, mode
+        self.sampling = copy.deepcopy(sampling) if sampling is not None else None
+        self.model_version = model_version
+        self.manifest = copy.deepcopy(manifest) if isinstance(manifest, dict) else None
         self.call_keys = set()
         self.tool_keys = set()
 
+    def _repro_fields(self):
+        manifest = self.manifest if isinstance(self.manifest, dict) else {}
+        fields = {}
+        for key in ('manifest_digest', 'repo_commit', 'tool_definitions_digest',
+                    'visible_scope_digest', 'sampling_digest', 'model_version'):
+            if manifest.get(key) is not None:
+                fields[key] = manifest.get(key)
+        return {'reproducibility': fields} if fields else {}
+
     def append(self, suffix, row):
-        row = dict(row, run_id=self.run_id, training_eligible=False)
+        row = dict(row, run_id=self.run_id, training_eligible=False,
+                   **self._repro_fields())
         public(row)
         record_id = 'lw-d-trace:' + digest([self.run_id, suffix])
         self.store.append('raw', record_id, row)
@@ -509,7 +546,9 @@ class LwTraceRecorder:
             kind='teacher-visible-input', task_id=task_id, role=role,
             attempt=attempt, call_kind=call_kind, call_key=call_key,
             projection_ref=ref, projection_digest=digest(projection),
-            mode=self.mode, training_eligible=False))
+            mode=self.mode, model_version=self.model_version,
+            sampling=copy.deepcopy(self.sampling),
+            training_eligible=False))
 
     def proposal_and_settlement(self, *, task_id, role, attempt, call_kind,
                                 message, ledger_row, error=None):
@@ -529,7 +568,14 @@ class LwTraceRecorder:
             kind='teacher-model-settlement', task_id=task_id, role=role,
             attempt=attempt, call_kind=call_kind, call_key=call_key,
             provider=row.get('provider') or 'unknown',
-            model=row.get('model') or 'unknown', status=status,
+            model=row.get('model') or 'unknown',
+            model_version=row.get('model_version') or self.model_version,
+            model_version_source=row.get('model_version_source'),
+            sampling=copy.deepcopy(row.get('sampling') or self.sampling),
+            input_ref=row.get('input_ref'),
+            template_digest=row.get('template_digest'),
+            schema_digest=row.get('schema_digest'),
+            status=status,
             prompt_tokens=int(row.get('prompt_tokens') or 0),
             completion_tokens=int(row.get('completion_tokens') or 0),
             total_tokens=int(row.get('total_tokens') or 0),
@@ -566,6 +612,12 @@ class LwTraceRecorder:
                     attempt=attempt, call_kind=call_kind, call_key=call_key,
                     provider=row.get('provider') or 'unknown',
                     model=row.get('model') or 'unknown',
+                    model_version=row.get('model_version') or self.model_version,
+                    model_version_source=row.get('model_version_source'),
+                    sampling=copy.deepcopy(row.get('sampling') or self.sampling),
+                    input_ref=row.get('input_ref'),
+                    template_digest=row.get('template_digest'),
+                    schema_digest=row.get('schema_digest'),
                     status=row.get('status') or 'UNKNOWN',
                     prompt_tokens=int(row.get('prompt_tokens') or 0),
                     completion_tokens=int(row.get('completion_tokens') or 0),
@@ -574,6 +626,44 @@ class LwTraceRecorder:
                     transport=row.get('transport') or 'unknown',
                     cache_hit=bool(row.get('replay')),
                     training_eligible=False))
+            if call_kind == 'repair':
+                visible_id = 'lw-d-trace:' + digest(
+                    [self.run_id, 'visible:' + str(call_key)])
+                if row.get('input_ref') and not self.store.get('raw', visible_id):
+                    self.call_keys.add(call_key)
+                    input_digest = row.get('input_digest')
+                    if not input_digest:
+                        try:
+                            input_digest = digest(self.store.read(row.get('input_ref')))
+                        except Exception:
+                            input_digest = None
+                    self.append('visible:' + str(call_key), dict(
+                        kind='teacher-visible-input', task_id=task_id,
+                        role=role, attempt=attempt, call_kind='repair',
+                        call_key=call_key,
+                        projection_ref=row.get('input_ref'),
+                        projection_digest=input_digest,
+                        template_digest=row.get('template_digest'),
+                        schema_digest=row.get('schema_digest'),
+                        mode=self.mode,
+                        model_version=(row.get('model_version')
+                                       or self.model_version),
+                        sampling=copy.deepcopy(row.get('sampling') or self.sampling),
+                        training_eligible=False))
+                repair_io_id = 'lw-d-trace:' + digest(
+                    [self.run_id, 'repair_io:' + str(call_key)])
+                if not self.store.get('raw', repair_io_id):
+                    self.append('repair_io:' + str(call_key), dict(
+                        kind='teacher-repair-call-io', task_id=task_id,
+                        role=role, attempt=attempt, call_kind='repair',
+                        call_key=call_key, input_ref=row.get('input_ref'),
+                        raw_ref=row.get('raw_ref'), result_ref=row.get('result_ref'),
+                        provider=row.get('provider'), model=row.get('model'),
+                        model_version=row.get('model_version') or self.model_version,
+                        sampling=copy.deepcopy(row.get('sampling') or self.sampling),
+                        status=row.get('status') or 'UNKNOWN',
+                        transport=row.get('transport') or 'unknown',
+                        training_eligible=False))
 
     def record_tools(self, *, task_id, request_id):
         rows = [row for row in self.store.records('raw')
@@ -606,6 +696,409 @@ class LwTraceRecorder:
             excluded_reconciled_settlements=int(
                 verified.get('excluded_reconciled_settlements') or 0),
             training_eligible=False)
+
+
+def _current_view_versions():
+    """Real formal-library snapshot digests for view-record versions."""
+    executor = ablation._retrieval_executor()
+    catalog_digest = digest(executor.catalog)
+    provider_digest = digest(executor.providers)
+    executor_snapshot_digest = digest(executor.snapshot)
+    catalog_snapshot_version = digest(dict(
+        catalog_digest=catalog_digest,
+        catalog_count=len(executor.catalog),
+        provider_digest=provider_digest,
+        provider_count=len(executor.providers),
+        executor_snapshot_digest=executor_snapshot_digest))
+    return dict(
+        catalog=catalog_digest, provider=provider_digest,
+        catalog_snapshot=catalog_snapshot_version,
+        executor_snapshot=executor_snapshot_digest), catalog_snapshot_version
+
+
+def _repo_commit():
+    """Return the current local git commit without network or secret access."""
+    try:
+        git_dir = ROOT / '.git'
+        if git_dir.is_file():
+            text = git_dir.read_text('utf-8').strip()
+            if text.startswith('gitdir:'):
+                git_dir = (ROOT / text.split(':', 1)[1].strip()).resolve()
+        head = (git_dir / 'HEAD').read_text('utf-8').strip()
+        if re.fullmatch(r'[0-9a-f]{40}', head):
+            return head
+        if head.startswith('ref: '):
+            ref = head[5:].strip()
+            ref_path = git_dir / ref
+            if ref_path.is_file():
+                value = ref_path.read_text('utf-8').strip()
+                if re.fullmatch(r'[0-9a-f]{40}', value):
+                    return value
+            packed = git_dir / 'packed-refs'
+            if packed.is_file():
+                for line in packed.read_text('utf-8').splitlines():
+                    parts = line.split()
+                    if len(parts) >= 2 and parts[1] == ref and re.fullmatch(r'[0-9a-f]{40}', parts[0]):
+                        return parts[0]
+    except OSError:
+        pass
+    return 'UNKNOWN'
+
+
+def _tool_definitions_snapshot():
+    """Deterministic tool/role surface contract for the manifest."""
+    roles = {}
+    for role_id in layered.ROLE_IDS:
+        definition = layered.role_definition(role_id)
+        roles[role_id] = {key: copy.deepcopy(definition.get(key)) for key in (
+            'name', 'display_name', 'layer_index', 'description', 'allowed_tools',
+            'can_edit', 'can_execute', 'output_schema', 'projection_schema')
+            if key in definition}
+    l0_tools = layered.L0ReadOnlyTools({}).definitions()
+    public(l0_tools)
+    return dict(
+        schema='lw-tool-definitions-0.1',
+        roles=roles,
+        l0_read_only_tools=l0_tools,
+        other_model_tools=[],
+        response_schema_binding=dict(role_specific=True,
+                                     recorded_in='teacher-visible-input'),
+        training_eligible=False)
+
+
+def _visible_scope_snapshot(jobs):
+    """Explicit visibility contract for the run manifest (no hidden oracle)."""
+    return dict(
+        schema='lw-visible-scope-0.1',
+        mode='closed-per-role-projection',
+        roles={
+            'L0': dict(fields=['projection', 'tool_observations'],
+                       tools=list(layered.L0_TOOL_NAMES),
+                       model_generated=False),
+            'L1': dict(fields=['node_id', 'task', 'constraints', 'context'],
+                       includes_private_evaluator=False),
+            'L2': dict(fields=['node_id', 'bcs', 'symbol_scope', 'candidates', 'feedback'],
+                       compact=True, candidate_alias_limit=64,
+                       includes_full_retrieval_evidence=False),
+            'L3': dict(fields=['node_id', 'task', 'source_context', 'bcs', 'plan',
+                               'candidates', 'symbol_scope', 'path', 'region',
+                               'base_hash', 'plan_handoff', 'require_fidelity',
+                               'accountability_ids'],
+                       includes_private_evaluator=False),
+        },
+        excluded=['full_reference', 'hidden_cases', 'hidden_obligations',
+                  'expected_semantics', 'answer_leak_terms', 'private_canary',
+                  'recovery_sources_before_recovery'],
+        task_ids=[str(row['id']) for row in jobs],
+        actual_projection_digests_recorded_in='teacher-visible-input',
+        private_evaluator_refs_visible_to_teacher=False,
+        training_eligible=False)
+
+
+def _producer_sampling_profile(producer, *, provenance):
+    if producer is None:
+        return None
+    descriptor = getattr(producer, 'sampling_descriptor', None)
+    if callable(descriptor):
+        try:
+            profile = copy.deepcopy(descriptor())
+            profile.setdefault('applies', True)
+            return profile
+        except Exception:
+            pass
+    return dict(
+        schema='lw-sampling-0.1', source=str(getattr(producer, 'mode', provenance)),
+        provider=getattr(producer, 'provider', None),
+        model=getattr(producer, 'model', None),
+        temperature=getattr(producer, 'temperature', None),
+        top_p=getattr(producer, 'top_p', None),
+        seed=getattr(producer, 'seed', None),
+        candidate_count=int(getattr(producer, 'candidate_count', 1)),
+        supported_parameters=[], sent_parameters=[], not_sent={},
+        applies=True, training_eligible=False)
+
+
+def _sampling_snapshot(teacher, repair_teacher, harness_limits, *, provenance):
+    teacher_profile = _producer_sampling_profile(teacher, provenance=provenance)
+    if teacher_profile is None:
+        teacher_profile = dict(
+            schema='lw-sampling-0.1', source=provenance,
+            provider='offline-fixture', model='offline-fixture',
+            temperature=None, top_p=None, seed=None, candidate_count=1,
+            max_tokens=None, stream=False, response_format=None,
+            supported_parameters=[], sent_parameters=[],
+            not_sent={'live_sampling': 'offline-fixture: no model call issued'},
+            applies=False, training_eligible=False)
+    repair_profile = _producer_sampling_profile(repair_teacher, provenance=provenance)
+    return dict(
+        schema='lw-sampling-0.1', provenance=provenance,
+        candidate_count=int(harness_limits.get(
+            'candidate_count',
+            getattr(teacher, 'candidate_count', 1) if teacher is not None else 1)),
+        teacher=teacher_profile, repair=repair_profile,
+        temperature=teacher_profile.get('temperature'),
+        top_p=teacher_profile.get('top_p'),
+        seed=teacher_profile.get('seed'),
+        max_tokens=teacher_profile.get('max_tokens'),
+        stream=teacher_profile.get('stream'),
+        response_format=copy.deepcopy(teacher_profile.get('response_format')),
+        supported_parameters=list(teacher_profile.get('supported_parameters') or []),
+        sent_parameters=list(teacher_profile.get('sent_parameters') or []),
+        not_sent=copy.deepcopy(teacher_profile.get('not_sent') or {}),
+        applies=teacher_profile.get('applies', False),
+        training_eligible=False)
+
+
+def _model_version_snapshot(teacher, *, provenance):
+    if teacher is None:
+        return 'offline-fixture', 'offline-fixture'
+    model = getattr(teacher, 'model', None) or (
+        'offline-fixture' if provenance == 'offline-fixture' else 'UNKNOWN')
+    version = getattr(teacher, 'model_version', None) or model
+    source = getattr(teacher, 'model_version_source', None) or (
+        'configured' if provenance != 'offline-fixture' else 'offline-fixture')
+    return version, source
+
+
+def _task_source_refs(store, *, run_id, task_id):
+    refs = []
+    for row in store.records('raw'):
+        if not isinstance(row, dict):
+            continue
+        if (row.get('kind') == 'lw-d-validated-source'
+                and str(row.get('task_id')) == str(task_id)):
+            source_ref = 'lw-d-role-source:' + digest(
+                [run_id, task_id, row.get('public_task_digest')])
+            license_ref = 'lw-d-role-license:' + digest(
+                [run_id, task_id, row.get('license') or 'local_authored_internal'])
+            contamination_ref = 'lw-d-role-contamination:' + digest(
+                [run_id, task_id, 'experiment-only'])
+            review_ref = 'lw-d-role-review:' + digest([run_id, task_id, source_ref])
+            refs = [
+                dict(ref=source_ref, kind='validated_source',
+                     source_kind=row.get('source_kind'),
+                     public_task_digest=row.get('public_task_digest'),
+                     training_eligible=False),
+                dict(ref=review_ref, kind='role_task_review',
+                     decision='ACCEPTED', scope='role_task',
+                     formal_admission=False, training_eligible=False),
+                dict(ref=license_ref, kind='license_evidence',
+                     license=row.get('license') or 'local_authored_internal',
+                     training_eligible=False),
+                dict(ref=contamination_ref, kind='contamination_evidence',
+                     status='EXPERIMENT_ONLY_NOT_FORMAL_CLEARANCE',
+                     training_eligible=False),
+            ]
+            break
+    return refs
+
+
+def _record_handoff_view(runtime, message, to_role, local_projection, trajectory_id):
+    """Create the existing Runtime handoff + handoff view; fall back safely."""
+    try:
+        projection = runtime.handoff(
+            message, to_role, local_projection=copy.deepcopy(local_projection),
+            trajectory_id=trajectory_id)
+        from_role = message.get('role')
+        suffix = message.get('invocation_id') or digest(message.get('content'))
+        expected = '%s->%s:%s' % (from_role, to_role, suffix)
+        view = runtime.trajectory.find_view(expected)
+        if view is None:
+            for row in reversed(runtime.trajectory.views):
+                if (row.get('kind') == 'lw-view-record'
+                        and row.get('from_role') == from_role
+                        and row.get('to_role') == to_role):
+                    view = row
+                    break
+        return projection, (view or {}).get('record_id')
+    except Exception as error:
+        row = dict(kind='lw-d-lineage-recording-fallback',
+                   run_id=runtime.run_id, task_id=message.get('node_id'),
+                   from_role=message.get('role'), to_role=to_role,
+                   error_type=type(error).__name__, training_eligible=False)
+        public(row)
+        if runtime.store is not None:
+            runtime.store.append('raw', 'lw-d-lineage-fallback:' + digest(
+                [runtime.run_id, message.get('invocation_id'), to_role,
+                 type(error).__name__]), row)
+        return copy.deepcopy(local_projection), None
+
+
+def _record_layered_verification(runtime, verification, *, parent=None,
+                                 parent_refs=(), purpose='layered_trace'):
+    if not isinstance(verification, dict):
+        return None
+    record = copy.deepcopy(verification)
+    record['run_id'] = runtime.run_id
+    record['parent'] = parent
+    refs = []
+    if parent is not None:
+        refs.append(parent)
+    for ref in parent_refs or ():
+        if isinstance(ref, str) and ref and ref not in refs:
+            refs.append(ref)
+    record['parent_refs'] = refs
+    record['purpose'] = purpose
+    try:
+        runtime.trajectory.record_verification(record)
+        target = (record.get('attempt_id') or record.get('invocation_id')
+                  or str(record.get('patch_digest') or 'verify'))
+        view = runtime.trajectory.find_view(target)
+        return (view or {}).get('record_id')
+    except Exception:
+        return None
+
+
+def _record_repair_candidate_views(store, *, runtime, run_id, task_id, ledger,
+                                   versions=None):
+    """Persist candidate lw-view-record rows for verified repair calls."""
+    created = []
+    if versions is None:
+        if runtime is None:
+            versions, _ = _current_view_versions()
+        else:
+            versions = runtime.trajectory.view_versions({})
+    existing = set()
+    existing_raw_refs = set()
+    for row in store.records('raw'):
+        if (isinstance(row, dict) and row.get('kind') == 'lw-view-record'
+                and row.get('purpose') == 'candidate_training'
+                and str(row.get('run')) == str(run_id)):
+            existing.add(str(row.get('invocation')))
+            if row.get('raw_ref'):
+                existing_raw_refs.add(row.get('raw_ref'))
+    for row in ledger.completed_calls(run_id):
+        if str(row.get('task_id')) != str(task_id):
+            continue
+        if row.get('call_kind') != 'repair':
+            continue
+        if row.get('status') not in {'VERIFIED', 'ACCEPTED'}:
+            continue
+        role = row.get('layer')
+        if role not in {'L1', 'L2', 'L3'}:
+            continue
+        attempt = int(row.get('attempt') or 0)
+        invocation_id = 'repair:%s:%s:%s' % (role, attempt, row.get('idempotency_key'))
+        invocation_key = 'candidate:%s:%s' % (role, invocation_id)
+        if invocation_key in existing or row.get('raw_ref') in existing_raw_refs:
+            continue
+        outcome = None
+        if row.get('result_ref'):
+            try:
+                outcome = store.read(row['result_ref'])
+            except Exception:
+                outcome = None
+        output = outcome.get('output') if isinstance(outcome, dict) and 'output' in outcome else None
+        message = {'content': output if output is not None else dict(
+            kind='repair_output', raw_ref=row.get('raw_ref'))}
+        parent = None
+        parent_rank = None
+        for view in store.records('raw'):
+            if (isinstance(view, dict) and view.get('kind') == 'lw-view-record'
+                    and view.get('purpose') != 'candidate_training'
+                    and str(view.get('run')) == str(run_id)
+                    and str(view.get('node')) == str(task_id)
+                    and view.get('role') == role
+                    and not view.get('from_role') and not view.get('supervision')):
+                rank = (int(view.get('attempt') or 0),
+                        1 if view.get('call_kind') == 'compensation' else 0)
+                if parent_rank is None or rank >= parent_rank:
+                    parent_rank = rank
+                    parent = view.get('record_id')
+        try:
+            view_ref, _ = record_role_decision_candidate(
+                store, run_id=run_id, task_id=task_id, role=role,
+                invocation_id=invocation_id, call_kind='repair', attempt=attempt,
+                projection=None, projection_ref=row.get('input_ref'),
+                message=message, raw_ref=row.get('raw_ref'), ledger_row=row,
+                parent=parent, parent_refs=[parent] if parent else (),
+                source_refs=_task_source_refs(store, run_id=run_id, task_id=task_id),
+                versions=versions,
+                model_generated=True, transport=row.get('transport'),
+                label_scope='verified_repair_output',
+                purpose='candidate_training', runtime_assembled=False,
+                negative_control=False)
+            created.append(view_ref)
+            existing.add(invocation_key)
+        except Exception:
+            continue
+    return created
+
+
+def _record_missing_role_candidates(store, *, runtime, run_id, task_id, ledger,
+                                    versions=None):
+    """Fill candidate views for accepted role invocations (e.g. direct run_job)."""
+    if versions is None:
+        if runtime is None:
+            versions, _ = _current_view_versions()
+        else:
+            versions = runtime.trajectory.view_versions({})
+    existing = set()
+    for row in store.records('raw'):
+        if (isinstance(row, dict) and row.get('kind') == 'lw-view-record'
+                and row.get('purpose') == 'candidate_training'
+                and str(row.get('run')) == str(run_id)):
+            existing.add(str(row.get('invocation')))
+    created = []
+    for entry in store.records('raw'):
+        if not isinstance(entry, dict):
+            continue
+        if (entry.get('kind') != 'layered-role-trajectory'
+                or str(entry.get('run_id')) != str(run_id)
+                or str(entry.get('node_id')) != str(task_id)
+                or entry.get('role') not in {'L1', 'L2', 'L3'}
+                or entry.get('status') != 'ACCEPTED'):
+            continue
+        invocation_id = entry.get('invocation_id')
+        key = 'candidate:%s:%s' % (entry.get('role'), invocation_id)
+        if key in existing:
+            continue
+        projection = None
+        if entry.get('projection_ref'):
+            try:
+                projection = store.read(entry['projection_ref'])
+            except Exception:
+                projection = None
+        content = None
+        if entry.get('message_ref'):
+            try:
+                content = store.read(entry['message_ref'])
+            except Exception:
+                content = None
+        if content is None:
+            continue
+        ledger_row = ledger.get(ledger.idempotency_key(
+            run_id, task_id, entry.get('role'), entry.get('attempt', 1),
+            entry.get('call_kind', 'original'))) or {}
+        view = (runtime.trajectory.find_view(invocation_id)
+                if runtime is not None
+                else _find_invocation_view(store, invocation_id=invocation_id,
+                                           role=entry.get('role'), run_id=run_id))
+        parent = (view or {}).get('record_id')
+        try:
+            view_ref, _ = record_role_decision_candidate(
+                store, run_id=run_id, task_id=task_id,
+                role=entry.get('role'), invocation_id=invocation_id,
+                call_kind=entry.get('call_kind', 'original'),
+                attempt=entry.get('attempt', 1), projection=projection,
+                projection_ref=entry.get('projection_ref'),
+                template_digest=entry.get('template_digest'),
+                schema_digest=entry.get('schema_digest'),
+                message={'content': content},
+                raw_ref=entry.get('raw_ref'), ledger_row=ledger_row,
+                parent=parent, parent_refs=[parent] if parent else (),
+                source_refs=_task_source_refs(store, run_id=run_id, task_id=task_id),
+                versions=versions,
+                model_generated=bool(entry.get('raw_ref')),
+                transport=entry.get('transport'),
+                label_scope='accepted_role_output',
+                purpose='candidate_training', runtime_assembled=False,
+                negative_control=False)
+            created.append(view_ref)
+            existing.add(key)
+        except Exception:
+            continue
+    return created
 
 
 def _lw_code_version():
@@ -1391,7 +1884,8 @@ def _ledger_row(ledger, run_id, task_id, role, attempt, call_kind):
 
 def _invoke_traced(runtime, recorder, ledger, *, task_id, role, projection,
                    trajectory_id, invocation_id, attempt, call_kind,
-                   response_schema=None, validator=None, system_prompt=None):
+                   response_schema=None, validator=None, system_prompt=None,
+                   parent=None, parent_refs=None):
     worker = getattr(runtime, '_lw_d_role_worker', None)
     recorder.visible_input(task_id=task_id, role=role, projection=projection,
                            attempt=attempt, call_kind=call_kind)
@@ -1403,13 +1897,15 @@ def _invoke_traced(runtime, recorder, ledger, *, task_id, role, projection,
                 runtime, role, projection, trajectory_id=trajectory_id,
                 invocation_id=invocation_id, task_id=task_id, attempt=attempt,
                 call_kind=call_kind, response_schema=response_schema,
-                validator=validator, system_prompt=system_prompt)
+                validator=validator, system_prompt=system_prompt,
+                parent=parent, parent_refs=parent_refs)
         else:
             message = runtime.invoke(
                 role, projection, trajectory_id=trajectory_id,
                 invocation_id=invocation_id, task_id=task_id, attempt=attempt,
                 call_kind=call_kind, response_schema=response_schema,
-                validator=validator, system_prompt=system_prompt)
+                validator=validator, system_prompt=system_prompt,
+                parent=parent, parent_refs=parent_refs)
         return message
     except Exception as exc:
         error = exc
@@ -1881,6 +2377,35 @@ def _handle_role_gap(runtime, recorder, ledger, store, *, job, task, role, messa
             evidence_source=outcome.get('source'),
             refs_policy=('deterministic_runtime_refs' if role == 'L1' else None),
             training_eligible=False))
+    role_orig_view = (runtime.trajectory.find_view(message.get('invocation_id'))
+                      if isinstance(message, dict) else None)
+    role_orig_view_ref = (role_orig_view or {}).get('record_id')
+    observation_view_ref = None
+    try:
+        if runtime is not None:
+            observation_view_ref, _ = record_role_decision_candidate(
+                store, run_id=run_id, task_id=job['id'], role='L0',
+                invocation_id='lw-d-recovery:%s:%s' % (role, request_id),
+                call_kind='recovery_observation', attempt=1,
+                projection=None, projection_ref=None,
+                message={'content': dict(
+                    kind='recovery_observation', request_id=request_id,
+                    requested_role=role, source=outcome.get('source'),
+                    status=outcome.get('status'),
+                    evidence_ref=evidence.get('evidence_ref'))},
+                raw_ref=evidence.get('evidence_ref'),
+                parent=role_orig_view_ref,
+                parent_refs=[ref for ref in (role_orig_view_ref,) if ref],
+                source_refs=_task_source_refs(store, run_id=run_id, task_id=job['id']),
+                versions=runtime.trajectory.view_versions({}),
+                model_generated=False, transport='runtime-recovery',
+                label_scope='runtime_tool_observation', purpose='layered_trace',
+                runtime_assembled=True, negative_control=False)
+    except Exception:
+        observation_view_ref = None
+    resume_parent_ref = observation_view_ref or role_orig_view_ref
+    resume_parent_refs = [ref for ref in (role_orig_view_ref,
+                                          observation_view_ref) if ref]
     attempt = recovery.resume_attempt(runtime, job['id'], role)
     invocation_id = 'lw-d-resume:%s:%s' % (job['id'], role)
     visible_input = dict(
@@ -1897,7 +2422,8 @@ def _handle_role_gap(runtime, recorder, ledger, store, *, job, task, role, messa
         resumed = resume_call(
             runtime, outcome, resumed_projection, invocation_id=invocation_id,
             attempt=attempt, verify_result=verify, response_schema=resumed_schema,
-            system_prompt=role_prompt, validator=resumed_validator)
+            system_prompt=role_prompt, validator=resumed_validator,
+            parent=resume_parent_ref, parent_refs=resume_parent_refs)
     except Exception as exc:
         error = exc
         raise
@@ -1962,6 +2488,14 @@ def _handle_role_gap(runtime, recorder, ledger, store, *, job, task, role, messa
         detail=detail,
         test_result=(checked.get('test_result') if checked else
                      dict(status=verification_status, cases=verify_rows)))
+    if role == 'L3' and isinstance(checked, dict):
+        resumed_view = runtime.trajectory.find_view(invocation_id)
+        resumed_view_ref = ((resumed_view or {}).get('record_id')
+                            or observation_view_ref or role_orig_view_ref)
+        _record_layered_verification(
+            runtime, checked, parent=resumed_view_ref,
+            parent_refs=[ref for ref in (resumed_view_ref, role_orig_view_ref,
+                                         observation_view_ref) if ref])
     if verification_status != 'PASS':
         failure_category = None
         if role == 'L1':
@@ -1996,11 +2530,15 @@ def _run_job_flow(store, job, *, run_id, producer, budget, ledger, recorder,
     """Execute one lw/0.1 D-route job with live L1, generic gaps and hard leak gates."""
     task_id = job['id']
     expected_stage = job.get('gap_stage')
+    view_versions, catalog_snapshot_version = _current_view_versions()
+    catalog_digest = view_versions['catalog']
+    provider_digest = view_versions['provider']
+    executor_snapshot_digest = view_versions['executor_snapshot']
     runtime = layered.LayeredRuntime(
         producer, store=store, run_id=run_id, ledger=ledger,
         view=lw.LIGHTWEIGHT_VIEW, routing_mode=gaps.ROUTING_MODE_EVIDENCE,
         repair_adapter=(repair_adapter if repair_adapter is not None else False),
-        repo=job.get('public_repo') or {})
+        repo=job.get('public_repo') or {}, versions=view_versions)
     runtime._lw_d_role_worker = role_worker
     task = dict(
         id=task_id, function=job['function'], path=job['path'],
@@ -2187,6 +2725,9 @@ def _run_job_flow(store, job, *, run_id, producer, budget, ledger, recorder,
                     'L1', value, projection=revised_projection,
                     view=lw.LIGHTWEIGHT_VIEW)
                 try:
+                    l1_prev_view = runtime.trajectory.find_view(
+                        l1_message.get('invocation_id')) if l1_message else None
+                    l1_prev_ref = (l1_prev_view or {}).get('record_id')
                     revised = _invoke_traced(
                         runtime, recorder, ledger, task_id=task_id, role='L1',
                         projection=revised_projection,
@@ -2194,7 +2735,9 @@ def _run_job_flow(store, job, *, run_id, producer, budget, ledger, recorder,
                         invocation_id='lw-d-original:%s:L1:revision' % task_id,
                         attempt=revision_attempt, call_kind='compensation',
                         response_schema=revision_schema,
-                        validator=revision_validator, system_prompt=l1_prompt)
+                        validator=revision_validator, system_prompt=l1_prompt,
+                        parent=l1_prev_ref,
+                        parent_refs=[l1_prev_ref] if l1_prev_ref else ())
                     l1_attempts += 1
                 except Exception as error:
                     failure = classify_failure(error)
@@ -2292,9 +2835,100 @@ def _run_job_flow(store, job, *, run_id, producer, budget, ledger, recorder,
                              report=report)
 
     # ---- L2 ----
+    retrieval_capture = {}
     l2_projection = ndt._build_frozen_l2_projection(
         task, l1_content=l1_content, retrieval_policy='core_v1',
-        view=lw.LIGHTWEIGHT_VIEW)
+        view=lw.LIGHTWEIGHT_VIEW, capture=retrieval_capture)
+    full_l2_projection = retrieval_capture.get('full_projection')
+    frozen_projection_ref = None
+    primitive_projection_ref = None
+    primitive_projection_record_ref = None
+    if isinstance(full_l2_projection, dict):
+        frozen_record = ndt._freeze_projection_record(
+            task, full_l2_projection, l1_digest=digest(l1_content))
+        frozen_projection_ref = store.artifact(frozen_record)
+        primitive_projection_ref = store.artifact(
+            full_l2_projection.get('primitive_projection') or {})
+        pp = full_l2_projection.get('primitive_projection') or {}
+        evidence = pp.get('evidence') if isinstance(pp.get('evidence'), dict) else {}
+        retrieval_summary = dict(
+            kind='lw-d-primitive-projection', version=ndt.VERSION,
+            run_id=run_id, task_id=task_id,
+            frozen_projection_ref=frozen_projection_ref,
+            primitive_projection_ref=primitive_projection_ref,
+            full_projection_ref=store.artifact(full_l2_projection),
+            compact_projection_digest=(digest(retrieval_capture.get('compact_projection'))
+                                       if isinstance(retrieval_capture.get('compact_projection'), dict)
+                                       else None),
+            projection_digest=frozen_record['projection_digest'],
+            retrieval_policy=frozen_record['retrieval_policy'],
+            retriever=frozen_record.get('retriever'),
+            top_n=frozen_record.get('top_n'),
+            max_chars=frozen_record.get('max_chars'),
+            min_score=frozen_record.get('min_score'),
+            catalog_digest=frozen_record['catalog_digest'],
+            catalog_count=frozen_record.get('catalog_count'),
+            provider_digest=frozen_record['provider_digest'],
+            provider_count=frozen_record.get('provider_count'),
+            executor_snapshot_digest=frozen_record.get('executor_snapshot_digest'),
+            catalog_snapshot_version=frozen_record.get('catalog_snapshot_version'),
+            query_digest=frozen_record['query_digest'],
+            raw_count=frozen_record['raw_count'],
+            ranked_ids=list(frozen_record.get('ranked_ids') or []),
+            filtered=copy.deepcopy(frozen_record.get('filtered') or []),
+            filtered_reasons=copy.deepcopy(frozen_record['filtered_reasons']),
+            returned_count=frozen_record['returned_count'],
+            abstained=frozen_record['abstained'],
+            abstain_reason_code=frozen_record['abstain_reason_code'],
+            formal_ids=list(frozen_record['formal_ids']),
+            reference_ids=list(frozen_record['reference_ids']),
+            injected_ids=list(frozen_record['injected_ids']),
+            omitted_ids=list(frozen_record.get('omitted_ids') or []),
+            omitted_count=frozen_record.get('omitted_count'),
+            truncated=frozen_record.get('truncated'),
+            truncation_reason=frozen_record.get('truncation_reason'),
+            primitive_permissions=copy.deepcopy(frozen_record['primitive_permissions']),
+            cache_identities=copy.deepcopy(frozen_record.get('cache_identities') or {}),
+            binding_authorized=False, executable=False, training_eligible=False)
+        public(retrieval_summary)
+        primitive_projection_record_ref = 'lw-d-primitive-projection:' + digest(
+            [run_id, task_id, frozen_record['projection_digest']])
+        store.append('raw', primitive_projection_record_ref, retrieval_summary)
+        frozen_sidecar_id = ndt.FROZEN_PROJECTION_KIND + ':' + digest(
+            [run_id, task_id, frozen_record['projection_digest']])
+        store.append('raw', frozen_sidecar_id, dict(
+            version=ndt.VERSION, kind=ndt.FROZEN_PROJECTION_KIND,
+            run_id=run_id, task_id=task_id,
+            projection_ref=frozen_projection_ref,
+            primitive_projection_ref=primitive_projection_ref,
+            projection_digest=frozen_record['projection_digest'],
+            l1_content_digest=frozen_record['l1_content_digest'],
+            l1_completed=frozen_record['l1_completed'],
+            retrieval_policy=frozen_record['retrieval_policy'],
+            tokenization=copy.deepcopy(frozen_record['tokenization']),
+            catalog_digest=frozen_record['catalog_digest'],
+            provider_digest=frozen_record['provider_digest'],
+            catalog_snapshot_version=frozen_record.get('catalog_snapshot_version'),
+            executor_snapshot_digest=frozen_record.get('executor_snapshot_digest'),
+            query_digest=frozen_record['query_digest'],
+            query_core_terms_total=frozen_record['query_core_terms_total'],
+            raw_count=frozen_record['raw_count'],
+            ranked_ids=list(frozen_record.get('ranked_ids') or []),
+            filtered=copy.deepcopy(frozen_record.get('filtered') or []),
+            filtered_reasons=copy.deepcopy(frozen_record['filtered_reasons']),
+            returned_count=frozen_record['returned_count'],
+            abstained=frozen_record['abstained'],
+            abstain_reason_code=frozen_record['abstain_reason_code'],
+            formal_ids=list(frozen_record['formal_ids']),
+            reference_ids=list(frozen_record['reference_ids']),
+            reference_count=frozen_record['reference_count'],
+            plan_ref_count=frozen_record['plan_ref_count'],
+            injected_ids=list(frozen_record['injected_ids']),
+            omitted_ids=list(frozen_record.get('omitted_ids') or []),
+            omitted_count=frozen_record.get('omitted_count'),
+            primitive_permissions=copy.deepcopy(frozen_record['primitive_permissions']),
+            cache_identities=copy.deepcopy(frozen_record.get('cache_identities') or {}),
+            binding_authorized=False, executable=False, training_eligible=False))
     if job.get('gap_stage') == 'L3':
         l2_projection.setdefault('feedback', []).append(dict(
             code='PLANNING_SCOPE',
@@ -2303,6 +2937,12 @@ def _run_job_flow(store, job, *, run_id, producer, budget, ledger, recorder,
     if job.get('stage_hint') and job.get('gap_stage') == 'L2':
         l2_projection.setdefault('feedback', []).append(dict(
             code='PLANNING_SCOPE', message=job['stage_hint']))
+    l1_final_view = runtime.trajectory.find_view(
+        l1_message.get('invocation_id')) if isinstance(l1_message, dict) else None
+    l1_final_view_ref = (l1_final_view or {}).get('record_id')
+    l2_projection, l1_l2_handoff_view = _record_handoff_view(
+        runtime, l1_message, 'L2', l2_projection,
+        trajectory_id='lw-d-original:' + task_id)
     layered.validate_role_projection('L2', l2_projection, view=lw.LIGHTWEIGHT_VIEW)
     l2_pre_recovery = not any_recovery
     if l2_pre_recovery:
@@ -2318,13 +2958,16 @@ def _run_job_flow(store, job, *, run_id, producer, budget, ledger, recorder,
     initial_l2_digest = digest(l2_projection)
     l2_schema = ndt._ndt_l2_schema(l2_projection, view=lw.LIGHTWEIGHT_VIEW)
     l2_validator = ndt._ndt_l2_validator(l2_projection, view=lw.LIGHTWEIGHT_VIEW)
+    l2_parent_ref = l1_l2_handoff_view or l1_final_view_ref
+    l2_parent_refs = [ref for ref in (l1_l2_handoff_view, l1_final_view_ref) if ref]
     try:
         l2_message = _invoke_traced(
             runtime, recorder, ledger, task_id=task_id, role='L2',
             projection=l2_projection, trajectory_id='lw-d-original:' + task_id,
             invocation_id='lw-d-original:%s:L2:a1' % task_id, attempt=1,
             call_kind='original', response_schema=l2_schema,
-            validator=l2_validator, system_prompt=l2_prompt_base)
+            validator=l2_validator, system_prompt=l2_prompt_base,
+            parent=l2_parent_ref, parent_refs=l2_parent_refs)
     except Exception as error:
         failure = classify_failure(error)
         return dict(task_id=task_id, route=ROUTE, status='FAILED',
@@ -2424,6 +3067,12 @@ def _run_job_flow(store, job, *, run_id, producer, budget, ledger, recorder,
         feedback = list(l3_projection.get('feedback') or [])
         feedback.append(dict(code='PLANNING_SCOPE', message=job['stage_hint']))
         l3_projection['feedback'] = feedback[:layered.resolve_limits()['max_array_items']]
+    l2_final_view = runtime.trajectory.find_view(
+        l2_message.get('invocation_id')) if isinstance(l2_message, dict) else None
+    l2_final_view_ref = (l2_final_view or {}).get('record_id')
+    l3_projection, l2_l3_handoff_view = _record_handoff_view(
+        runtime, l2_message, 'L3', l3_projection,
+        trajectory_id='lw-d-original:' + task_id)
     layered.validate_role_projection('L3', l3_projection, view=lw.LIGHTWEIGHT_VIEW)
     l3_pre_recovery = not any_recovery
     if l3_pre_recovery:
@@ -2446,13 +3095,16 @@ def _run_job_flow(store, job, *, run_id, producer, budget, ledger, recorder,
     l3_validator = lambda value: layered.validate_role_output(
         'L3', value, projection=l3_projection, limits=runtime.limits,
         view=lw.LIGHTWEIGHT_VIEW)
+    l3_parent_ref = l2_l3_handoff_view or l2_final_view_ref
+    l3_parent_refs = [ref for ref in (l2_l3_handoff_view, l2_final_view_ref) if ref]
     try:
         l3_message = _invoke_traced(
             runtime, recorder, ledger, task_id=task_id, role='L3',
             projection=l3_projection, trajectory_id='lw-d-original:%s:L3' % task_id,
             invocation_id='lw-d-original:%s:L3:a1' % task_id, attempt=1,
             call_kind='original', response_schema=l3_schema,
-            validator=l3_validator, system_prompt=l3_prompt)
+            validator=l3_validator, system_prompt=l3_prompt,
+            parent=l3_parent_ref, parent_refs=l3_parent_refs)
     except Exception as error:
         failure = classify_failure(error)
         return dict(task_id=task_id, route=ROUTE, status='FAILED',
@@ -2465,6 +3117,7 @@ def _run_job_flow(store, job, *, run_id, producer, budget, ledger, recorder,
     l3_content = l3_message.get('content') or {}
     l3_projection_current = l3_projection
     l3_verification = None
+    verification_view_refs = []
     if layered.is_gap_output('L3', l3_content):
         any_gap_requested = True
         gap_result = _handle_role_gap(
@@ -2531,6 +3184,13 @@ def _run_job_flow(store, job, *, run_id, producer, budget, ledger, recorder,
             stage='L3', status=l3_verification.get('status'),
             detail=dict(evidence_ref=evidence_ref),
             test_result=l3_verification.get('test_result'))
+        l3_orig_view = runtime.trajectory.find_view(l3_message.get('invocation_id'))
+        l3_orig_view_ref = (l3_orig_view or {}).get('record_id')
+        verify_view_ref = _record_layered_verification(
+            runtime, l3_verification, parent=l3_orig_view_ref,
+            parent_refs=[ref for ref in (l3_orig_view_ref,) if ref])
+        if verify_view_ref:
+            verification_view_refs.append(verify_view_ref)
         if l3_verification.get('status') != 'PASS':
             repaired_content = _business_repair(
                 runtime, store=store, job=task, adapter=repair_adapter,
@@ -2546,6 +3206,10 @@ def _run_job_flow(store, job, *, run_id, producer, budget, ledger, recorder,
                             request_id=request_ids[-1] if request_ids else None,
                             evidence_ref=evidence_ref, verification='FAIL',
                             ref_track=l1_ref_track, training_eligible=False)
+            repair_views = _record_repair_candidate_views(
+                store, runtime=runtime, run_id=run_id, task_id=task_id,
+                ledger=ledger)
+            repair_parent_ref = repair_views[-1] if repair_views else l3_orig_view_ref
             l3_message = dict(
                 version=layered.LAYERED_VERSION, kind='layered_role_message',
                 role='L3', role_name=layered.role_definition('L3')['name'],
@@ -2560,6 +3224,12 @@ def _run_job_flow(store, job, *, run_id, producer, budget, ledger, recorder,
                 trajectory_id='lw-d-original:%s:L3' % task_id,
                 attempt_id='lw-d-original:%s:L3:repair-verify' % task_id,
                 limits=runtime.limits, view=lw.LIGHTWEIGHT_VIEW)
+            verify_view_ref = _record_layered_verification(
+                runtime, l3_verification, parent=repair_parent_ref,
+                parent_refs=[ref for ref in (repair_parent_ref,
+                                             l3_orig_view_ref) if ref])
+            if verify_view_ref:
+                verification_view_refs.append(verify_view_ref)
             if l3_verification.get('status') != 'PASS':
                 return dict(task_id=task_id, route=ROUTE, status='FAILED',
                             business_verified=False, first_pass_verified=False,
@@ -2573,6 +3243,13 @@ def _run_job_flow(store, job, *, run_id, producer, budget, ledger, recorder,
             trajectory_id='lw-d-original:%s:L3' % task_id,
             attempt_id='lw-d-final:%s:L3:verify' % task_id,
             limits=runtime.limits, view=lw.LIGHTWEIGHT_VIEW)
+        final_l3_view = runtime.trajectory.find_view(l3_message.get('invocation_id'))
+        final_l3_ref = (final_l3_view or {}).get('record_id')
+        verify_view_ref = _record_layered_verification(
+            runtime, l3_verification, parent=final_l3_ref,
+            parent_refs=[ref for ref in (final_l3_ref,) if ref])
+        if verify_view_ref:
+            verification_view_refs.append(verify_view_ref)
     if (resumed_l2_projection is not None and l3_verification is not None
             and l3_verification.get('status') == 'PASS'):
         _record_evidence_use(
@@ -2698,6 +3375,20 @@ def _run_job_flow(store, job, *, run_id, producer, budget, ledger, recorder,
         lineage_missing=list(lineage.get('missing') or []),
         verification=(l3_verification or {}).get('status'),
         verification_cases=len(((l3_verification or {}).get('test_result') or {}).get('cases') or []),
+        verification_view_refs=list(verification_view_refs),
+        primitive_projection_ref=primitive_projection_ref,
+        frozen_projection_ref=frozen_projection_ref,
+        primitive_projection_record_ref=primitive_projection_record_ref,
+        frozen_projection_record_ref=(
+            ndt.FROZEN_PROJECTION_KIND + ':' + digest(
+                [run_id, task_id, frozen_record['projection_digest']])
+            if isinstance(full_l2_projection, dict) else None),
+        catalog_digest=catalog_digest,
+        provider_digest=provider_digest,
+        executor_snapshot_digest=executor_snapshot_digest,
+        catalog_snapshot_version=catalog_snapshot_version,
+        l1_l2_handoff_view_ref=l1_l2_handoff_view,
+        l2_l3_handoff_view_ref=l2_l3_handoff_view,
         leak_audit=leak,
         classifications=[item for item in classifications if item],
         diagnostic_track=dict(
@@ -2723,7 +3414,24 @@ def run_job(store, job, *, run_id, producer, budget, ledger, recorder,
         raise
     if role_worker is not None:
         result = dict(result, role_queue=role_worker.finish(result))
-    return dict(result, evaluation_stages=_evaluation_stages(result))
+    versions, _ = _current_view_versions()
+    repair_views = _record_repair_candidate_views(
+        store, runtime=None, run_id=run_id, task_id=job['id'], ledger=ledger,
+        versions=versions)
+    if repair_views:
+        result = dict(result, repair_candidate_view_refs=list(repair_views))
+    if role_worker is None:
+        _record_missing_role_candidates(
+            store, runtime=None, run_id=run_id, task_id=job['id'], ledger=ledger,
+            versions=versions)
+    candidate_view_refs = [
+        row.get('record_id') for row in store.records('raw')
+        if (isinstance(row, dict) and row.get('kind') == 'lw-view-record'
+            and row.get('purpose') == 'candidate_training'
+            and str(row.get('run')) == str(run_id)
+            and (row.get('node') == job['id'] or row.get('task_id') == job['id']))]
+    return dict(result, candidate_view_refs=candidate_view_refs,
+                evaluation_stages=_evaluation_stages(result))
 
 
 def _evaluation_stages(result):
@@ -2897,23 +3605,60 @@ def run_batch_lane(store, vault, manifest, *, run_id, search, harness_limits,
                 repair_teacher._initial_prompts = teacher._initial_prompts
     with (store.root / ('teacher-batch-' + batch_key + '.lock')).open('a+') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        sampling_snapshot = _sampling_snapshot(
+            teacher, repair_teacher, harness_limits, provenance=provenance)
+        model_version, model_version_source = _model_version_snapshot(
+            teacher, provenance=provenance)
+        repo_commit = _repo_commit()
+        tool_definitions = _tool_definitions_snapshot()
+        visible_scope = _visible_scope_snapshot(jobs)
+        tool_definitions_digest = digest(tool_definitions)
+        visible_scope_digest = digest(visible_scope)
+        config_snapshot = dict(
+            route=ROUTE, manifest_version=MANIFEST_VERSION,
+            provenance=provenance, expected_model=expected_model,
+            teacher_model=(teacher.model if live else 'offline-fixture'),
+            model_version=model_version,
+            model_version_source=model_version_source,
+            sampling=sampling_snapshot, harness_limits=harness_limits,
+            tool_definitions_digest=tool_definitions_digest,
+            visible_scope_digest=visible_scope_digest,
+            training_eligible=False)
         store.append('raw', 'teacher-batch-input:' + batch_key,
                      dict(kind='teacher-batch-input', run_id=run_id,
                           signature=batch_signature, mode=provenance, route=ROUTE,
+                          repo_commit=repo_commit,
+                          model_version=model_version,
+                          model_version_source=model_version_source,
+                          sampling=copy.deepcopy(sampling_snapshot),
+                          tool_definitions_digest=tool_definitions_digest,
+                          visible_scope_digest=visible_scope_digest,
                           training_eligible=False))
+        unknown_reasons = {}
+        if repo_commit == 'UNKNOWN':
+            unknown_reasons['repo_commit'] = 'git metadata unavailable'
         run_manifest = build_run_manifest(
             run_id=run_id, provenance=provenance,
             manifest_digest=digest(manifest), search=search,
             harness_limits=harness_limits, code_version=_lw_code_version(),
-            provider_id='university' if live else None,
+            provider_id='university' if live else 'offline-fixture',
             model_id=(teacher.model if live else 'offline-fixture'),
-            config_digest=(digest({'provider': 'university', 'model': expected_model})
-                           if live else None),
+            config_digest=digest(config_snapshot),
+            repo_commit=repo_commit,
+            tool_definitions=tool_definitions,
+            visible_scope=visible_scope,
+            sampling=sampling_snapshot,
+            model_version=model_version,
+            model_version_source=model_version_source,
             budget_caps={'max_total_calls': total_http_limit,
                          'max_repair_calls': repair_limit},
+            unknown_reasons=unknown_reasons,
         )
         record_run_manifest(store, run_manifest)
-        recorder = LwTraceRecorder(store, run_id, mode=provenance)
+        recorder = LwTraceRecorder(store, run_id, mode=provenance,
+                                   sampling=sampling_snapshot,
+                                   model_version=model_version,
+                                   manifest=run_manifest)
         # The batch lock is held here, so any remaining IN_FLIGHT claim for
         # this run is a stale startup interruption, never a live peer call.
         reconciled_in_flight = ledger.reconcile_in_flight(
@@ -3081,19 +3826,24 @@ def preflight(*, environ=None, expected_school_model=EXPECTED_MODEL,
 
 def _make_live_producers(store, *, run_id, environ, total_http_limit,
                          repair_limit, timeout_seconds=360, max_output_tokens=8192,
-                         min_interval_seconds=7.5):
+                         min_interval_seconds=7.5, temperature=0, top_p=None,
+                         seed=None, candidate_count=1):
     env = os.environ if environ is None else environ
     defaults = ndt.base.load_trace_defaults()
     limiter = ablation.RateLimiter(min_interval_seconds)
+    sampling = dict(temperature=temperature, top_p=top_p, seed=seed,
+                    candidate_count=candidate_count)
     school = ndt.NDTRoleProducer(
         environ=env, budget=None, provider_name='university', view=lw.LIGHTWEIGHT_VIEW,
         default_model=defaults['demo_model'], timeout_seconds=float(timeout_seconds),
         max_output_tokens=max_output_tokens, rate_limiter=limiter,
-        max_transport_retries=2, store=store, run_id=run_id, arm=ARM)
+        max_transport_retries=2, store=store, run_id=run_id, arm=ARM,
+        **sampling)
     repair = ndt.NDTRoleProducer(
         environ=env, budget=None, provider_name='deepseek', view=lw.LIGHTWEIGHT_VIEW,
         timeout_seconds=float(timeout_seconds), max_output_tokens=max_output_tokens,
-        rate_limiter=None, max_transport_retries=2, store=store, run_id=run_id, arm=ARM)
+        rate_limiter=None, max_transport_retries=2, store=store, run_id=run_id, arm=ARM,
+        **sampling)
     return school, repair
 
 
@@ -3123,6 +3873,10 @@ def main(argv=None):
     parser.add_argument('--timeout-seconds', type=float, default=360)
     parser.add_argument('--max-output-tokens', type=int, default=8192)
     parser.add_argument('--min-interval-seconds', type=float, default=7.5)
+    parser.add_argument('--temperature', type=float, default=0)
+    parser.add_argument('--top-p', type=float, default=None)
+    parser.add_argument('--seed', type=int, default=None)
+    parser.add_argument('--candidate-count', type=int, default=1)
     args = parser.parse_args(argv)
     suite_http = TRIAL10_TOTAL_HTTP_LIMIT if args.suite == 'trial10' else DEFAULT_TOTAL_HTTP_LIMIT
     suite_repair = TRIAL10_REPAIR_LIMIT if args.suite == 'trial10' else DEFAULT_REPAIR_LIMIT
@@ -3184,7 +3938,9 @@ def main(argv=None):
         total_http_limit=total_http_limit, repair_limit=repair_limit,
         timeout_seconds=args.timeout_seconds,
         max_output_tokens=args.max_output_tokens,
-        min_interval_seconds=args.min_interval_seconds)
+        min_interval_seconds=args.min_interval_seconds,
+        temperature=args.temperature, top_p=args.top_p,
+        seed=args.seed, candidate_count=args.candidate_count)
     from .teacher_batch import run_batch
     result = run_batch(
         store, vault, manifest, run_id=args.run_id,
