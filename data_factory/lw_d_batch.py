@@ -3531,6 +3531,11 @@ def run_batch_lane(store, vault, manifest, *, run_id, search, harness_limits,
     if type(repair_limit) is not int or not 0 <= repair_limit <= max_repair:
         raise ValueError('lw-d repair_limit must be an integer in 0..%d' % max_repair)
     live = teacher is not None
+    decision_sampling = harness_limits.get('decision_sampling')
+    if decision_sampling is not None:
+        if not live or not isinstance(teacher, ndt.NDTRoleProducer):
+            raise ValueError('decision sampling requires the live role producer')
+        teacher.configure_decision_sampling(decision_sampling)
     provenance = 'offline-fixture'
     if live:
         mode = getattr(teacher, 'mode', None)
@@ -3772,7 +3777,16 @@ def run_batch_lane(store, vault, manifest, *, run_id, search, harness_limits,
                 counts_as_model_trace=False, training_eligible=False)
                 for item in reconciled_in_flight],
             counts_as_model_trace=False, training_eligible=False)
+    mode_calls = {'single_candidate': dict(logical_calls=0, returned_candidates=0),
+                  'best_of_n': dict(logical_calls=0, returned_candidates=0)}
+    for call in ledger.completed_calls(run_id):
+        requested = (call.get('sampling') or {}).get('candidate_count', 1)
+        mode_key = 'best_of_n' if isinstance(requested, int) and requested > 1 else 'single_candidate'
+        mode_calls[mode_key]['logical_calls'] += 1
+        mode_calls[mode_key]['returned_candidates'] += int(
+            call.get('candidate_count') or (1 if call.get('raw_ref') else 0))
     return dict(run_id=run_id, mode=provenance, route=ROUTE, jobs=rows,
+                model_calls_by_sampling_mode=mode_calls,
                 evaluation_statistics=_evaluation_statistics(task_results),
                 ref_track=_summarize_ref_track(task_results),
                 in_flight_reconciliation=reconciliation_summary,

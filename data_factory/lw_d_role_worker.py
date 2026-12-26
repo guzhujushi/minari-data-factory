@@ -11,6 +11,7 @@ from .common.schema import digest
 from .role_queue import RoleQueue
 from .teacher_tools import public
 from .trace_capture import record_view as record_view_record
+from .candidate_history import extract_candidate_history
 
 CANDIDATE_VERSION = 'lw-role-candidate-0.1'
 
@@ -168,6 +169,9 @@ def record_role_decision_candidate(store, *, run_id, task_id, role, invocation_i
     supervision = dict(
         schema='lw-role-decision-supervision-0.1',
         role=role, task_id=str(task_id), invocation_id=str(invocation_id),
+        candidate_id=ledger_row.get('selected_candidate_id'),
+        candidate_batch_ref=ledger_row.get('candidate_batch_ref'),
+        candidate_count=ledger_row.get('candidate_count'),
         call_kind=str(call_kind), attempt=attempt, decision_kind=decision,
         label_scope=label_scope, model_generated=bool(model_generated),
         runtime_assembled=bool(runtime_assembled),
@@ -223,12 +227,20 @@ def record_role_decision_candidate(store, *, run_id, task_id, role, invocation_i
         purpose=purpose, training_eligible=False,
         role=role, task_id=str(task_id), invocation_id=str(invocation_id),
         call_kind=str(call_kind), attempt=attempt, decision_kind=decision,
+        candidate_id=ledger_row.get('selected_candidate_id'),
+        candidate_batch_ref=ledger_row.get('candidate_batch_ref'),
+        candidate_count=ledger_row.get('candidate_count'),
         model_generated=bool(model_generated),
         runtime_assembled=bool(runtime_assembled),
         negative_control=bool(negative_control),
         label_scope=label_scope,
         candidate_schema_version=CANDIDATE_VERSION,
         supervision=supervision, separation=separation,
+        decision_history=extract_candidate_history(role, content),
+        evaluation_input=dict(public_input_ref=input_ref,
+                              candidate_output_ref=output_ref,
+                              validator_result=separation['verification'],
+                              private_evidence_included=False),
         null_reasons=null_reasons,
     )
     if extra:
@@ -366,6 +378,8 @@ class LwDRoleWorker:
             output_ref=summary.get('output_ref'),
             output_digest=summary.get('output_digest'),
             decision_kind=summary.get('decision_kind'),
+            candidate_id=ledger_row.get('selected_candidate_id'),
+            candidate_batch_ref=ledger_row.get('candidate_batch_ref'),
             status=ledger_row.get('status'),
             transport=ledger_row.get('transport'),
             provider=ledger_row.get('provider'), model=ledger_row.get('model'),

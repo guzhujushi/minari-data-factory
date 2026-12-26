@@ -519,8 +519,9 @@ class UniversityRoleProducer:
         result = self._post_result(system=system, visible=visible, role_id=role_id, kind='initial')
         payload = {'data': result['content'], 'transport': result['transport'],
                    'usage': result['usage']}
-        for key in ('model', 'model_version', 'model_version_source', 'sampling', 'request'):
-            if key in result:
+        for key in ('model', 'model_version', 'model_version_source', 'sampling', 'request',
+                    'candidates'):
+            if key in result and (key != 'candidates' or result[key] is not None):
                 payload[key] = result[key]
         return payload
 

@@ -2018,13 +2018,62 @@ class NDTRoleProducer(ablation.AblationRoleProducer):
         self.global_token_ledger = global_token_ledger
         self.view = layered.normalize_view(view)
         self._initial_prompts = {}
+        self._decision_sampling = {}
+        self.last_attempt_sampling = None
+
+    def configure_decision_sampling(self, policy):
+        """Enable multi-choice sampling only for explicitly named decision states."""
+        if policy is None:
+            self._decision_sampling = {}
+            return
+        if not isinstance(policy, dict):
+            raise ValueError('decision sampling policy must be an object')
+        clean = {}
+        for key, value in policy.items():
+            if not isinstance(key, str) or not key or not isinstance(value, dict):
+                raise ValueError('decision sampling needs named states and objects')
+            if set(value) - {'candidate_count', 'temperature', 'top_p', 'seed'}:
+                raise ValueError('unsupported decision sampling parameter')
+            count = value.get('candidate_count', 1)
+            temperature = value.get('temperature', self._temperature)
+            top_p = value.get('top_p', self._top_p)
+            seed = value.get('seed', self._seed)
+            if type(count) is not int or not 1 <= count <= 3:
+                raise ValueError('decision candidate_count must be in 1..3')
+            if isinstance(temperature, bool) or not isinstance(temperature, (int, float)) or not 0 <= temperature <= 2:
+                raise ValueError('decision temperature must be in 0..2')
+            if top_p is not None and (isinstance(top_p, bool) or not isinstance(top_p, (int, float)) or not 0 < top_p <= 1):
+                raise ValueError('decision top_p must be in (0, 1]')
+            if seed is not None and type(seed) is not int:
+                raise ValueError('decision seed must be an integer')
+            clean[key] = dict(candidate_count=count, temperature=temperature,
+                              top_p=top_p, seed=seed)
+        self._decision_sampling = clean
+
+    def _decision_sample(self, node_id, role_id, call_kind, operation):
+        key = '%s:%s:%s' % (node_id, role_id, call_kind)
+        values = self._decision_sampling.get(key)
+        if values is None:
+            self.last_attempt_sampling = self.sampling_descriptor()
+            return operation()
+        before = (self._candidate_count, self._temperature, self._top_p, self._seed)
+        try:
+            self._candidate_count = values['candidate_count']
+            self._temperature = values['temperature']
+            self._top_p = values['top_p']
+            self._seed = values['seed']
+            self.last_attempt_sampling = self.sampling_descriptor()
+            return operation()
+        finally:
+            self._candidate_count, self._temperature, self._top_p, self._seed = before
 
     def propose(self, request):
         role_id = (request.get('role') or {}).get('id')
         projection = request.get('projection') or {}
         key = (role_id, projection.get('node_id'))
         self._initial_prompts[key] = request.get('system_prompt')
-        return super().propose(request)
+        return self._decision_sample(projection.get('node_id'), role_id, 'initial',
+                                     lambda: super(NDTRoleProducer, self).propose(request))
 
     def repair(self, *, role_id, response_schema, packet):
         if self.view != layered.LIGHTWEIGHT_VIEW:
@@ -2107,7 +2156,7 @@ class NDTRoleProducer(ablation.AblationRoleProducer):
                     task_id=(self._active_context.get('task_id') or 'unknown'),
                     layer=role_id, call_kind=kind,
                     prompt_estimate=prompt_estimate,
-                    completion_max=self._max_output_tokens,
+                    completion_max=self._max_output_tokens * self._candidate_count,
                     global_ledger=self.global_token_ledger,
                 )
             try:
@@ -2134,7 +2183,16 @@ class NDTRoleProducer(ablation.AblationRoleProducer):
                 else:
                     try:
                         payload = response.json()
-                        content = payload['choices'][0]['message']['content']
+                        choices = payload['choices']
+                        content = choices[0]['message']['content']
+                        if self._candidate_count > 1 and (
+                                not isinstance(content, str) or not content.strip()):
+                            content = next((choice.get('message', {}).get('content')
+                                            for choice in choices
+                                            if isinstance(choice, dict)
+                                            and isinstance(choice.get('message'), dict)
+                                            and isinstance(choice['message'].get('content'), str)
+                                            and choice['message']['content'].strip()), content)
                     except (ValueError, KeyError, IndexError, TypeError):
                         error = base.ProviderCallError(
                             'provider response missing message content',
@@ -2147,7 +2205,10 @@ class NDTRoleProducer(ablation.AblationRoleProducer):
                             usage = payload.get('usage') if isinstance(payload, dict) else None
                             if reservation is not None:
                                 normalized = normalize_token_usage(
-                                    usage, prompt_text=prompt_text, completion_text=content)
+                                    usage, prompt_text=prompt_text,
+                                    completion_text='\n'.join(
+                                        str(choice.get('message', {}).get('content') or '')
+                                        for choice in choices))
                                 self.token_ledger.finalize(
                                     reservation, actual_tokens=normalized['total_tokens'],
                                     status='COMPLETED', estimated=normalized['estimated'])
@@ -2158,6 +2219,11 @@ class NDTRoleProducer(ablation.AblationRoleProducer):
                                              else self._model)
                             return {
                                 'content': content,
+                                'candidates': [dict(index=index,
+                                                    content=choice.get('message', {}).get('content'),
+                                                    finish_reason=choice.get('finish_reason'))
+                                               for index, choice in enumerate(choices)]
+                                               if self._candidate_count > 1 else None,
                                 'usage': usage,
                                 'transport': ('http' if self._transport is None
                                               else 'http_fixture'),

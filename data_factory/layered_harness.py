@@ -80,6 +80,7 @@ from .trace_ledger import (
     utc_now,
 )
 from .trace_capture import record_view as record_view_record
+from .candidate_history import extract_candidate_history
 
 record_view = record_view_record
 from .language_view import LANGUAGE_PROFILE_ID, LANGUAGE_PROFILE_REVISION
@@ -2525,6 +2526,9 @@ class StatelessRoleInvoker:
         input_ref = None
         call_input_digest = None
         call_meta = {}
+        candidate_batch_ref = None
+        selected_candidate_id = None
+        actual_candidate_count = None
         try:
             request = self.build_request(role_id, projection,
                                          response_schema=response_schema,
@@ -2618,6 +2622,9 @@ class StatelessRoleInvoker:
             for meta_key in ('sampling', 'model_version', 'model_version_source'):
                 if replay_call.get(meta_key) is not None:
                     call_meta[meta_key] = copy.deepcopy(replay_call[meta_key])
+            candidate_batch_ref = replay_call.get('candidate_batch_ref')
+            selected_candidate_id = replay_call.get('selected_candidate_id')
+            actual_candidate_count = replay_call.get('candidate_count')
 
         if not ledger_already_recorded:
             try:
@@ -2628,6 +2635,9 @@ class StatelessRoleInvoker:
                         if response.get(meta_key) is not None:
                             call_meta[meta_key] = copy.deepcopy(response[meta_key])
             except Exception as error:
+                attempted_sampling = getattr(self.producer, 'last_attempt_sampling', None)
+                if isinstance(attempted_sampling, dict) and call_meta.get('sampling') is None:
+                    call_meta['sampling'] = copy.deepcopy(attempted_sampling)
                 if type(error).__name__ == 'CallCapReached':
                     # No model call was issued.  With an active ledger this is a
                     # resumable budget block, not a completed invocation record.
@@ -2693,6 +2703,98 @@ class StatelessRoleInvoker:
                     pass
                 raise
             raw, transport, usage = self._unwrap(response)
+            choices = response.get('candidates') if isinstance(response, dict) else None
+            if isinstance(choices, list) and choices and self.store is not None:
+                candidate_rows = []
+                first_valid = None
+                for index, choice in enumerate(choices):
+                    candidate_raw = choice.get('content') if isinstance(choice, dict) else None
+                    candidate_adapted = None
+                    candidate_public = False
+                    candidate_raw_public = False
+                    candidate_id = 'lw-decision-candidate:' + digest([
+                        effective_run_id, effective_task_id, role_id, attempt,
+                        call_kind, invocation_id, index])
+                    verdict = dict(status='REJECTED', reason='unvalidated')
+                    try:
+                        safe(candidate_raw)
+                        public(candidate_raw)
+                        candidate_raw_public = True
+                        candidate_adapted = adapt_role_output(
+                            candidate_raw, max_bytes=self.limits['max_projection_chars'],
+                            max_depth=lw.DEFAULT_JSON_MAX_DEPTH) if self.view == LIGHTWEIGHT_VIEW else adapt_role_output(candidate_raw)
+                        candidate_value, _ = fill_role_context_defaults(
+                            role_id, candidate_adapted['value'], request['projection'],
+                            self.limits, view=self.view)
+                        public(candidate_value)
+                        candidate_public = True
+                        if validator is not None:
+                            candidate_message = validator(candidate_value)
+                        else:
+                            candidate_message = validate_role_output(
+                                role_id, candidate_value, projection=request['projection'],
+                                limits=self.limits, view=self.view)
+                        verdict = dict(status='VALID',
+                                       honest_unknown=is_unknown_outcome(candidate_message))
+                        if first_valid is None:
+                            first_valid = (candidate_id, candidate_raw)
+                    except Exception as candidate_error:
+                        if candidate_adapted is not None and not candidate_public:
+                            try:
+                                public(candidate_adapted['value'])
+                                candidate_public = True
+                            except (ValueError, TypeError):
+                                pass
+                        elif candidate_adapted is None:
+                            candidate_public = candidate_raw_public
+                        verdict = dict(status='REJECTED',
+                                       error_type=type(candidate_error).__name__,
+                                       reason=str(candidate_error)[:512])
+                    raw_ref = self.store.artifact(candidate_raw) if candidate_public else None
+                    row = dict(
+                        kind='lw-decision-candidate', version='0.1',
+                        candidate_id=candidate_id, run_id=effective_run_id,
+                        task_id=effective_task_id, role=role_id,
+                        invocation_id=invocation_id, attempt=attempt,
+                        call_kind=call_kind, choice_index=index,
+                        parent_refs=list(parent_refs or ()),
+                        input_ref=input_ref, raw_ref=raw_ref,
+                        raw_output=candidate_raw if candidate_public else None,
+                        raw_withheld=not candidate_public,
+                        finish_reason=choice.get('finish_reason') if isinstance(choice, dict) else None,
+                        sampling=copy.deepcopy(call_meta.get('sampling')),
+                        validation=verdict, selected=False,
+                        negative_control=False, training_eligible=False,
+                        evaluation_input=dict(public_input_ref=input_ref,
+                                              candidate_raw_ref=raw_ref,
+                                              validator_result=verdict,
+                                              private_evidence_included=False),
+                        evaluation=dict(status='UNSCORED'),
+                        decision_history=(extract_candidate_history(role_id, candidate_adapted['value'])
+                                          if verdict['status'] == 'VALID' else None),
+                        primitive_decisions=(copy.deepcopy(candidate_adapted['value'])
+                                             if verdict['status'] == 'VALID' and role_id == 'L2'
+                                             else None),
+                        local_implementation=(copy.deepcopy(candidate_adapted['value'])
+                                              if verdict['status'] == 'VALID' and role_id == 'L3'
+                                              else None),
+                        admission=dict(status='NOT_ADMITTED', install=False,
+                                       training_eligible=False),
+                    )
+                    candidate_rows.append(row)
+                if first_valid is not None:
+                    selected_candidate_id, raw = first_valid
+                else:
+                    selected_candidate_id = candidate_rows[0]['candidate_id']
+                    raw = candidate_rows[0]['raw_output']
+                for row in candidate_rows:
+                    row['selected'] = row['candidate_id'] == selected_candidate_id
+                    self.store.append('raw', row['candidate_id'], row)
+                candidate_batch_ref = self.store.artifact(dict(
+                    kind='lw-candidate-batch', candidate_ids=[r['candidate_id'] for r in candidate_rows],
+                    selected_candidate_id=selected_candidate_id,
+                    model_request_count=1, mode='best_of_n', training_eligible=False))
+                actual_candidate_count = len(candidate_rows)
 
         try:
             safe(raw)
@@ -2741,6 +2843,9 @@ class StatelessRoleInvoker:
                         input_ref=input_ref, input_digest=call_input_digest,
                         template_digest=template_digest,
                         schema_digest=schema_digest,
+                        candidate_batch_ref=candidate_batch_ref,
+                        candidate_count=actual_candidate_count,
+                        selected_candidate_id=selected_candidate_id,
                     )
                 except Exception:
                     pass
@@ -2920,6 +3025,9 @@ class StatelessRoleInvoker:
                     input_ref=input_ref, input_digest=call_input_digest,
                     template_digest=template_digest,
                     schema_digest=schema_digest,
+                    candidate_batch_ref=candidate_batch_ref,
+                    candidate_count=actual_candidate_count,
+                    selected_candidate_id=selected_candidate_id,
                 )
             except Exception:
                 pass

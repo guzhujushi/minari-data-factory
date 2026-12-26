@@ -464,7 +464,9 @@ class TraceLedger:
                raw=None, result=None, error=None, outcome=None, started_at=None,
                finished_at=None, duration_ms=None, sampling=None,
                model_version=None, model_version_source=None, input_ref=None,
-               input_digest=None, template_digest=None, schema_digest=None):
+               input_digest=None, template_digest=None, schema_digest=None,
+               candidate_batch_ref=None, candidate_count=None,
+               selected_candidate_id=None):
         """Persist the immutable call result and update its lookup row."""
         existing = self.get(key) or {}
         if existing.get("completed"):
@@ -524,6 +526,9 @@ class TraceLedger:
             "input_digest": input_digest,
             "template_digest": template_digest,
             "schema_digest": schema_digest,
+            "candidate_batch_ref": candidate_batch_ref,
+            "candidate_count": candidate_count,
+            "selected_candidate_id": selected_candidate_id,
         }
         for key_name, value in optional.items():
             if value is not None:
