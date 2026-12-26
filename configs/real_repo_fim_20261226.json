@@ -1,0 +1,80 @@
+{
+  "version": "df-real-repo-fim-0.1",
+  "source_registry_path": "data/review/projects.jsonl",
+  "license_evidence_path": "reports/data_factory/a1-lineage-license-20261206/license-scope-review.json",
+  "exclusion_path": "reports/data_factory/EXCLUSION_v0.1.md",
+  "allowed_spdx": [
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "0BSD"
+  ],
+  "hard_block_terms": [
+    "to improve any other large language model"
+  ],
+  "blocked_license_decisions": [
+    "rejected",
+    "blocked"
+  ],
+  "local_sources": [
+    {
+      "repo": "local:behavior-prototype",
+      "repo_root": ".",
+      "commit": "35c4364c838eac805326fbc3355f35d9cff12f34",
+      "license_expression": "LicenseRef-local-authored-internal",
+      "local_authored": true,
+      "ownership_verified": true,
+      "purpose": "Fixed-commit CP source and locally authored Data Factory source for offline real-repository FIM validation",
+      "description": "Local behavior-prototype repository used by the CP minimal slice and local Data Factory modules.",
+      "usage": "Offline source selection, masking, history pairing, grouping and condition-shape samples only; no teacher API and no formal training export.",
+      "license_evidence_refs": [
+        "configs/cp_minimal_20261221.json",
+        "reports/data_factory/CP_MINIMAL_20261221.md",
+        "reports/data_factory/A1_LINEAGE_RISK_TABLE_20261206.md"
+      ]
+    }
+  ],
+  "fim_targets": [
+    {
+      "id": "cp-join-type",
+      "kind": "function",
+      "source_repo": "local:behavior-prototype",
+      "commit": "35c4364c838eac805326fbc3355f35d9cff12f34",
+      "path": "behavior_proto/profile.py",
+      "symbol": "join_type",
+      "marker": "DF_FIM_MASK cp-join-type"
+    },
+    {
+      "id": "history-join-type",
+      "kind": "history_function",
+      "source_repo": "local:behavior-prototype",
+      "parent_commit": "69be281de87e30b7323b537cf3c37edb4fdfd2e1",
+      "child_commit": "86d6afd97999cd4150d23081ca6d7d33fff1426f",
+      "path": "behavior_proto/profile.py",
+      "symbol": "join_type",
+      "marker": "DF_FIM_MASK history-join-type"
+    },
+    {
+      "id": "history-code-region",
+      "kind": "history_region",
+      "source_repo": "local:behavior-prototype",
+      "parent_commit": "69be281de87e30b7323b537cf3c37edb4fdfd2e1",
+      "child_commit": "86d6afd97999cd4150d23081ca6d7d33fff1426f",
+      "path": "behavior_proto/profile.py",
+      "min_new_lines": 20,
+      "max_hunks": 1,
+      "marker_prefix": "DF_FIM_MASK region"
+    }
+  ],
+  "condition_variants": {
+    "base_sample_id": "history-join-type",
+    "conditions": [
+      "sufficient_information",
+      "queryable",
+      "cache_invalidated",
+      "tool_unavailable"
+    ]
+  }
+}
