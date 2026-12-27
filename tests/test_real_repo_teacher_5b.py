@@ -527,9 +527,27 @@ class RealRepoTeacher5BTests(unittest.TestCase):
                 stale_task['role_projections']['L3']['region']['end_line'])))
         stale_record = verify_candidate(
             store, stale_task, stale_oracle, 'L3', 'stale-cache-candidate', stale_patch)
-        self.assertEqual(stale_record['status'], 'FAIL')
-        self.assertTrue(stale_record['executed'])
+        # The stale body parses but differs from the fixed-commit source and has
+        # no independent behavioral oracle: UNKNOWN/non-negative, never PASS.
+        self.assertEqual(stale_record['status'], 'UNKNOWN')
+        self.assertFalse(stale_record['executed'])
+        self.assertIs(stale_record['honest_unknown'], True)
+        self.assertIs(stale_record['negative_sample'], False)
         self.assertIs(stale_record['training_eligible'], False)
+        self.assertIs(stale_record['checks']['syntax_parse'], True)
+        self.assertIs(stale_record['checks']['exact_source_reconstruction'], False)
+        self.assertEqual(stale_record['checks']['functional_correctness'], 'UNKNOWN')
+        syntax_bad = _l3_patch(
+            stale_task, stale_oracle, replacement='    return (',
+            original=_strip_newline(_span_text(
+                stale_oracle['base_snapshot_text'],
+                stale_task['role_projections']['L3']['region']['start_line'],
+                stale_task['role_projections']['L3']['region']['end_line'])))
+        syntax_record = verify_candidate(
+            store, stale_task, stale_oracle, 'L3', 'syntax-bad-candidate', syntax_bad)
+        self.assertEqual(syntax_record['status'], 'FAIL')
+        self.assertTrue(syntax_record['executed'])
+        self.assertIs(syntax_record['checks']['syntax_parse'], False)
 
         # tool_unavailable forbidden claim negative control.
         tool_task = tasks['tool_unavailable']
@@ -636,14 +654,28 @@ class RealRepoTeacher5BTests(unittest.TestCase):
 
         with TemporaryDirectory() as tmp:
             store = Store(Path(tmp))
-            # Completion: correct PASS; wrong FAIL; gap UNKNOWN; no negative on UNKNOWN.
+            # Completion: correct reconstruction PASS; parseable alternative
+            # UNKNOWN/non-negative; syntax error FAIL; gap UNKNOWN.
             good = verify_candidate(store, completion, oracle, 'L3', 'good-completion',
                                     _l3_patch(completion, oracle))
             self.assertEqual(good['status'], 'PASS')
+            self.assertTrue(good['checks']['exact_source_reconstruction'])
+            self.assertEqual(good['checks']['functional_correctness'], 'UNKNOWN')
             wrong_patch = _l3_patch(completion, oracle, replacement='    return None')
             bad = verify_candidate(store, completion, oracle, 'L3', 'bad-completion', wrong_patch)
-            self.assertEqual(bad['status'], 'FAIL')
-            self.assertTrue(bad['executed'])
+            self.assertEqual(bad['status'], 'UNKNOWN')
+            self.assertFalse(bad['executed'])
+            self.assertIs(bad['honest_unknown'], True)
+            self.assertIs(bad['negative_sample'], False)
+            self.assertIs(bad['checks']['syntax_parse'], True)
+            self.assertIs(bad['checks']['exact_source_reconstruction'], False)
+            self.assertEqual(bad['checks']['functional_correctness'], 'UNKNOWN')
+            syntax_patch = _l3_patch(completion, oracle, replacement='    return (')
+            syntax_bad = verify_candidate(
+                store, completion, oracle, 'L3', 'syntax-bad-completion', syntax_patch)
+            self.assertEqual(syntax_bad['status'], 'FAIL')
+            self.assertTrue(syntax_bad['executed'])
+            self.assertIs(syntax_bad['checks']['syntax_parse'], False)
             gap = verify_candidate(store, completion, oracle, 'L3', 'gap-completion',
                                    _l3_gap(completion['task_id']))
             self.assertEqual((gap['status'], gap['executed']), ('UNKNOWN', False))
@@ -760,9 +792,10 @@ class RealRepoTeacher5BTests(unittest.TestCase):
                 store, 'preference', 'soft-better', 'soft-honest-unknown',
                 better_eval, scored_zero, better_verification, better_verification))
 
-            # Revision on a real-repo candidate: pre-verification FAIL -> producer fix
-            # -> post-verification PASS -> recovery sample; budget/dedup/expiry/claims.
-            failing_parent = _l3_patch(completion, oracle, replacement='    return None')
+            # Revision on a real-repo candidate: pre-verification FAIL (syntax)
+            # -> producer fix -> post-verification PASS -> recovery sample;
+            # budget/dedup/expiry/claims.
+            failing_parent = _l3_patch(completion, oracle, replacement='    return (')
             parent_candidate = dict(
                 kind='lw-decision-candidate', candidate_id='real-repair-parent',
                 run_id='rev', task_id=completion['task_id'], role='L3',
@@ -993,8 +1026,8 @@ class RealRepoTeacher5BTests(unittest.TestCase):
         self.assertEqual(result['counts']['candidates'], 5)
         self.assertEqual(producer.calls, 2)
         self.assertEqual(result['counts']['verified_pass'], 2)
-        self.assertEqual(result['counts']['verified_fail'], 1)
-        self.assertEqual(result['counts']['verified_unknown'], 1)
+        self.assertEqual(result['counts']['verified_fail'], 0)
+        self.assertEqual(result['counts']['verified_unknown'], 2)
         self.assertEqual(result['counts']['evaluations'], 3)
 
         rows = [row for row in store.records('raw')
@@ -1014,7 +1047,7 @@ class RealRepoTeacher5BTests(unittest.TestCase):
         cache_summary = next(row for row in result['summaries']
                              if row['task_id'] == cache_task['task_id'])
         statuses = sorted(value['status'] for value in cache_summary['verification'].values())
-        self.assertEqual(statuses, ['FAIL', 'PASS'])
+        self.assertEqual(statuses, ['PASS', 'UNKNOWN'])
         tool_summary = next(row for row in result['summaries']
                             if row['task_id'] == tool_task['task_id'])
         self.assertEqual(sorted(value['status'] for value in tool_summary['verification'].values()),

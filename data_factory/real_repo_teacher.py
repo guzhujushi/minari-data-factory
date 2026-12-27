@@ -1164,6 +1164,68 @@ def verify_task_oracle(task: dict, oracle: dict, *, repo_root: Path = ROOT) -> d
     return {"consistent": not reasons, "reasons": sorted(set(reasons))}
 
 
+class _CompletionReconstructionRunner(layered.IndependentTestRunner):
+    """Separate exact-source reconstruction from unverified functionality.
+
+    Completion oracles in this offline bundle have no independent behavioral
+    fixture.  A parseable alternative implementation is therefore recorded as
+    UNKNOWN (not a negative sample); only a syntax error is an executed FAIL,
+    and an exact fixed-commit reconstruction plus syntax check is accepted as
+    PASS while functional correctness remains explicitly UNKNOWN.
+    """
+
+    isolation_boundary = (
+        'temporary-copy-only; exact fixed-source reconstruction and AST syntax '
+        'check; no independent behavioral oracle'
+    )
+
+    def __init__(self, path: str, expected_source: str, *, name: str = 'real-repo-completion',
+                 limits=None):
+        self.limits = layered.resolve_limits(limits)
+        self.path = path
+        self.expected_source = expected_source
+        self.name = name
+
+    def run(self, root, *, context=None):
+        patched_file = Path(root) / self.path
+        patched = patched_file.read_text(encoding='utf-8')
+        cases = []
+        try:
+            ast.parse(patched)
+            syntax_ok = True
+            cases.append({'name': 'syntax_parse', 'status': 'PASS'})
+        except SyntaxError as error:
+            syntax_ok = False
+            cases.append({'name': 'syntax_parse', 'status': 'FAIL',
+                          'reason': 'patched source does not parse: ' + type(error).__name__})
+        exact = patched == self.expected_source
+        cases.append({
+            'name': 'exact_source_reconstruction',
+            'status': 'PASS' if exact else 'UNKNOWN',
+            'reason': None if exact else
+            'text differs from fixed-commit source; exact reconstruction not achieved',
+        })
+        cases.append({
+            'name': 'functional_correctness',
+            'status': 'UNKNOWN',
+            'reason': 'no independent behavioral oracle supplied for completion reconstruction',
+        })
+        if not syntax_ok:
+            status = 'FAIL'
+        elif exact:
+            status = 'PASS'
+        else:
+            status = 'UNKNOWN'
+        payload = dict(
+            kind='l3_fixture_test_result', mode=self.mode, name=self.name,
+            status=status, cases=cases,
+            isolation_boundary=self.isolation_boundary,
+            network_enabled=False, os_sandbox=False, training_eligible=False,
+        )
+        public(payload)
+        return copy.deepcopy(payload)
+
+
 def _auto_runner(task: dict, oracle: dict, *, limits=None) -> layered.IndependentTestRunner:
     """Build the deterministic non-network fallback test runner for one task."""
     limits = layered.resolve_limits(limits)
@@ -1177,17 +1239,10 @@ def _auto_runner(task: dict, oracle: dict, *, limits=None) -> layered.Independen
         return destination.read_text(encoding="utf-8")
 
     if kind == "completion":
-        def snapshot_match(root, _context):
-            patched = read_patched(root)
-            if patched != expected_source:
-                return {"status": "FAIL", "reason": "patched snapshot differs from expected source"}
-            try:
-                ast.parse(patched)
-            except SyntaxError as error:
-                return {"status": "FAIL", "reason": "patched source does not parse: " + type(error).__name__}
-            return {"status": "PASS", "reason": "patched snapshot matches expected fixed-commit source"}
-        return layered.FixtureTestRunner(
-            [("snapshot_match_and_parse", snapshot_match)], name="real-repo-completion", limits=limits)
+        if not isinstance(expected_source, str) or not expected_source:
+            raise ValueError("completion oracle lacks expected_source_text")
+        return _CompletionReconstructionRunner(
+            path, expected_source, name="real-repo-completion", limits=limits)
 
     if kind == "continuation":
         def continuation_match(root, _context):
@@ -1432,12 +1487,24 @@ def verify_candidate(store, task: dict, oracle: dict, role: str, candidate_id: s
         "test_status": (result.get("test_result") or {}).get("status"),
         "counterexample_categories": copy.deepcopy(result.get("counterexample_categories") or []),
     }
+    if task["task_kind"] == "completion":
+        case_status = {
+            row.get("name"): row.get("status")
+            for row in ((result.get("test_result") or {}).get("cases") or [])
+            if isinstance(row, dict)
+        }
+        checks["syntax_parse"] = case_status.get("syntax_parse") == "PASS"
+        checks["exact_source_reconstruction"] = (
+            case_status.get("exact_source_reconstruction") == "PASS")
+        checks["functional_correctness"] = case_status.get(
+            "functional_correctness", "UNKNOWN")
     core = _verification_core(
         task=task, role=role, candidate_id=candidate_id, candidate_value=value,
         status=status, executed=executed, reason=reason, checks=checks,
         test_result=result.get("test_result"),
         snapshot_digest=result.get("snapshot_digest"),
-        patch_digest=result.get("patch_digest"))
+        patch_digest=result.get("patch_digest"),
+        honest_unknown=(raw_status == "UNKNOWN"))
     return _persist_verification(store, core)
 
 

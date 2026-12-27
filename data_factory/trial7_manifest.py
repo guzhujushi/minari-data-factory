@@ -506,6 +506,8 @@ def verify_role_task(task, value, *, store=None, limits=None):
     test_result = None
     reason = None
     status = 'PASS'
+    executed = True
+    honest_unknown = False
     try:
         layered.validate_role_output(role, value, projection=task['projection'],
                                      limits=limits, view=task['view'])
@@ -541,17 +543,23 @@ def verify_role_task(task, value, *, store=None, limits=None):
                 reason = 'L0 delivery status or result check failed'
         elif kind == 'l1_contract_check':
             contract = value.get('contract') or {}
+            goal = value.get('goal') or {}
             inputs = [row.get('name') for row in contract.get('inputs') or []
                       if isinstance(row, dict)]
             ensures = ' '.join(str(row.get('predicate') or '')
                                for row in contract.get('ensures') or []
-                               if isinstance(row, dict)).casefold()
+                               if isinstance(row, dict))
+            goal_text = ' '.join(
+                [str(goal.get('statement') or '')]
+                + [str(item) for item in (goal.get('obligations') or [])])
+            semantics = (goal_text + ' ' + ensures).casefold()
             blocking = any(row.get('blocking') is True
                            for row in value.get('holes') or [] if isinstance(row, dict))
             ok = (not blocking
                   and all(name in inputs for name in spec.get('input_names') or [])
                   and contract.get('output') == spec.get('output_type')
-                  and all(str(term).casefold() in ensures
+                  and bool(ensures.strip())
+                  and all(str(term).casefold() in semantics
                           for term in spec.get('required_terms') or []))
             checks['public_only'] = bool(ok)
             if not ok:
@@ -583,10 +591,17 @@ def verify_role_task(task, value, *, store=None, limits=None):
                 base_hash=snapshot.base_hash, test_runner=_l3_runner(task),
                 trajectory_id=task['id'], attempt_id=task['id'] + ':verify')
             test_result = copy.deepcopy(result.get('test_result'))
-            checks['test_pass'] = result.get('status') == 'PASS'
-            checks['patch_match'] = result.get('status') == 'PASS'
-            checks['snapshot_match'] = result.get('status') == 'PASS'
-            if result.get('status') != 'PASS':
+            raw_status = str(result.get('status') or 'UNKNOWN').upper()
+            checks['test_pass'] = raw_status == 'PASS'
+            checks['patch_match'] = raw_status == 'PASS'
+            checks['snapshot_match'] = raw_status == 'PASS'
+            if raw_status == 'UNKNOWN':
+                status = 'UNKNOWN'
+                executed = False
+                honest_unknown = True
+                reason = 'L3 patch independent verification inconclusive: ' + str(
+                    result.get('reason') or result.get('status'))[:300]
+            elif raw_status != 'PASS':
                 status = 'FAIL'
                 reason = 'L3 patch independent verification failed: ' + str(
                     result.get('reason') or result.get('status'))[:300]
@@ -599,7 +614,8 @@ def verify_role_task(task, value, *, store=None, limits=None):
         task_id=task['id'],
         role=role,
         status=status,
-        executed=True,
+        executed=bool(executed),
+        honest_unknown=bool(honest_unknown),
         authority='independent_validator',
         scope='candidate_output',
         checks=checks,

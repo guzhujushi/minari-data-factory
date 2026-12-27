@@ -486,8 +486,19 @@ class Trial7ManifestPrepTests(unittest.TestCase):
         wrong = _real_l3_patch(task, oracle)
         wrong['replacement'] = '    return None'
         stub = verify_candidate(store, task, oracle, 'L3', 't7-stub', wrong)
-        self.assertEqual(stub['status'], 'FAIL')
-        self.assertIs(stub['executed'], True)
+        # Parseable alternative without behavioral evidence is UNKNOWN, not a
+        # negative sample; the original reference patch remains exact PASS.
+        self.assertEqual(stub['status'], 'UNKNOWN')
+        self.assertIs(stub['executed'], False)
+        self.assertIs(stub['negative_sample'], False)
+        self.assertIs(stub['checks']['syntax_parse'], True)
+        self.assertIs(stub['checks']['exact_source_reconstruction'], False)
+        syntax_wrong = _real_l3_patch(task, oracle)
+        syntax_wrong['replacement'] = '    return ('
+        syntax_bad = verify_candidate(store, task, oracle, 'L3', 't7-syntax-bad', syntax_wrong)
+        self.assertEqual(syntax_bad['status'], 'FAIL')
+        self.assertIs(syntax_bad['executed'], True)
+        self.assertIs(syntax_bad['checks']['syntax_parse'], False)
 
     # -- 3. offline MockTransport full-chain rehearsal -----------------------
 

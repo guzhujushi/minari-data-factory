@@ -17,6 +17,7 @@ from __future__ import annotations
 import copy
 import json
 import tempfile
+import time
 from pathlib import Path
 
 from . import eval_feedback_4b as feedback4b
@@ -33,9 +34,10 @@ from . import teacher_batch
 from . import training_consumption
 from . import trial7_manifest as t7
 from .common.schema import ROOT, canonical, digest
-from .common.storage import Store
+from .common.storage import Store, safe
 from .lw_d_role_worker import record_role_decision_candidate
 from .trace_ledger import TraceLedger
+from .teacher_tools import public
 
 
 class Trial7PostBudget(ablation.AblationBudget):
@@ -63,6 +65,8 @@ class Trial7PostBudget(ablation.AblationBudget):
         return snapshot
 
 SCORING_NODE_PREFIX = 'trial7-scoring:'
+SCORING_FAILURE_CODE = 'SCORING_FAILED'
+SCORING_MAX_FORMAT_RETRIES = 1
 SCORING_SYSTEM_PROMPT = (
     'You are an independent soft evaluator. Read only the public task input and '
     'one candidate output. Return one JSON object with quality and alignment '
@@ -100,74 +104,404 @@ def _ratings_schema():
     }
 
 
+def _safe_scoring_detail(value, limit=300):
+    text = str(value or 'scoring failed')
+    try:
+        public(text)
+        safe(text)
+    except Exception:
+        return 'sensitive diagnostic withheld'
+    return text[:limit]
+
+
+def _save_scoring_response(store, raw_content):
+    if store is None:
+        return None
+    try:
+        return store.artifact({'scoring_response': raw_content})
+    except Exception:
+        try:
+            return store.artifact({
+                'scoring_response_saved': False,
+                'scoring_response_digest': digest(raw_content)
+                if isinstance(raw_content, (dict, list, str)) else None,
+            })
+        except Exception:
+            return None
+
+
+def _validate_scoring_response(payload):
+    """Decode one model response and validate only the two soft-score groups."""
+    if isinstance(payload, dict):
+        raw_content = payload.get('data')
+        if raw_content is None and 'content' in payload:
+            raw_content = payload['content']
+    else:
+        raw_content = payload
+    if isinstance(raw_content, str):
+        try:
+            parsed = json.loads(raw_content)
+        except ValueError as error:
+            raise ValueError('scoring response is not valid JSON: ' + type(error).__name__) from None
+    elif isinstance(raw_content, dict):
+        parsed = copy.deepcopy(raw_content)
+    else:
+        raise ValueError('scoring response must be a JSON object')
+    if not isinstance(parsed, dict):
+        raise ValueError('scoring response must be a JSON object')
+    missing = [name for name in ('quality', 'alignment') if name not in parsed]
+    if missing:
+        raise ValueError('scoring response missing top-level field(s): ' + ','.join(missing))
+    extra = sorted(set(parsed) - {'quality', 'alignment'})
+    quality = feedback4b._ratings(parsed['quality'], feedback4b.QUALITY)
+    alignment = feedback4b._ratings(parsed['alignment'], feedback4b.ALIGNMENT)
+    return {'quality': quality, 'alignment': alignment}, raw_content, extra
+
+
 class SchoolSoftAssessor:
     """Assessor adapter that reuses the school NDTRoleProducer HTTP path.
 
     It sends the public evaluation input and one candidate after the existing
-    4b public projection.  In rehearsal the producer is MockTransport-backed;
-    no live client is built here.
+    4b public projection.  A malformed scoring response is retried within a
+    bounded format-retry budget; each attempt is saved and settled in the trace
+    ledger.  Exhausted/failed scoring returns an explicit UNKNOWN/SCORING_FAILED
+    value instead of raising into the surrounding batch.
     """
 
-    def __init__(self, producer, *, store=None, run_id='trial7'):
+    def __init__(self, producer, *, store=None, run_id='trial7',
+                 max_format_retries=SCORING_MAX_FORMAT_RETRIES,
+                 starting_call_index=0):
+        if (type(max_format_retries) is not int or max_format_retries < 0
+                or max_format_retries > 2):
+            raise ValueError('max_format_retries must be an integer in 0..2')
+        if type(starting_call_index) is not int or starting_call_index < 0:
+            raise ValueError('starting_call_index must be a nonnegative integer')
         self.producer = producer
         self.store = store
         self.run_id = str(run_id)
+        self.max_format_retries = max_format_retries
         self.calls = 0
+        self.completed_calls = 0
+        self.failed_candidates = 0
+        self.attempts = 0
+        self.replayed_attempts = 0
+        self.failures = []
         self.records = []
+        self.attempt_records = []
+        self.budget_exhausted = False
+        self._next_call_index = starting_call_index
+        self.ledger = TraceLedger(store) if store is not None else None
+
+    def _budget_remaining(self):
+        budget = getattr(self.producer, 'budget', None)
+        if budget is None or not hasattr(budget, 'remaining'):
+            return None
+        try:
+            return int(budget.remaining())
+        except Exception:
+            return None
+
+    def _append_attempt(self, record):
+        self.attempt_records.append(copy.deepcopy(record))
+        if self.store is None:
+            return None
+        record_id = 'trial7-scoring-attempt:' + digest([
+            self.run_id, record.get('node_id'), record.get('attempt'),
+            record.get('response_status'), record.get('raw_response_ref'),
+            record.get('validation_reason'), record.get('trace_call_key'),
+        ])
+        self.store.append('raw', record_id, record)
+        return record_id
+
+    def _failure(self, detail, attempt_levels):
+        return {
+            'status': 'UNKNOWN',
+            'code': SCORING_FAILURE_CODE,
+            'detail': _safe_scoring_detail(detail),
+            'attempts': copy.deepcopy(attempt_levels),
+        }
 
     def __call__(self, visible):
-        public_visible = feedback4b.public_evaluation_input(
-            visible.get('input') or {}, visible.get('candidate'))
+        attempt_levels = []
+        try:
+            public_visible = feedback4b.public_evaluation_input(
+                visible.get('input') or {}, visible.get('candidate'))
+        except Exception as error:
+            self.failed_candidates += 1
+            detail = _safe_scoring_detail(error)
+            self.failures.append({'candidate_digest': None, 'detail': detail})
+            return self._failure(detail, attempt_levels)
+
+        call_index = self._next_call_index
         node_id = SCORING_NODE_PREFIX + digest(
-            [self.run_id, self.calls, public_visible])
-        request = dict(
-            version=layered.LAYERED_VERSION,
-            role=layered.role_definition('L1'),
-            projection=dict(
-                node_id=node_id,
-                task=('Score one public candidate on quality and alignment. '
-                      'Return JSON only; use public evidence citations.'),
-                constraints=['public input and candidate only',
-                             'scores 0..4 or null',
-                             'never use hidden tests or oracles'],
-                context=canonical(public_visible),
-            ),
-            session_policy=dict(stateless=True, single_role=False,
-                                conversation_history=False,
-                                cross_layer_transport='runtime-structured-message'),
-            response_schema=_ratings_schema(),
-            system_prompt=SCORING_SYSTEM_PROMPT,
-        )
-        payload = self.producer.propose(request)
-        content = payload.get('data') if isinstance(payload, dict) else payload
-        if isinstance(content, str):
-            content = json.loads(content)
-        if not isinstance(content, dict) or set(content) != {'quality', 'alignment'}:
-            raise ValueError('scoring response must contain quality and alignment')
-        self.calls += 1
-        record = dict(
-            kind='trial7-scoring-call',
-            version=t7.VERSION,
-            run_id=self.run_id,
-            call_index=self.calls,
-            node_id=node_id,
-            provider=getattr(self.producer, 'provider', None),
-            model=(payload.get('model') if isinstance(payload, dict) else None)
-            or getattr(self.producer, 'model', None),
-            model_version=(payload.get('model_version') if isinstance(payload, dict) else None),
-            sampling=copy.deepcopy(payload.get('sampling') if isinstance(payload, dict) else None),
-            usage=copy.deepcopy(payload.get('usage') if isinstance(payload, dict) else None),
-            transport=(payload.get('transport') if isinstance(payload, dict) else None),
-            candidate_digest=digest(public_visible.get('candidate')),
-            input_digest=digest(public_visible.get('input')),
-            training_eligible=False,
-        )
-        self.records.append(record)
-        if self.store is not None:
-            record_id = 'trial7-scoring-call:' + digest(
-                [self.run_id, self.calls, node_id])
-            self.store.append('raw', record_id, record)
-        return content
+            [self.run_id, call_index, public_visible])
+        candidate_digest = digest(public_visible.get('candidate'))
+        input_digest = digest(public_visible.get('input'))
+        issued = False
+        last_detail = 'scoring failed'
+        max_attempts = 1 + self.max_format_retries
+
+        for attempt_number in range(1, max_attempts + 1):
+            if self._budget_remaining() == 0:
+                self.budget_exhausted = True
+                last_detail = 'budget exhausted before scoring call'
+                break
+            retry_note = None
+            if attempt_number > 1:
+                retry_note = (
+                    'The previous scoring response was rejected by the local '
+                    'format validator: ' + last_detail + '. Return one JSON object '
+                    'with quality and alignment objects only.')
+            prompt = SCORING_SYSTEM_PROMPT
+            if retry_note:
+                prompt += '\n' + retry_note
+            request = dict(
+                version=layered.LAYERED_VERSION,
+                role=layered.role_definition('L1'),
+                projection=dict(
+                    node_id=node_id,
+                    task=('Score one public candidate on quality and alignment. '
+                          'Return JSON only; use public evidence citations.'),
+                    constraints=['public input and candidate only',
+                                 'scores 0..4 or null',
+                                 'never use hidden tests or oracles'],
+                    context=canonical(public_visible),
+                ),
+                session_policy=dict(stateless=True, single_role=False,
+                                    conversation_history=False,
+                                    cross_layer_transport='runtime-structured-message'),
+                response_schema=_ratings_schema(),
+                system_prompt=prompt,
+            )
+            provider = getattr(self.producer, 'provider', None)
+            model = getattr(self.producer, 'model', None)
+            started_at = None
+            started_monotonic = time.monotonic()
+            ledger_key = None
+            replayed = False
+            claimed_call = None
+            if self.ledger is not None:
+                from .trace_ledger import utc_now
+                started_at = utc_now()
+                claimed = self.ledger.claim(
+                    run_id=self.run_id, task_id=node_id, layer='L1',
+                    attempt=attempt_number, call_kind='scoring',
+                    provider=provider or 'UNKNOWN', model=model or 'UNKNOWN',
+                    transport=('http' if getattr(self.producer, 'mode', None) == 'real'
+                               else 'http_fixture'),
+                    started_at=started_at)
+                ledger_key = claimed['key']
+                if claimed['state'] == 'completed':
+                    replayed = True
+                    claimed_call = claimed['call']
+                elif claimed['state'] == 'in_flight':
+                    detail = 'in-flight scoring trace claim blocks duplicate call'
+                    self.budget_exhausted = True
+                    last_detail = detail
+                    break
+
+            payload = None
+            error = None
+            raw_content = None
+            try:
+                if replayed:
+                    raw_ref = (claimed_call or {}).get('raw_ref')
+                    existing = self.store.read(raw_ref) if raw_ref and self.store else None
+                    response_ref = (existing or {}).get('raw_response_ref')
+                    saved = (self.store.read(response_ref)
+                             if response_ref and self.store else None)
+                    if (not isinstance(existing, dict)
+                            or (isinstance(saved, dict) and 'scoring_response' not in saved
+                                and 'raw_response' not in existing)):
+                        raise ValueError('replayed scoring trace lacks saved raw response')
+                    raw_content = (saved.get('scoring_response')
+                                   if isinstance(saved, dict)
+                                   and 'scoring_response' in saved
+                                   else existing.get('raw_response'))
+                    payload = {
+                        'data': raw_content,
+                        'usage': copy.deepcopy(existing.get('usage')),
+                        'transport': existing.get('transport'),
+                        'model': existing.get('model'),
+                        'model_version': existing.get('model_version'),
+                        'sampling': copy.deepcopy(existing.get('sampling')),
+                        'provider': existing.get('provider') or provider,
+                    }
+                    self.replayed_attempts += 1
+                else:
+                    payload = self.producer.propose(request)
+                    if isinstance(payload, dict):
+                        raw_content = payload.get('data')
+                        if raw_content is None and 'content' in payload:
+                            raw_content = payload.get('content')
+                    else:
+                        raw_content = payload
+                    self.attempts += 1
+                    issued = True
+            except Exception as caught:
+                error = caught
+                if type(caught).__name__ == 'CallCapReached':
+                    self.budget_exhausted = True
+                    if self.ledger is not None and ledger_key is not None:
+                        try:
+                            self.ledger.abandon(ledger_key)
+                        except Exception:
+                            pass
+                    last_detail = 'budget exhausted before scoring call'
+                    break
+                self.attempts += 1
+                issued = True
+                detail = _safe_scoring_detail(caught)
+                last_detail = detail
+                response_ref = _save_scoring_response(self.store, detail)
+                attempt_record = dict(
+                    kind='trial7-scoring-attempt', version=t7.VERSION,
+                    run_id=self.run_id, call_index=call_index,
+                    attempt=attempt_number, node_id=node_id,
+                    provider=provider, model=model,
+                    candidate_digest=candidate_digest, input_digest=input_digest,
+                    response_status='SCORING_FAILED',
+                    failure_code=SCORING_FAILURE_CODE,
+                    validation_reason=detail,
+                    raw_response_ref=response_ref,
+                    trace_call_key=ledger_key,
+                    training_eligible=False,
+                )
+                attempt_ref = self._append_attempt(attempt_record)
+                attempt_levels.append(dict(
+                    attempt=attempt_number, status='SCORING_FAILED',
+                    failure_code=SCORING_FAILURE_CODE, reason=detail,
+                    attempt_ref=attempt_ref, trace_call_key=ledger_key))
+                if self.ledger is not None and ledger_key is not None:
+                    try:
+                        self.ledger.finish(
+                            ledger_key, status='SCORING_FAILED', completed=True,
+                            provider=provider or 'UNKNOWN', model=model or 'UNKNOWN',
+                            usage=None, prompt_text=canonical(request.get('projection')),
+                            completion_text='', transport='scoring-error',
+                            raw=attempt_record, error=caught, outcome='UNKNOWN',
+                            started_at=started_at,
+                            duration_ms=int((time.monotonic() - started_monotonic) * 1000))
+                    except Exception:
+                        pass
+                break
+
+            response_ref = _save_scoring_response(self.store, raw_content)
+            payload_model = (payload.get('model') if isinstance(payload, dict) else None)
+            payload_provider = (payload.get('provider') if isinstance(payload, dict) else None)
+            usage = copy.deepcopy(payload.get('usage') if isinstance(payload, dict) else None)
+            transport = (payload.get('transport') if isinstance(payload, dict) else None)
+            model_version = (payload.get('model_version') if isinstance(payload, dict) else None)
+            sampling = copy.deepcopy(payload.get('sampling') if isinstance(payload, dict) else None)
+            try:
+                normalized, decoded, extra = _validate_scoring_response(payload)
+                detail = None
+            except Exception as caught:
+                normalized = None
+                decoded = raw_content
+                extra = []
+                detail = _safe_scoring_detail(caught)
+                last_detail = detail
+
+            attempt_record = dict(
+                kind='trial7-scoring-attempt', version=t7.VERSION,
+                run_id=self.run_id, call_index=call_index,
+                attempt=attempt_number, node_id=node_id,
+                provider=payload_provider or provider,
+                model=payload_model or model,
+                model_version=model_version,
+                sampling=copy.deepcopy(sampling),
+                usage=copy.deepcopy(usage),
+                transport=transport,
+                candidate_digest=candidate_digest, input_digest=input_digest,
+                response_status='ACCEPTED' if normalized is not None else 'SCORING_FAILED',
+                failure_code=None if normalized is not None else SCORING_FAILURE_CODE,
+                validation_reason=detail,
+                raw_response_ref=response_ref,
+                raw_response=copy.deepcopy(decoded) if normalized is not None
+                and self.store is None else None,
+                extra_top_level_keys=extra,
+                trace_call_key=ledger_key,
+                replayed=replayed,
+                training_eligible=False,
+            )
+            attempt_ref = self._append_attempt(attempt_record)
+            attempt_levels.append(dict(
+                attempt=attempt_number,
+                status='ACCEPTED' if normalized is not None else 'SCORING_FAILED',
+                attempt_ref=attempt_ref, trace_call_key=ledger_key,
+                reason=detail))
+
+            if normalized is not None:
+                if self.ledger is not None and ledger_key is not None and not replayed:
+                    try:
+                        self.ledger.finish(
+                            ledger_key, status='ACCEPTED', completed=True,
+                            provider=payload_provider or provider or 'UNKNOWN',
+                            model=payload_model or model or 'UNKNOWN',
+                            usage=usage, prompt_text=canonical(request.get('projection')),
+                            completion_text=canonical(decoded),
+                            transport=transport or 'http', raw=attempt_record,
+                            result=normalized, outcome='SCORED',
+                            started_at=started_at,
+                            duration_ms=int((time.monotonic() - started_monotonic) * 1000),
+                            sampling=sampling, model_version=model_version,
+                            model_version_source=('provider_response' if model_version else None))
+                    except Exception:
+                        pass
+                self.calls += 1
+                self.completed_calls += 1
+                self._next_call_index = call_index + 1
+                record = dict(
+                    kind='trial7-scoring-call', version=t7.VERSION,
+                    run_id=self.run_id, call_index=call_index + 1,
+                    node_id=node_id, attempts=attempt_number,
+                    attempt_refs=[row.get('attempt_ref') for row in attempt_levels],
+                    raw_response_ref=response_ref,
+                    provider=payload_provider or provider,
+                    model=payload_model or model,
+                    model_version=model_version,
+                    sampling=sampling,
+                    usage=usage,
+                    transport=transport,
+                    candidate_digest=candidate_digest,
+                    input_digest=input_digest,
+                    training_eligible=False,
+                )
+                self.records.append(record)
+                if self.store is not None:
+                    record_id = 'trial7-scoring-call:' + digest(
+                        [self.run_id, self.calls, node_id])
+                    self.store.append('raw', record_id, record)
+                return normalized
+
+            if self.ledger is not None and ledger_key is not None and not replayed:
+                try:
+                    self.ledger.finish(
+                        ledger_key, status='SCORING_FAILED', completed=True,
+                        provider=payload_provider or provider or 'UNKNOWN',
+                        model=payload_model or model or 'UNKNOWN',
+                        usage=usage, prompt_text=canonical(request.get('projection')),
+                        completion_text=canonical(decoded) if isinstance(decoded, (dict, list, str)) else '',
+                        transport=transport or 'http', raw=attempt_record,
+                        error=ValueError(detail or 'scoring format failed'),
+                        outcome='UNKNOWN', started_at=started_at,
+                        duration_ms=int((time.monotonic() - started_monotonic) * 1000),
+                        sampling=sampling, model_version=model_version,
+                        model_version_source=('provider_response' if model_version else None))
+                except Exception:
+                    pass
+            self.failures.append(dict(
+                candidate_digest=candidate_digest, attempt=attempt_number,
+                detail=detail, attempt_ref=attempt_ref,
+                trace_call_key=ledger_key))
+            if attempt_number >= max_attempts:
+                break
+
+        if issued:
+            self._next_call_index = call_index + 1
+        self.failed_candidates += 1
+        return self._failure(last_detail, attempt_levels)
 
 
 def _read_role_tasks(vault, manifest):
@@ -285,7 +619,28 @@ def _scan_all_records_for_eligible_true(store):
     return hits
 
 
-def _run_independent_roles(store, teacher, manifest, tasks, *, run_id):
+def _independent_role_schema(task, projection):
+    """Return the role schema narrowed to the expected terminal kind for L0 tasks."""
+    role = task['role']
+    view = task['view']
+    schema = layered.role_output_schema(role, projection=projection, view=view)
+    if role == 'L0':
+        expected = {
+            'l0_reply_check': 'l0_reply',
+            'l0_delivery_check': 'l0_final_delivery',
+        }.get((task.get('verification') or {}).get('kind'))
+        if expected:
+            branches = [
+                branch for branch in schema.get('oneOf') or []
+                if ((branch.get('properties') or {}).get('kind') or {}).get('const') == expected
+            ]
+            if branches:
+                schema = copy.deepcopy(schema)
+                schema['oneOf'] = branches
+    return schema
+
+
+def _run_independent_roles(store, teacher, manifest, tasks, *, run_id, invocation_suffix='a1', attempt=1):
     results = []
     primitive_outcomes = []
     versions, _ = lwb._current_view_versions()
@@ -305,18 +660,30 @@ def _run_independent_roles(store, teacher, manifest, tasks, *, run_id):
         runtime = layered.LayeredRuntime(
             teacher, store=store, run_id=run_id, view=view,
             routing_mode='evidence', repair_adapter=False, versions=versions)
-        schema = layered.role_output_schema(role, projection=projection, view=view)
+        schema = _independent_role_schema(task, projection)
+        expected_l0_kind = ({
+            'l0_reply_check': 'l0_reply',
+            'l0_delivery_check': 'l0_final_delivery',
+        }.get((task.get('verification') or {}).get('kind'))
+            if role == 'L0' else None)
 
-        def validator(value, _role=role, _proj=projection, _view=view):
-            return layered.validate_role_output(
+        def validator(value, _role=role, _proj=projection, _view=view,
+                      _expected_l0_kind=expected_l0_kind):
+            output = layered.validate_role_output(
                 _role, value, projection=_proj, view=_view)
+            if (_role == 'L0' and _expected_l0_kind is not None
+                    and isinstance(output, dict)
+                    and output.get('kind') != _expected_l0_kind):
+                raise layered.LayeredSchemaError(
+                    'L0', 'single-turn independent task requires ' + _expected_l0_kind)
+            return output
 
-        invocation_id = 'trial7-role:%s:%s:a1' % (task_id, role)
+        invocation_id = 'trial7-role:%s:%s:%s' % (task_id, role, invocation_suffix)
         try:
             message = runtime.invoke(
                 role, projection, trajectory_id='trial7-role:' + task_id,
                 invocation_id=invocation_id, run_id=run_id, task_id=task_id,
-                attempt=1, call_kind='original', response_schema=schema,
+                attempt=attempt, call_kind='original', response_schema=schema,
                 validator=validator)
             value = message.get('content')
             verification = t7.verify_role_task(task, value, store=store)
@@ -328,12 +695,12 @@ def _run_independent_roles(store, teacher, manifest, tasks, *, run_id):
                 training_eligible=False))
             continue
         ledger_key = runtime.ledger.idempotency_key(
-            run_id, task_id, role, 1, 'original')
+            run_id, task_id, role, attempt, 'original')
         ledger_row = runtime.ledger.get(ledger_key) or {}
-        candidate_id = 'trial7-role-candidate:' + digest([run_id, task_id, role])
+        candidate_id = 'trial7-role-candidate:' + digest([run_id, task_id, role, invocation_suffix])
         view_ref, _summary = record_role_decision_candidate(
             store, run_id=run_id, task_id=task_id, role=role,
-            invocation_id=invocation_id, call_kind='original', attempt=1,
+            invocation_id=invocation_id, call_kind='original', attempt=attempt,
             projection=projection, projection_ref=store.artifact(projection),
             message=message,
             raw_ref=(ledger_row.get('raw_ref') or store.artifact(value)),
@@ -411,10 +778,40 @@ def _real_repo_verification(store, candidate_id):
     return None
 
 
-def _run_scoring_feedback(store, teacher, manifest, *, run_id, assessor=None):
+def _evaluation_summary(row, evaluation, *, reused=False):
+    status = evaluation.get('soft_evaluation_status') or 'SCORED'
+    failure = evaluation.get('scoring_failure') or {}
+    return dict(
+        candidate_id=row['candidate_id'],
+        task_id=row['task_id'],
+        role=row.get('role'),
+        status=status,
+        failure_code=(failure.get('code') if status == 'UNKNOWN' else None),
+        failure_reason=(failure.get('detail') if status == 'UNKNOWN' else None),
+        quality_mean=(evaluation.get('quality_aggregate') or {}).get('mean'),
+        alignment_mean=(evaluation.get('alignment_aggregate') or {}).get('mean'),
+        evaluation_ref='role-evaluation:' + digest([
+            row['candidate_id'], 'trial7-initial',
+            'trial7-scoring:%s:%s' % (row['task_id'], row.get('role'))]),
+        reused=bool(reused),
+        training_eligible=False,
+    )
+
+
+def _run_scoring_feedback(store, teacher, manifest, *, run_id, assessor=None,
+                          skip_existing=False, selected_candidate_ids=None,
+                          max_candidates=None):
     assessor = assessor or SchoolSoftAssessor(teacher, store=store, run_id=run_id)
+    selected = (set(selected_candidate_ids)
+                if selected_candidate_ids is not None else None)
+    if max_candidates is not None and (type(max_candidates) is not int or max_candidates < 0):
+        raise ValueError('max_candidates must be a nonnegative integer')
     evaluations = []
     samples = []
+    processed = 0
+    reused_evaluations = 0
+    unprocessed = 0
+    stopped = False
     for entry in manifest['stages']['scoring_feedback']['candidates']:
         selector = entry['selector']
         source = selector.get('source')
@@ -428,26 +825,59 @@ def _run_scoring_feedback(store, teacher, manifest, *, run_id, assessor=None):
                 role=selector.get('role'), call_kind='original')
         else:
             raise ValueError('unknown scoring selector source: ' + str(source))
+        if selected is not None:
+            rows = [row for row in rows if row['candidate_id'] in selected]
         candidate_evals = []
         for row in rows[:int(entry.get('expected_candidates') or len(rows))]:
-            evaluation = feedback4b.evaluate(
-                store, row['candidate_id'], assessor,
-                work_item_id='trial7-scoring:%s:%s' % (
-                    selector['task_id'], selector.get('role')),
-                node_id=selector['task_id'], revision='trial7-initial')
-            candidate_evals.append((row, evaluation))
-            evaluations.append(dict(
-                candidate_id=row['candidate_id'],
-                task_id=selector['task_id'],
-                role=selector.get('role'),
-                quality_mean=(evaluation.get('quality_aggregate') or {}).get('mean'),
-                alignment_mean=(evaluation.get('alignment_aggregate') or {}).get('mean'),
-                evaluation_ref='role-evaluation:' + digest([
-                    row['candidate_id'], 'trial7-initial',
-                    'trial7-scoring:%s:%s' % (selector['task_id'], selector.get('role'))]),
-                training_eligible=False,
-            ))
-        if source == 'real_repo' and len(candidate_evals) >= 2:
+            work_item_id = 'trial7-scoring:%s:%s' % (
+                selector['task_id'], selector.get('role'))
+            evaluation_id = 'role-evaluation:' + digest([
+                row['candidate_id'], 'trial7-initial', work_item_id])
+            existing = store.get('raw', evaluation_id)
+            if existing is not None:
+                evaluations.append(_evaluation_summary(row, existing, reused=True))
+                reused_evaluations += 1
+                if (existing.get('soft_evaluation_status') or 'SCORED') == 'SCORED':
+                    candidate_evals.append((row, existing))
+                continue
+            if (stopped or getattr(assessor, 'budget_exhausted', False)
+                    or (max_candidates is not None and processed >= max_candidates)):
+                unprocessed += 1
+                stopped = True
+                continue
+            try:
+                evaluation = feedback4b.evaluate(
+                    store, row['candidate_id'], assessor,
+                    work_item_id=work_item_id,
+                    node_id=selector['task_id'], revision='trial7-initial')
+            except Exception as error:
+                if type(error).__name__ == 'CallCapReached':
+                    stopped = True
+                    unprocessed += 1
+                    continue
+                try:
+                    evaluation = feedback4b.record_scoring_failure(
+                        store, row['candidate_id'], error,
+                        work_item_id=work_item_id,
+                        node_id=selector['task_id'], revision='trial7-initial')
+                except Exception as record_error:
+                    unprocessed += 1
+                    evaluations.append(dict(
+                        candidate_id=row['candidate_id'], task_id=row['task_id'],
+                        role=row.get('role'), status='UNKNOWN',
+                        failure_code=SCORING_FAILURE_CODE,
+                        failure_reason=_safe_scoring_detail(record_error),
+                        quality_mean=None, alignment_mean=None,
+                        evaluation_ref=evaluation_id, used=False,
+                        training_eligible=False))
+                    continue
+            processed += 1
+            evaluations.append(_evaluation_summary(row, evaluation))
+            if (evaluation.get('soft_evaluation_status') or 'SCORED') == 'SCORED':
+                candidate_evals.append((row, evaluation))
+            if getattr(assessor, 'budget_exhausted', False):
+                stopped = True
+        if source == 'real_repo' and len(candidate_evals) >= 2 and not stopped:
             verifications = {}
             for row, _ev in candidate_evals:
                 verdict = _real_repo_verification(store, row['candidate_id'])
@@ -483,13 +913,20 @@ def _run_scoring_feedback(store, teacher, manifest, *, run_id, assessor=None):
                             sample_digest=digest(sample),
                             training_eligible=False,
                         ))
-    scoring_calls = getattr(assessor, 'calls', None)
+    scoring_calls = getattr(assessor, 'attempts', None)
     if scoring_calls is None:
         scoring_calls = len(evaluations)
     return dict(
         evaluations=evaluations,
         samples=samples,
         scoring_calls=scoring_calls,
+        attempt_calls=scoring_calls,
+        completed_scoring=getattr(assessor, 'completed_calls', None),
+        failed_scoring=getattr(assessor, 'failed_candidates', None),
+        replayed_scoring=getattr(assessor, 'replayed_attempts', 0),
+        reused_evaluations=reused_evaluations,
+        unprocessed_candidates=unprocessed,
+        budget_exhausted=bool(getattr(assessor, 'budget_exhausted', False)),
         training_eligible=False,
     )
 
@@ -565,6 +1002,8 @@ def _mode_accounting(store, run_id, *, scoring_calls=None, lw_budget=None,
             continue
         if call_kind == 'compensation':
             modes['recovery'] += 1
+            continue
+        if call_kind == 'scoring':
             continue
         if call_kind == 'original':
             sampling = call.get('sampling') or {}

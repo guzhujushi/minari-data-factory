@@ -13,6 +13,9 @@ from .common.schema import digest
 from .common.storage import safe
 from .teacher_tools import public
 
+SCORING_FAILED = 'SCORING_FAILED'
+SCORING_UNKNOWN = 'UNKNOWN'
+
 DIMENSIONS = ('feasibility', 'complexity', 'memory', 'engineering', 'safety')
 QUALITY = ('feasibility', 'complexity', 'memory', 'engineering', 'safety')
 ALIGNMENT = ('contract', 'constraints', 'intent')
@@ -86,9 +89,45 @@ def _aggregate(ratings):
                 known=len(known), total=len(ratings), rule='arithmetic_mean_known_0_to_4')
 
 
+def _unknown_ratings(detail):
+    text = str(detail or 'scoring failed')[:300]
+    row = {'score': None, 'evidence': '', 'reason': 'scoring failed: ' + text}
+    return ({name: copy.deepcopy(row) for name in QUALITY},
+            {name: copy.deepcopy(row) for name in ALIGNMENT})
+
+
+def _evaluation_record(*, row, visible, quality, alignment, work_item_id=None,
+                       node_id=None, revision='initial', source_refs=(),
+                       soft_evaluation_status='SCORED', scoring_failure=None):
+    return dict(kind='role-soft-evaluation-4b', version='0.1',
+                candidate_id=row.get('candidate_id'), run_id=row.get('run_id'),
+                task_id=row.get('task_id'), role=row.get('role'),
+                work_item_id=work_item_id,
+                node_id=node_id, invocation_id=row.get('invocation_id'),
+                parent_refs=copy.deepcopy(row.get('parent_refs') or []),
+                revision=revision, source_refs=list(source_refs),
+                public_input=visible['input'], candidate=visible['candidate'],
+                quality=quality, alignment=alignment,
+                quality_aggregate=_aggregate(quality),
+                alignment_aggregate=_aggregate(alignment),
+                teacher_generation=dict(candidate_ref=row.get('candidate_id'),
+                                        raw_ref=row.get('raw_ref')),
+                runtime_assembly=None, tool_observation=None,
+                independent_verification=None,
+                soft_evaluation_status=soft_evaluation_status,
+                scoring_failure=copy.deepcopy(scoring_failure),
+                admission=dict(status='NOT_ADMITTED', training_eligible=False),
+                training_eligible=False)
+
+
 def evaluate(store, candidate_id, assessor, *, work_item_id=None, node_id=None,
              revision='initial', source_refs=()):
-    """Assessor receives only public call input and candidate output."""
+    """Assessor receives only public call input and candidate output.
+
+    A soft scorer can fail without invalidating the batch: an explicit
+    ``UNKNOWN``/``SCORING_FAILED`` response is persisted with null scores and
+    never forms a preference/optimization sample or changes admission.
+    """
     row = store.get('raw', candidate_id)
     if not row or row.get('kind') != 'lw-decision-candidate':
         raise ValueError('4a candidate required')
@@ -99,28 +138,57 @@ def evaluate(store, candidate_id, assessor, *, work_item_id=None, node_id=None,
     if visible['input'].get('role') != row.get('role'):
         raise ValueError('candidate role does not match public input')
     rated = assessor(copy.deepcopy(visible))
-    if not isinstance(rated, dict) or set(rated) != {'quality', 'alignment'}:
-        raise ValueError('quality and alignment required separately')
-    quality = _ratings(rated['quality'], QUALITY)
-    alignment = _ratings(rated['alignment'], ALIGNMENT)
-    evaluation = dict(kind='role-soft-evaluation-4b', version='0.1',
-                      candidate_id=candidate_id, run_id=row.get('run_id'),
-                      task_id=row.get('task_id'), role=row.get('role'),
-                      work_item_id=work_item_id,
-                      node_id=node_id, invocation_id=row.get('invocation_id'),
-                      parent_refs=copy.deepcopy(row.get('parent_refs') or []),
-                      revision=revision, source_refs=list(source_refs),
-                      public_input=visible['input'], candidate=visible['candidate'],
-                      quality=quality, alignment=alignment,
-                      quality_aggregate=_aggregate(quality),
-                      alignment_aggregate=_aggregate(alignment),
-                      teacher_generation=dict(candidate_ref=candidate_id,
-                                              raw_ref=row['raw_ref']),
-                      runtime_assembly=None, tool_observation=None,
-                      independent_verification=None,
-                      soft_evaluation_status='SCORED',
-                      admission=dict(status='NOT_ADMITTED', training_eligible=False),
-                      training_eligible=False)
+    scoring_failure = None
+    if (isinstance(rated, dict)
+            and str(rated.get('status') or '').upper() == SCORING_UNKNOWN
+            and str(rated.get('code') or '').upper() == SCORING_FAILED):
+        scoring_failure = dict(
+            code=SCORING_FAILED,
+            detail=str(rated.get('detail') or 'scoring failed')[:300],
+            attempts=copy.deepcopy(rated.get('attempts') or []))
+        quality, alignment = _unknown_ratings(scoring_failure['detail'])
+        soft_status = SCORING_UNKNOWN
+    else:
+        if not isinstance(rated, dict) or not {'quality', 'alignment'} <= set(rated):
+            raise ValueError('quality and alignment required separately')
+        quality = _ratings(rated['quality'], QUALITY)
+        alignment = _ratings(rated['alignment'], ALIGNMENT)
+        soft_status = 'SCORED'
+    evaluation = _evaluation_record(
+        row=row, visible=visible, quality=quality, alignment=alignment,
+        work_item_id=work_item_id, node_id=node_id, revision=revision,
+        source_refs=source_refs, soft_evaluation_status=soft_status,
+        scoring_failure=scoring_failure)
+    record_id = 'role-evaluation:' + digest([candidate_id, revision, work_item_id])
+    store.append('raw', record_id, evaluation)
+    return evaluation
+
+
+def record_scoring_failure(store, candidate_id, failure, *, work_item_id=None,
+                           node_id=None, revision='initial', source_refs=()):
+    """Persist an UNKNOWN/SCORING_FAILED evaluation for an isolated failure."""
+    row = store.get('raw', candidate_id)
+    if not row or row.get('kind') != 'lw-decision-candidate':
+        raise ValueError('4a candidate required')
+    if row.get('raw_withheld') or not row.get('input_ref') or not row.get('raw_ref'):
+        raise ValueError('candidate lacks public input or output')
+    visible = public_evaluation_input(store.read(row['input_ref']),
+                                      store.read(row['raw_ref']))
+    if visible['input'].get('role') != row.get('role'):
+        raise ValueError('candidate role does not match public input')
+    if isinstance(failure, dict):
+        detail = str(failure.get('reason') or failure.get('detail') or failure)[:300]
+        code = str(failure.get('code') or SCORING_FAILED)
+    else:
+        detail = str(failure)[:300]
+        code = SCORING_FAILED
+    scoring_failure = dict(code=code, detail=detail, attempts=[])
+    quality, alignment = _unknown_ratings(detail)
+    evaluation = _evaluation_record(
+        row=row, visible=visible, quality=quality, alignment=alignment,
+        work_item_id=work_item_id, node_id=node_id, revision=revision,
+        source_refs=source_refs, soft_evaluation_status=SCORING_UNKNOWN,
+        scoring_failure=scoring_failure)
     record_id = 'role-evaluation:' + digest([candidate_id, revision, work_item_id])
     store.append('raw', record_id, evaluation)
     return evaluation
@@ -200,6 +268,9 @@ def _sample(store, kind, better, worse, better_eval, worse_eval,
         store, better_eval, better['candidate_id'])
     wq_ratings, wa_ratings, wq, wa = _stored_evaluation(
         store, worse_eval, worse['candidate_id'])
+    if (better_eval.get('soft_evaluation_status', 'SCORED') != 'SCORED'
+            or worse_eval.get('soft_evaluation_status', 'SCORED') != 'SCORED'):
+        return None
     if (better_eval.get('task_id') != better.get('task_id')
             or worse_eval.get('task_id') != worse.get('task_id')):
         raise ValueError('evaluation task mismatch')
