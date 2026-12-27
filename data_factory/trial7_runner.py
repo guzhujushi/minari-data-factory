@@ -189,6 +189,7 @@ class SchoolSoftAssessor:
         self.records = []
         self.attempt_records = []
         self.budget_exhausted = False
+        self.stop_reason = None
         self._next_call_index = starting_call_index
         self.ledger = TraceLedger(store) if store is not None else None
 
@@ -353,6 +354,14 @@ class SchoolSoftAssessor:
                 issued = True
                 detail = _safe_scoring_detail(caught)
                 last_detail = detail
+                http_status = getattr(caught, 'status_code', None)
+                if (http_status in (402, 429)
+                        or getattr(caught, 'kind', None) in {
+                            'payment_required', 'rate_limit'}):
+                    self.budget_exhausted = True
+                    self.stop_reason = ('provider HTTP ' + str(http_status)
+                                        if http_status in (402, 429)
+                                        else str(getattr(caught, 'kind', None)))
                 response_ref = _save_scoring_response(self.store, detail)
                 attempt_record = dict(
                     kind='trial7-scoring-attempt', version=t7.VERSION,
@@ -362,6 +371,7 @@ class SchoolSoftAssessor:
                     candidate_digest=candidate_digest, input_digest=input_digest,
                     response_status='SCORING_FAILED',
                     failure_code=SCORING_FAILURE_CODE,
+                    http_status=http_status,
                     validation_reason=detail,
                     raw_response_ref=response_ref,
                     trace_call_key=ledger_key,
@@ -371,6 +381,7 @@ class SchoolSoftAssessor:
                 attempt_levels.append(dict(
                     attempt=attempt_number, status='SCORING_FAILED',
                     failure_code=SCORING_FAILURE_CODE, reason=detail,
+                    http_status=http_status,
                     attempt_ref=attempt_ref, trace_call_key=ledger_key))
                 if self.ledger is not None and ledger_key is not None:
                     try:
@@ -688,11 +699,25 @@ def _run_independent_roles(store, teacher, manifest, tasks, *, run_id, invocatio
             value = message.get('content')
             verification = t7.verify_role_task(task, value, store=store)
         except Exception as error:
+            http_status = getattr(error, 'status_code', None)
+            error_kind = getattr(error, 'kind', None)
+            provider_stop = (
+                http_status in (402, 429)
+                or error_kind in {'payment_required', 'rate_limit'})
+            stop_reason = None
+            if provider_stop:
+                stop_reason = ('provider HTTP ' + str(http_status)
+                               if http_status in (402, 429) else str(error_kind))
             results.append(dict(
-                task_id=task_id, role=role, status='FAILED',
+                task_id=task_id, role=role,
+                status='STOPPED' if provider_stop else 'FAILED',
                 error_type=type(error).__name__,
+                http_status=http_status,
+                stop_reason=stop_reason,
                 reason=str(error)[:300], leak_clean=True,
                 training_eligible=False))
+            if provider_stop:
+                break
             continue
         ledger_key = runtime.ledger.idempotency_key(
             run_id, task_id, role, attempt, 'original')

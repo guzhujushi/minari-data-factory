@@ -14,6 +14,7 @@ from data_factory import l2_ablation as ablation
 from data_factory import l2_ndt_experiment as ndt
 from data_factory import layered_harness as layered
 from data_factory import lightweight as lw
+from data_factory import lw_d_batch as lwb
 from data_factory import real_repo_teacher as real_teacher
 from data_factory import trial7_manifest as t7
 from data_factory import trial7_runner as runner
@@ -248,6 +249,12 @@ class Trial7FixSupplementTests(unittest.TestCase):
         self.assertIn('l0_reply', supplement_tasks['lw-t7:role-l0-reply']['projection']['constraints'][-1])
         self.assertIn('normalize_tag', supplement_tasks['lw-t7:role-l0-delivery']['projection']['request'])
         self.assertIn('Exact current line 2 text', supplement_tasks['lw-t7:role-l3-patch']['projection']['constraints'][-1])
+        for task in supplement_tasks.values():
+            leak = lwb._scan_texts(task, {
+                'projection': canonical(task.get('projection') or {}),
+                'description': task.get('description') or '',
+            })
+            self.assertTrue(leak['clean'], task['id'])
         l0_task = supplement_tasks['lw-t7:role-l0-reply']
         l0_schema = runner._independent_role_schema(l0_task, l0_task['projection'])
         kinds = [((branch.get('properties') or {}).get('kind') or {}).get('const')
@@ -312,6 +319,125 @@ class Trial7FixSupplementTests(unittest.TestCase):
                 row for row in store.records('raw')
                 if row.get('kind') == 'role-soft-evaluation-4b']
             self.assertEqual(len(evaluations), 3)
+
+    def test_additional_budget_addendum_extends_ceiling_without_reset(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(Path(tmp))
+            manifest = {
+                'model_guard': {'expected_school_model': 'qwen3.8-27b'},
+                'budget_plan': {
+                    'hard_caps': {'expected_school_logical_calls': 3,
+                                  'overall_http_attempt_cap': 4,
+                                  'post_stage_school_http': 5},
+                    'deepseek_repair': {'max_calls': 10}},
+            }
+            usage = dict(school_logical_calls=3, http_attempts=4,
+                         deepseek_repair_calls=6)
+            before = supplement.remaining_budget(manifest, usage)
+            self.assertEqual(before['school_logical_remaining'], 0)
+            self.assertEqual(before['http_attempts_remaining'], 0)
+            extended = supplement.remaining_budget(
+                manifest, usage, additional_school_calls=2)
+            self.assertEqual(extended['limits']['school_logical_cap'], 5)
+            self.assertEqual(extended['limits']['http_attempt_cap'], 6)
+            self.assertEqual(extended['limits']['original_school_logical_cap'], 3)
+            self.assertEqual(extended['school_logical_remaining'], 2)
+            self.assertEqual(extended['http_attempts_remaining'], 2)
+            added = supplement.record_budget_addendum(
+                store, manifest, 'r', additional_school_calls=2,
+                approval_basis='fixture addendum')
+            self.assertEqual(added['effective_limits']['school_logical_cap'], 5)
+            self.assertEqual(added['effective_limits']['http_attempt_cap'], 6)
+            self.assertEqual(added['deepseek_additional_calls'], 0)
+            self.assertFalse(added['budget_reset'])
+            self.assertFalse(added['training_eligible'])
+            again = supplement.record_budget_addendum(
+                store, manifest, 'r', additional_school_calls=2,
+                approval_basis='fixture addendum')
+            self.assertEqual(again['addendum_record_id'],
+                             added['addendum_record_id'])
+            rows = [row for row in store.records('raw')
+                    if row.get('kind') == supplement.BUDGET_ADDENDUM_KIND]
+            self.assertEqual(len(rows), 1)
+            self.assertFalse(rows[0]['training_eligible'])
+
+    def test_scoring_supplement_stops_on_http_429_without_fake_scores(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(Path(tmp))
+            for index in range(3):
+                _candidate(store, index=index)
+            manifest = {
+                'model_guard': {'expected_school_model': 'qwen3.8-27b'},
+                'budget_plan': {
+                    'hard_caps': {'expected_school_logical_calls': 5,
+                                  'overall_http_attempt_cap': 5,
+                                  'post_stage_school_http': 5},
+                    'deepseek_repair': {'max_calls': 10}},
+                'stages': {'scoring_feedback': {'candidates': [{
+                    'selector': {'source': 'lw_d_multi', 'task_id': 'task-1',
+                                 'role': 'L2', 'call_kind': 'original'},
+                    'expected_candidates': 3}]}},
+            }
+            calls = []
+
+            def handler(request):
+                calls.append(request)
+                return httpx.Response(429, json={'error': 'rate limit'})
+
+            teacher = ndt.NDTRoleProducer(
+                environ=TEST_ENV, transport=httpx.MockTransport(handler),
+                provider_name='university', view=lw.LIGHTWEIGHT_VIEW,
+                store=store, run_id='r', arm='LW-D', max_transport_retries=0)
+            result = supplement.run_scoring_supplement(
+                store, manifest, teacher, run_id='r',
+                approved_manifests=[digest(manifest)], fixture_transport=True,
+                max_format_retries=1)
+            self.assertEqual(result['status'], 'STOPPED')
+            self.assertIn('429', result['stop_reason'])
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(result['scoring']['unprocessed_candidates'], 2)
+            evaluations = [row for row in store.records('raw')
+                           if row.get('kind') == 'role-soft-evaluation-4b']
+            self.assertEqual(len(evaluations), 1)
+            self.assertEqual(evaluations[0]['soft_evaluation_status'], 'UNKNOWN')
+            self.assertEqual(evaluations[0]['scoring_failure']['code'],
+                             runner.SCORING_FAILURE_CODE)
+            self.assertIsNone(evaluations[0]['quality_aggregate']['mean'])
+            attempt = [row for row in store.records('raw')
+                       if row.get('kind') == 'trial7-scoring-attempt'][0]
+            self.assertEqual(attempt['http_status'], 429)
+            self.assertEqual(attempt['response_status'], 'SCORING_FAILED')
+            self.assertEqual(len(TraceLedger(store).completed_calls('r')), 1)
+
+    def test_role_supplement_stops_on_http_402_without_continuing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            vault = Store(root / 'vault')
+            store = Store(root / 'store')
+            manifest = t7.build_trial7_manifest(vault)
+            calls = []
+
+            def handler(request):
+                calls.append(request)
+                return httpx.Response(402, json={'error': 'payment required'})
+
+            teacher = ndt.NDTRoleProducer(
+                environ=TEST_ENV, transport=httpx.MockTransport(handler),
+                provider_name='university', view=lw.LIGHTWEIGHT_VIEW,
+                store=store, run_id='role-stop', arm='LW-D',
+                max_transport_retries=0)
+            result = supplement.run_role_supplement(
+                store, manifest, teacher, run_id='role-stop',
+                approved_manifests=[digest(manifest)],
+                task_ids=['lw-t7:role-l0-reply', 'lw-t7:role-l0-delivery'],
+                fixture_transport=True)
+            self.assertEqual(result['status'], 'STOPPED')
+            self.assertIn('402', result['stop_reason'])
+            self.assertEqual(len(calls), 1)
+            rows = result['results']['results']
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]['status'], 'STOPPED')
+            self.assertEqual(rows[0]['http_status'], 402)
 
     def test_two_candidate_feedback_loop_scores_after_reasoning_and_verification(self):
         with tempfile.TemporaryDirectory() as tmp:

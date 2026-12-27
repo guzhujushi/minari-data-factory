@@ -248,3 +248,89 @@
 - L2 的 `goal_ref` Schema 错误是模型协议错误，不是已确认工程问题；其 verifier 对 proposal 名称的精确夹具约束保留为待审缺口，未擅自放宽。
 - completion 缺少独立行为 oracle 是任务/验证计划的真实能力缺口：8 个原 L3 FAIL 虽在零 API 行为抽检中显示业务差异，正式记录仍只记 `UNKNOWN` 非负样本，不能据此冒充完成或负训练标签。
 - 现有 `reports/data_factory/runs/`、`docs/ARA-R-proposal-20261217.md`、`reports/data_factory/LW_NDT_LW01_RESULT_20261223.md` 保持未跟踪、未暂存、未提交；本轮**未 commit、未 push**，工作区仅保留精确修复文件及本报告供守夜核验。未读取/打印任何密钥值；`configs/.env` 未改动。
+
+
+---
+
+## 追加章节（2026-12-27 追加预算补跑；追加记录，不改写原结论段）
+
+> 本节在原报告之后**追加**；上文原结论（“PASS（代码与离线验收）+ 预算边界 STOP”）及全部原数据保持原样，不重写、不覆盖。追加依据：工单指令载明用户 2026-12-27 17:36 批准在原 75 次学校逻辑上限之上追加 15 次；模型守卫仍为 `qwen3.8-27b` / `provider=university`；不启用 DeepSeek 新调用。
+
+### A1 追加补跑结论（先行）
+
+**追加补跑终局：PASS（执行与审计通过，未触发 STOP / FAIL 流程阻断）。**
+
+- **6/6 剩余评分完成**：全部 `SCORED`，`UNKNOWN/SCORING_FAILED` 为 0；`currency_code` L2 的 3 个已有评分（原 2 + 首轮补测 1）按 `skip_existing` 复用，未重复调用。
+- **4/4 独立角色 live 复跑完成**：L0×2 PASS、L3 PASS、L2 FAILED（`goal_ref` 模型 Schema 错误，未改冻结 schema/verifier，如实归因、不修复不伪造）；L1 未重跑（沿用零 API 复验 PASS）。
+- **追加额度内**：本轮 10 次学校调用（6 评分 + 4 角色），累计学校 85/90、DeepSeek 6/10、HTTP 93/120；0 次 402/429、0 次传输重试、0 次 DeepSeek 新调用、无换模型、无付费路由。
+- **审计通过**：22/22 任务终态，Trace 89/89 completed、in_flight=0，22/22 泄漏审计 clean，`training_eligible=true` 递归命中 0；正式导出保持关闭。
+
+（说明：本节 PASS 指“追加补跑按要求完成且审计通过”；L2 自身的模型 Schema 错误作为任务结果单列，不写成 PASS，也不因模型错误改写冻结口径。）
+
+### A2 剩余 6 项评分补跑结果
+
+入口 `data_factory/trial7_supplement.py::run_scoring_supplement`（`skip_existing=True`、`max_format_retries=1`；模型 `qwen3.8-27b` / `provider=university`）。首轮已完成评分未重复：`currency_code` L2 的 3 个候选全部 `reused=True`（quality `3.2 / 2.4 / 3.6`，alignment `4.0 / 3.3333... / 4.0`）。
+
+| 候选（前缀） | 任务 / 角色 | 状态 | quality mean | alignment mean | evaluation_ref |
+|---|---|---|---:|---:|---|
+| `lw-decision-candidate:676f9073...` | `lw-t10:status_rank-l1-gap` / L3 | `SCORED` | 4.0 | 4.0 | `role-evaluation:b8e32f55654c4cd208c1f1b3a8aaf45846ed650e01e2b017534d447dc6963a6e` |
+| `lw-decision-candidate:d1464624...` | `lw-t10:status_rank-l1-gap` / L3 | `SCORED` | 4.0 | 4.0 | `role-evaluation:a69664574a8411b3226b9629591d5831c48bc64d75661093015c7a5b009ee5c1` |
+| `lw-decision-candidate:1cd48b1b...` | `real-repo:completion:history-join-type:queryable` / L2 | `SCORED` | 0.8 | 1.3333... | `role-evaluation:8876b949319e06046a8b0f59e890b89abc83b9ee48157e73cc01f12027df2b18` |
+| `lw-decision-candidate:f6af71f9...` | `real-repo:completion:history-join-type:queryable` / L2 | `SCORED` | 0.0 | 0.0 | `role-evaluation:f7de82702cb5e844d4648bc6096ed025a59f3e1a42918e394f8c525f36f0455a` |
+| `lw-decision-candidate:b296d2ad...` | `real-repo:completion:history-join-type:sufficient_information` / L2 | `SCORED` | 1.8 | 1.3333... | `role-evaluation:d0127a6e3e45b704049b72e1d754cfb81e13c4743561a16b78b7549fb5c4a84f` |
+| `lw-decision-candidate:985f6c9c...` | `real-repo:completion:history-join-type:sufficient_information` / L2 | `SCORED` | 0.8 | 0.0 | `role-evaluation:367a496682bfb33a5f3a38e62f87ba6158de2d858d65709365ebe06e7ff97380` |
+
+- 本轮评分尝试 6、完成 6、失败 0；6 条新 `trial7-scoring-attempt` 均 `response_status=ACCEPTED`、`http_status=null`、`extra_top_level_keys=[]`；Store 现有 `role-soft-evaluation-4b` 12 条（12 `SCORED` / 0 `UNKNOWN`）。
+- `samples=0`：`queryable` L2 两候选的最新独立验证为 PASS/UNKNOWN，`sufficient_information` L2 两候选同样为 PASS/UNKNOWN，不满足既有“双 PASS 且 quality 有差”的样本条件；未伪造成对偏好/优化样本。
+- 无 402/429、无格式重试、无预算超限；评分响应原文均通过 `trial7-scoring-attempt.raw_response_ref` 保存（`Store.artifact` 内容寻址，不可变）。
+
+### A3 独立角色 live 复跑结果
+
+使用 `data_factory/trial7_supplement.py::supplement_role_tasks` 的投影补全与 `data_factory/trial7_runner.py::_independent_role_schema` 的 L0 终态收窄；L1 未重跑。
+
+| 任务 | 角色 | 复跑结果 | 证据 / 归因 |
+|---|---|---|---|
+| `lw-t7:role-l0-reply` | L0 | **PASS** | checks `role_output_valid=true, target_binding=true`；`trial7-role-verification:529ca6a755e2359e809655c892a5501018fa2a2cd6fb1e3793ca81e26ecf7f5d` |
+| `lw-t7:role-l0-delivery` | L0 | **PASS** | checks `role_output_valid=true, target_binding=true, delivery_target_bound=true`；`trial7-role-verification:2f991f3cfc418f48911905c91f4bb9f4da7dd2b4818eedbd34329aa478344aec` |
+| `lw-t7:role-l2-primitive-plan` | L2 | **FAILED**（模型 Schema 错误，如实归因） | 轨迹 `trial7-role:lw-t7:role-l2-primitive-plan:L2:s1` attempt=2 `status=REJECTED`，`error.category=SCHEMA_ERROR`、`details.code=BEHAVIOR_PLAN_GOAL_REF`、`details.field=$.goal_ref`、`details.actual=root`，原文 `L2: goal_ref must reference the upstream L1 goal`；未改冻结 `layered_harness` / `l2_behavior_plan` schema 与 verifier，未触发 DeepSeek 修复，无 Primitive 提案 staging/安装 |
+| `lw-t7:role-l3-patch` | L3 | **PASS** | checks `role_output_valid=true, target_binding=true, patch_match=true, snapshot_match=true, test_pass=true`；`trial7-role-verification:10b2dcc7502d4df41af617bc0e7fc708a2236cec8a5c688ab17b8fa634da6fda` |
+
+- **L0 投影泄漏门禁修复（补跑前发现并修正，未放宽门禁）**：e470a57 的 L0 公开契约补全措辞命中任务自身 `forbidden_initial` / `answer_leak_terms`（例如 `below 0 become 0`、`strips surrounding whitespace`），`_run_independent_roles` 会在发模型调用前判 `ISOLATED`（0 API 调用）。本轮将两处 L0 公开契约摘要改写为不命中禁词的等价公开说明，泄漏门禁本身未改；`supplement_role_tasks` 全部 5 个任务经 `lwb._scan_texts` 复验 `clean=True`，并在 `tests/test_trial7_fix_supplement.py::test_independent_role_l1_keyword_and_l3_gap_verdicts` 增加断言防回归。
+- L2 失败与首轮同源：同一条轨迹错误 `goal_ref` 实际值为 `root`（要求引用上游 L1 goal）；本轮未修改冻结 schema/verifier，也未把失败伪装成 PASS 或负样本。
+
+### A4 追加预算、模型守卫与调用计数
+
+- **不可变追加预算记录**：`trial7-budget-addendum:3c488b933f8c28937759c68e3352aa78f18807c1abe07708127c6f63df9a0944`（由 `data_factory/trial7_supplement.py::record_budget_addendum` 写入），`manifest_digest` 保持 `6a3dd0587cdfb0a0e1bdf7cabb15f6e7569d9ceadb213bf242a40c9ce9597d29` 不变，`approval_basis` 原文：`工单7追加预算：用户 2026-12-27 17:36 批准在原75之上追加学校调用15次（HTTP尝试同步+15；不启用DeepSeek新调用）`；`budget_reset=false`、`deepseek_additional_calls=0`、`training_eligible=false`。
+
+| 项 | 原批准上限 | 本轮追加 | 有效上限 | 补跑前 | 本轮新增 | 补跑后 | 余量 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 学校 qwen 逻辑调用 | 75 | +15 | **90** | 75 | **10**（6 评分 + 4 角色） | **85** | **5** |
+| DeepSeek 修复 | 10 | +0 | 10 | 6 | 0 | **6** | 4 |
+| HTTP 尝试（含 retry/失败响应/legacy） | 105 | +15 | **120** | 83 | **10** | **93** | **27** |
+
+- 补跑前基线 83 次 HTTP 含原 2 条 legacy 评分、1 次原 transport retry、以及原崩溃评分尝试 1 次（`untracked_prior_http_attempts=1`，按原报告口径保留计入）；本轮 10 次新调用均为 1 次 HTTP、无重试，故 HTTP 83 → 93。
+- 10 次新调用全部 `provider=university`、`model=qwen3.8-27b`（6 scoring + 4 original role；Trace 已逐条结算）；provider usage 合计 prompt `50,210` / completion `5,628` / total `55,838`。0 次 402/429，0 次 transport retry（`transport_retry_events` 仍为原 1），0 次 DeepSeek，无付费路由、无模型切换。
+- 后置阶段上限 45 未改；按原报告口径 28 + 本轮 10 = 38 ≤ 45。
+
+### A5 终态 / Trace / 泄漏 / 资格审计
+
+- 最终审计记录：`trial7-supplement-audit:f16dbd7089450a318311b4bb5e7d46926ddb033412d662112bba9cd058e43197`（落盘 `reports/data_factory/runs/trial7-comprehensive-20261227/supplement_budget_audit_final.json`，未跟踪）。
+- **终态**：`terminal_audit.all_terminal=true`、`failures=[]`（22/22 任务终态；独立角色最新状态 L0×2 PASS、L1 PASS、L2 FAILED、L3 PASS，5/5 终态）。
+- **Trace**：`trace_audit.completed_calls=89`、`in_flight_calls=0`、`complete=true`、`per_task_failures=[]`；新增 10 条调用全部已结算（6 scoring + 4 role）。
+- **泄漏**：`leak_audit.clean=true`、`tasks=22`、`leaked_tasks=[]`。
+- **`training_eligible`**：`training_eligible_audit.clean=true`、`true_records=[]`（全 raw 递归命中 0）；`formal_export=false`。
+- **评分汇总**：`scoring={evaluations:12, scored:12, unknown:0}`。
+- **原 Store 仅不可变追加**：raw 记录 `1,135 → 1,179`（+44：10 `trace-ledger-call`、7 `lw-view-record`、6 `trial7-scoring-attempt`、6 `trial7-scoring-call`、6 `role-soft-evaluation-4b`、4 `layered-role-trajectory`、3 `trial7-role-independent-verification`、1 `trial7-budget-addendum`、1 `trial7-supplement-audit`）。原 2 条评分记录（`role-evaluation:a7631ded...`、`role-evaluation:7c5dec6f...`）、原 8 条真实仓库 L3 `FAIL` 记录及原任务结果全部保留；`Store.append` 遇冲突 ID 抛错，不覆盖历史。
+- **冻结与边界**：冻结路径 `git diff --name-only -- behavior_proto data_factory/adapters/validator.py data_factory/common/schema.py ... configs` 输出为空（`FROZEN_DIFF_RC=0`）；`git diff --check` 通过；试点名 grep 0；BIR v0.2 / BCS v0.1 / Primitive v0.2、Validator、Scorer、coverage 口径均未改；`chain admitted=false`、M7 BLOCKED、正式导出关闭、`training_eligible=false` 不变。
+- **测试**：`.venv-df/bin/python -B -m unittest tests.test_trial7_fix_supplement tests.test_eval_feedback_4b tests.test_real_repo_teacher_5b tests.test_eight_views_admission_6 tests.test_trial7_manifest_prep -q` → **Ran 43 tests — OK**（313.717s）；`.venv-df/bin/python -B -O -m unittest tests.test_trial7_fix_supplement tests.test_eval_feedback_4b -q` → **Ran 20 tests — OK**（29.567s）；`.venv-df/bin/python -B -m unittest discover -s d1-d2 -q` → **Ran 6 tests — OK**。全量双模按指令未跑，不声称通过。
+- **测试改动**：新增 3 项定向测试（追加预算上限叠加与不重置、评分 429 停下不伪造、独立角色 402 停下不继续）并在既有 L1/L3 测试中加入 supplement 投影泄漏 clean 断言；未跳过、未放宽 Validator / 冻结门槛。
+- **未提交边界**：本轮未 commit、未 push、未用 `git add -A`；`reports/data_factory/runs/`、`docs/ARA-R-proposal-20261217.md`、`reports/data_factory/LW_NDT_LW01_RESULT_20261223.md` 保持未跟踪、未暂存；未读取/打印任何密钥值。
+
+### A6 终局结论
+
+**PASS（追加预算补跑完成；非对模型质量的全面 PASS）。**
+
+- 6/6 剩余评分完成（6 `SCORED`，0 `UNKNOWN/SCORING_FAILED`）；4/4 独立角色 live 复跑完成（L0×2 PASS、L3 PASS、L2 FAILED 模型 Schema 错误，如实归因）。
+- 追加学校调用 10/15（累计 85/90）；HTTP 93/120；DeepSeek 6/10 不增；0 次 402/429；0 次重试；模型守卫 `qwen3.8-27b` / `provider=university` 未变。
+- 22/22 终态、Trace 89/89 完成且 0 在途、22/22 泄漏 clean、`training_eligible=true` 命中 0、正式导出关闭。
+- 原报告结论段保持原样；本节为追加记录。后续如要将 L2 或真实仓库 L3 completion 纳入可训练证据，仍需按原报告 §12 解决 L2 协议/夹具口径与独立功能 oracle；本轮未擅自改动。

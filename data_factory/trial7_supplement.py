@@ -31,6 +31,8 @@ from .trace_ledger import TraceLedger
 SUPPLEMENT_VERSION = 'trial7-fix-supplement-v1'
 AUDIT_KIND = 'trial7-supplement-audit'
 AUDIT_RECORD_PREFIX = 'trial7-supplement-audit:'
+BUDGET_ADDENDUM_KIND = 'trial7-budget-addendum'
+BUDGET_ADDENDUM_PREFIX = 'trial7-budget-addendum:'
 
 
 def _raw_rows(store):
@@ -100,18 +102,38 @@ def usage_snapshot(store, run_id, *, extra_http_attempts=0):
     )
 
 
-def budget_limits(manifest):
+def _additional_budget(additional_school_calls, additional_http_attempts):
+    if type(additional_school_calls) is not int or additional_school_calls < 0:
+        raise ValueError('additional_school_calls must be a nonnegative integer')
+    if additional_http_attempts is None:
+        additional_http_attempts = additional_school_calls
+    if type(additional_http_attempts) is not int or additional_http_attempts < 0:
+        raise ValueError('additional_http_attempts must be a nonnegative integer')
+    return additional_school_calls, additional_http_attempts
+
+
+def budget_limits(manifest, *, additional_school_calls=0,
+                  additional_http_attempts=None):
+    additional_school_calls, additional_http_attempts = _additional_budget(
+        additional_school_calls, additional_http_attempts)
     caps = manifest['budget_plan']['hard_caps']
     return dict(
-        school_logical_cap=int(caps['expected_school_logical_calls']),
-        http_attempt_cap=int(caps['overall_http_attempt_cap']),
+        school_logical_cap=int(caps['expected_school_logical_calls']) + additional_school_calls,
+        http_attempt_cap=int(caps['overall_http_attempt_cap']) + additional_http_attempts,
         repair_cap=int(manifest['budget_plan']['deepseek_repair']['max_calls']),
         post_stage_school_cap=int(caps['post_stage_school_http']),
+        original_school_logical_cap=int(caps['expected_school_logical_calls']),
+        original_http_attempt_cap=int(caps['overall_http_attempt_cap']),
+        additional_school_calls=additional_school_calls,
+        additional_http_attempts=additional_http_attempts,
     )
 
 
-def remaining_budget(manifest, usage):
-    limits = budget_limits(manifest)
+def remaining_budget(manifest, usage, *, additional_school_calls=0,
+                     additional_http_attempts=None):
+    limits = budget_limits(
+        manifest, additional_school_calls=additional_school_calls,
+        additional_http_attempts=additional_http_attempts)
     return dict(
         limits=limits,
         school_logical_remaining=max(
@@ -123,6 +145,44 @@ def remaining_budget(manifest, usage):
         reset_budget=False,
         training_eligible=False,
     )
+
+
+def record_budget_addendum(store, manifest, run_id, *, additional_school_calls,
+                           additional_http_attempts=None, approval_basis=None):
+    """Append one immutable supplemental-budget addendum above the original caps.
+
+    The approved manifest digest is unchanged; the addendum only raises the
+    school logical-call and HTTP-attempt ceilings for this run.  DeepSeek
+    repair calls are not extended and the budget is never reset.
+    """
+    additional_school_calls, additional_http_attempts = _additional_budget(
+        additional_school_calls, additional_http_attempts)
+    if additional_school_calls == 0 and additional_http_attempts == 0:
+        raise ValueError('budget addendum requires a positive extension')
+    original = budget_limits(manifest)
+    effective = budget_limits(
+        manifest, additional_school_calls=additional_school_calls,
+        additional_http_attempts=additional_http_attempts)
+    payload = dict(
+        version=SUPPLEMENT_VERSION,
+        kind=BUDGET_ADDENDUM_KIND,
+        run_id=str(run_id),
+        manifest_digest=digest(manifest),
+        approval_basis=str(approval_basis or 'explicit supplemental budget addendum'),
+        original_limits=original,
+        effective_limits=effective,
+        additional_school_calls=additional_school_calls,
+        additional_http_attempts=additional_http_attempts,
+        deepseek_additional_calls=0,
+        provider='university',
+        expected_school_model=manifest['model_guard']['expected_school_model'],
+        budget_reset=False,
+        training_eligible=False,
+        formal_export=False,
+    )
+    record_id = BUDGET_ADDENDUM_PREFIX + digest([run_id, digest(payload)])
+    store.append('raw', record_id, payload)
+    return dict(payload, addendum_record_id=record_id)
 
 
 def _private_material():
@@ -158,20 +218,22 @@ def supplement_role_tasks():
         if task['id'] == 'lw-t7:role-l0-reply':
             task['projection']['request'] = (
                 task['projection']['request']
-                + ' Public contract excerpt: clamp_percent(value) -> int accepts '
-                  'only an exact int (bool is rejected with ValueError); values '
-                  'below 0 become 0 and values above 100 become 100; the clamped '
-                  'exact int is returned without mutation.')
+                + ' Public contract excerpt: clamp_percent(value) -> int requires '
+                  'an exact integer (bool is rejected with ValueError); integers '
+                  'outside the 0..100 range are saturated to the inclusive '
+                  'endpoints 0 and 100; the return value is an int and no input '
+                  'is mutated.')
             task['projection']['constraints'] = list(
                 task['projection'].get('constraints') or []) + [
                     'Single-turn task: return kind l0_reply directly; do not call tools.']
         elif task['id'] == 'lw-t7:role-l0-delivery':
             task['projection']['request'] = (
                 task['projection']['request']
-                + ' Public contract excerpt: normalize_tag(tag) -> str accepts only '
-                  'an exact str (otherwise ValueError); strips surrounding whitespace '
-                  'and lowercases; rejects empty stripped input with ValueError; '
-                  'collapses internal whitespace to single underscores.')
+                + ' Public contract excerpt: normalize_tag(tag) -> str requires '
+                  'an exact str (otherwise ValueError); strips leading and '
+                  'trailing whitespace and lowercases; an empty trimmed value '
+                  'raises ValueError; runs of internal whitespace become a '
+                  'single underscore.')
             task['projection']['constraints'] = list(
                 task['projection'].get('constraints') or []) + [
                     'Single-turn task: return kind l0_final_delivery with status '
@@ -407,6 +469,7 @@ def _audit_real_repo_task(store, run_id, record, rows, completed_calls, work_ite
 
 
 def audit_trial7_run(store, manifest, run_id, *, extra_http_attempts=0,
+                     additional_school_calls=0, additional_http_attempts=None,
                      append=True):
     """Audit all terminal trajectories, trace completeness, leaks and budgets."""
     manifest_material, lw_jobs, role_tasks, real_records = _private_material()
@@ -459,7 +522,14 @@ def audit_trial7_run(store, manifest, run_id, *, extra_http_attempts=0,
             eligible_true.append(dict(record_id=rid, paths=hits[:8]))
     usage = usage_snapshot(
         store, run_id, extra_http_attempts=extra_http_attempts)
-    budget = remaining_budget(manifest, usage)
+    budget = remaining_budget(
+        manifest, usage, additional_school_calls=additional_school_calls,
+        additional_http_attempts=additional_http_attempts)
+    addenda = [
+        row for _rid, row in rows
+        if row.get('kind') == BUDGET_ADDENDUM_KIND
+        and str(row.get('run_id')) == str(run_id)
+    ]
     existing_scored = [
         row for _rid, row in rows
         if row.get('kind') == 'role-soft-evaluation-4b'
@@ -511,6 +581,7 @@ def audit_trial7_run(store, manifest, run_id, *, extra_http_attempts=0,
         ),
         usage=usage,
         budget=budget,
+        budget_addendum=(copy.deepcopy(addenda[-1]) if addenda else None),
         counts=dict(
             lw_d=len(lw_audit),
             independent_roles=len(role_audit),
@@ -609,20 +680,31 @@ def run_scoring_supplement(store, manifest, teacher, *, run_id,
                            approved_manifests, selected_candidate_ids=None,
                            max_candidates=None, prior_usage=None,
                            extra_http_attempts=0, fixture_transport=False,
-                           max_format_retries=1, transcripts=None):
+                           max_format_retries=1, transcripts=None,
+                           additional_school_calls=0, additional_http_attempts=None,
+                           budget_approval_basis=None):
     """Continue scoring only, skipping already-completed candidate evaluations."""
     manifest_digest = digest(manifest)
     trial7._guard_teacher(
         teacher, None, store=store, manifest=manifest,
         approved_manifests=approved_manifests,
         fixture_transport=fixture_transport, transcripts=transcripts)
+    addendum = None
+    if additional_school_calls or additional_http_attempts:
+        addendum = record_budget_addendum(
+            store, manifest, run_id,
+            additional_school_calls=additional_school_calls,
+            additional_http_attempts=additional_http_attempts,
+            approval_basis=budget_approval_basis)
     usage_before = usage_snapshot(
         store, run_id, extra_http_attempts=extra_http_attempts)
     if prior_usage is not None:
         for key in ('school_logical_calls', 'deepseek_repair_calls', 'http_attempts'):
             usage_before[key] = max(
                 int(usage_before.get(key) or 0), int(prior_usage.get(key) or 0))
-    remaining = remaining_budget(manifest, usage_before)
+    remaining = remaining_budget(
+        manifest, usage_before, additional_school_calls=additional_school_calls,
+        additional_http_attempts=additional_http_attempts)
     allowed = min(remaining['school_logical_remaining'],
                   remaining['http_attempts_remaining'])
     if max_candidates is not None:
@@ -659,17 +741,28 @@ def run_scoring_supplement(store, manifest, teacher, *, run_id,
         max_candidates=allowed)
     usage_after = usage_snapshot(
         store, run_id, extra_http_attempts=extra_http_attempts)
-    remaining_after = remaining_budget(manifest, usage_after)
-    status = ('BUDGET_EXHAUSTED' if remaining_after['school_logical_remaining'] <= 0
-              else ('PARTIAL' if scoring.get('unprocessed_candidates') else 'COMPLETE'))
+    remaining_after = remaining_budget(
+        manifest, usage_after, additional_school_calls=additional_school_calls,
+        additional_http_attempts=additional_http_attempts)
+    stop_reason = getattr(assessor, 'stop_reason', None)
+    if stop_reason:
+        status = 'STOPPED'
+    elif remaining_after['school_logical_remaining'] <= 0:
+        status = 'BUDGET_EXHAUSTED'
+    elif scoring.get('unprocessed_candidates'):
+        status = 'PARTIAL'
+    else:
+        status = 'COMPLETE'
     return dict(
         version=SUPPLEMENT_VERSION,
         run_id=run_id,
         status=status,
+        stop_reason=stop_reason,
         manifest_digest=manifest_digest,
         allowed_candidates=allowed,
         scoring=scoring,
         budget_snapshot=post_budget.snapshot(),
+        budget_addendum=addendum,
         usage_before=usage_before,
         usage_after=usage_after,
         budget=remaining_after,
@@ -679,7 +772,9 @@ def run_scoring_supplement(store, manifest, teacher, *, run_id,
 
 def run_role_supplement(store, manifest, teacher, *, run_id, approved_manifests,
                         task_ids, prior_usage=None, extra_http_attempts=0,
-                        fixture_transport=False, transcripts=None):
+                        fixture_transport=False, transcripts=None,
+                        additional_school_calls=0, additional_http_attempts=None,
+                        budget_approval_basis=None):
     """Run only the selected independent role tasks with fixed projections."""
     manifest_digest = digest(manifest)
     trial7._guard_teacher(
@@ -691,13 +786,22 @@ def run_role_supplement(store, manifest, teacher, *, run_id, approved_manifests,
     unknown = [task_id for task_id in selected_ids if task_id not in tasks_by_id]
     if unknown:
         raise ValueError('unknown independent role task(s): ' + ','.join(unknown))
+    addendum = None
+    if additional_school_calls or additional_http_attempts:
+        addendum = record_budget_addendum(
+            store, manifest, run_id,
+            additional_school_calls=additional_school_calls,
+            additional_http_attempts=additional_http_attempts,
+            approval_basis=budget_approval_basis)
     usage_before = usage_snapshot(
         store, run_id, extra_http_attempts=extra_http_attempts)
     if prior_usage is not None:
         for key in ('school_logical_calls', 'deepseek_repair_calls', 'http_attempts'):
             usage_before[key] = max(
                 int(usage_before.get(key) or 0), int(prior_usage.get(key) or 0))
-    remaining = remaining_budget(manifest, usage_before)
+    remaining = remaining_budget(
+        manifest, usage_before, additional_school_calls=additional_school_calls,
+        additional_http_attempts=additional_http_attempts)
     allowed = min(remaining['school_logical_remaining'],
                   remaining['http_attempts_remaining'])
     if len(selected_ids) > allowed:
@@ -706,9 +810,10 @@ def run_role_supplement(store, manifest, teacher, *, run_id, approved_manifests,
             status='BUDGET_EXHAUSTED', requested_tasks=selected_ids,
             needed_calls=len(selected_ids), allowed_calls=allowed,
             usage_before=usage_before, usage_after=usage_before,
-            budget=remaining, with_budget=False, training_eligible=False)
+            budget=remaining, budget_addendum=addendum,
+            with_budget=False, training_eligible=False)
     post_budget = trial7.Trial7PostBudget(
-        len(selected_ids), arm=lwb.ARM, shared=None, repair_limit=0)
+        int(allowed), arm=lwb.ARM, shared=None, repair_limit=0)
     teacher.budget = post_budget
     teacher.retry_tracker = ablation.RetryTracker(store, run_id, lwb.ARM)
     teacher.retry_events = teacher.retry_tracker.events
@@ -720,16 +825,35 @@ def run_role_supplement(store, manifest, teacher, *, run_id, approved_manifests,
         invocation_suffix='s1', attempt=2)
     usage_after = usage_snapshot(
         store, run_id, extra_http_attempts=extra_http_attempts)
+    rows_after = role_result.get('results') or []
+    stop_rows = [row for row in rows_after if row.get('status') == 'STOPPED']
+    cap_rows = [row for row in rows_after
+                if row.get('error_type') == 'CallCapReached'
+                or row.get('status') == 'BUDGET_EXHAUSTED']
+    remaining_after = remaining_budget(
+        manifest, usage_after, additional_school_calls=additional_school_calls,
+        additional_http_attempts=additional_http_attempts)
+    if stop_rows:
+        status = 'STOPPED'
+        stop_reason = stop_rows[0].get('stop_reason') or stop_rows[0].get('reason')
+    elif cap_rows or remaining_after['school_logical_remaining'] <= 0:
+        status = 'BUDGET_EXHAUSTED'
+        stop_reason = 'school or HTTP call ceiling reached'
+    else:
+        status = 'COMPLETE'
+        stop_reason = None
     return dict(
         version=SUPPLEMENT_VERSION,
         run_id=run_id,
-        status='COMPLETE',
+        status=status,
+        stop_reason=stop_reason,
         manifest_digest=manifest_digest,
         results=role_result,
         budget_snapshot=post_budget.snapshot(),
+        budget_addendum=addendum,
         usage_before=usage_before,
         usage_after=usage_after,
-        budget=remaining_budget(manifest, usage_after),
+        budget=remaining_after,
         with_budget=False,
         training_eligible=False,
     )
@@ -751,6 +875,9 @@ def main(argv=None):
     parser.add_argument('--max-candidates', type=int, default=None)
     parser.add_argument('--max-format-retries', type=int, default=1)
     parser.add_argument('--extra-prior-http-attempts', type=int, default=0)
+    parser.add_argument('--additional-school-calls', type=int, default=0)
+    parser.add_argument('--additional-http-attempts', type=int, default=None)
+    parser.add_argument('--budget-approval-basis', default=None)
     parser.add_argument('--live', action='store_true')
     parser.add_argument('--summary-path', type=Path, default=None)
     parser.add_argument('--timeout-seconds', type=float, default=360)
@@ -766,7 +893,10 @@ def main(argv=None):
         store = Store(args.store_root)
         result = audit_trial7_run(
             store, manifest, args.run_id,
-            extra_http_attempts=args.extra_prior_http_attempts, append=True)
+            extra_http_attempts=args.extra_prior_http_attempts,
+            additional_school_calls=args.additional_school_calls,
+            additional_http_attempts=args.additional_http_attempts,
+            append=True)
     else:
         manifest_digest = digest(manifest)
         if manifest_digest not in args.approved_digest:
@@ -798,7 +928,10 @@ def main(argv=None):
                         selected_candidate_ids=args.candidate_id or None,
                         max_candidates=args.max_candidates,
                         extra_http_attempts=args.extra_prior_http_attempts,
-                        max_format_retries=args.max_format_retries)
+                        max_format_retries=args.max_format_retries,
+                        additional_school_calls=args.additional_school_calls,
+                        additional_http_attempts=args.additional_http_attempts,
+                        budget_approval_basis=args.budget_approval_basis)
                 elif args.mode == 'feedback-loop':
                     if not args.parent_candidate_id:
                         parser.error('--parent-candidate-id is required for feedback-loop')
@@ -808,20 +941,27 @@ def main(argv=None):
                         parent_candidate_id=args.parent_candidate_id,
                         candidate_count=args.candidate_count,
                         extra_http_attempts=args.extra_prior_http_attempts,
-                        budget_calls=args.budget_calls)
+                        budget_calls=args.budget_calls,
+                        additional_school_calls=args.additional_school_calls,
+                        additional_http_attempts=args.additional_http_attempts,
+                        budget_approval_basis=args.budget_approval_basis)
                 else:
                     result = run_role_supplement(
                         store, manifest, school, run_id=args.run_id,
                         approved_manifests=args.approved_digest,
                         task_ids=args.role_task_id or [
                             task['id'] for task in supplement_role_tasks()],
-                        extra_http_attempts=args.extra_prior_http_attempts)
+                        extra_http_attempts=args.extra_prior_http_attempts,
+                        additional_school_calls=args.additional_school_calls,
+                        additional_http_attempts=args.additional_http_attempts,
+                        budget_approval_basis=args.budget_approval_basis)
     text = canonical(result)
     if args.summary_path is not None:
         args.summary_path.parent.mkdir(parents=True, exist_ok=True)
         args.summary_path.write_text(text + '\n', encoding='utf-8')
     print(text)
-    return 0 if result.get('status') not in {'BLOCKED', 'BUDGET_EXHAUSTED'} else 1
+    return 0 if result.get('status') not in {
+        'BLOCKED', 'BUDGET_EXHAUSTED', 'STOPPED', 'PARTIAL'} else 1
 
 
 if __name__ == '__main__':
@@ -891,7 +1031,10 @@ def run_feedback_candidate_loop(store, manifest, teacher, *, run_id,
                                 approved_manifests, parent_candidate_id,
                                 candidate_count=2, prior_usage=None,
                                 extra_http_attempts=0, fixture_transport=False,
-                                transcripts=None, budget_calls=None):
+                                transcripts=None, budget_calls=None,
+                                additional_school_calls=0,
+                                additional_http_attempts=None,
+                                budget_approval_basis=None):
     """Run score -> public feedback -> teacher n=2 -> verify -> rescore.
 
     The loop refuses to start when the remaining approved budget cannot cover
@@ -931,7 +1074,9 @@ def run_feedback_candidate_loop(store, manifest, teacher, *, run_id,
         for key in ('school_logical_calls', 'deepseek_repair_calls', 'http_attempts'):
             usage_before[key] = max(
                 int(usage_before.get(key) or 0), int(prior_usage.get(key) or 0))
-    remaining = remaining_budget(manifest, usage_before)
+    remaining = remaining_budget(
+        manifest, usage_before, additional_school_calls=additional_school_calls,
+        additional_http_attempts=additional_http_attempts)
     needed = (0 if parent_eval is not None else 1) + 1 + candidate_count
     allowed = min(remaining['school_logical_remaining'],
                   remaining['http_attempts_remaining'])
@@ -1079,7 +1224,9 @@ def run_feedback_candidate_loop(store, manifest, teacher, *, run_id,
         ),
         usage_before=usage_before,
         usage_after=usage_after,
-        budget=remaining_budget(manifest, usage_after),
+        budget=remaining_budget(
+            manifest, usage_after, additional_school_calls=additional_school_calls,
+            additional_http_attempts=additional_http_attempts),
         training_eligible=False,
     )
     store.append('raw', 'trial7-feedback-candidate-loop:' + digest([
