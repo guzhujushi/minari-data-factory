@@ -437,7 +437,7 @@ def _validate_private_job(vault, row):
             or job.get('route') != ROUTE
             or job.get('target') != row['id']
             or not job.get('hidden_cases')
-            or not job.get('recovery_sources')
+            or (job.get('requires_gap') is not False and not job.get('recovery_sources'))
             or not job.get('source')):
         raise ValueError('missing or stale private LW-D task interface')
     if job.get('training_eligible') is not False:

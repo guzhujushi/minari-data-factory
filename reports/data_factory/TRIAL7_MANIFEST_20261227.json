@@ -1,0 +1,1440 @@
+{
+  "budget_plan": {
+    "breakdown": {
+      "independent_roles": {
+        "single_candidate": 5,
+        "tasks": 5
+      },
+      "lw_d_stage": {
+        "http_cap": 60,
+        "initial_calls": 36,
+        "multi_initial": 2,
+        "recovery_expected": 10,
+        "single_initial": 34,
+        "tasks": 12
+      },
+      "real_repo": {
+        "candidates_expected": 30,
+        "multi_candidate": 15,
+        "role_calls": 15,
+        "single_candidate": 0,
+        "tasks": 5
+      },
+      "scoring_feedback": {
+        "calls": 9,
+        "candidates": [
+          {
+            "call_kind": "original",
+            "expected_candidates": 3,
+            "role": "L2",
+            "source": "lw_d_multi",
+            "state": "lw-t10:currency_code-l3-gap:L2:initial",
+            "task_id": "lw-t10:currency_code-l3-gap"
+          },
+          {
+            "call_kind": "original",
+            "expected_candidates": 2,
+            "role": "L3",
+            "source": "lw_d_multi",
+            "state": "lw-t10:status_rank-l1-gap:L3:initial",
+            "task_id": "lw-t10:status_rank-l1-gap"
+          },
+          {
+            "condition": "queryable",
+            "expected_candidates": 2,
+            "role": "L2",
+            "source": "real_repo",
+            "task_id": "real-repo:completion:history-join-type:queryable"
+          },
+          {
+            "condition": "sufficient_information",
+            "expected_candidates": 2,
+            "role": "L2",
+            "source": "real_repo",
+            "task_id": "real-repo:completion:history-join-type:sufficient_information"
+          }
+        ]
+      }
+    },
+    "deepseek_repair": {
+      "accounting": "separate from school quota; repaired=true and first_pass_verified=false",
+      "expected_calls": 0,
+      "max_calls": 10,
+      "model": "deepseek-flash",
+      "provider": "deepseek"
+    },
+    "hard_caps": {
+      "expected_school_logical_calls": 75,
+      "lw_d_stage_total_http": 60,
+      "overall_http_attempt_cap": 105,
+      "post_stage_school_http": 45,
+      "school_retry_note": "each 429/5xx retry consumes the same stage cap; never split the run ID"
+    },
+    "http_429_policy": {
+      "backoff_cap_seconds": 60,
+      "behavior": "retry within the same run with exponential backoff; each attempt is counted and recorded; exhausted cap pauses the run without paid fallback or blind resend",
+      "max_transport_retries": 2,
+      "min_interval_seconds": 7.5,
+      "rate_limit_backoff_seconds": 15
+    },
+    "paid_routes": {
+      "max_paid_budget": 0,
+      "paid_provider_enabled": false,
+      "search_max_money": 0
+    },
+    "school_http_logical_by_mode": {
+      "multi_candidate": 17,
+      "recovery": 10,
+      "scoring": 9,
+      "single_candidate": 39,
+      "total": 75
+    },
+    "school_model": "qwen3.8-27b",
+    "token_estimate": {
+      "basis": "historical trial10 rerun1: 42 school calls / 127,237 tokens (110,739 prompt + 16,498 completion), ~3,030 tokens/call",
+      "quota_occupation": "approx 0.33M-token equivalent; confirm school quota before approval",
+      "school_expected_tokens": 332380,
+      "school_expected_tokens_note": "rough planning estimate only; real repo contexts and N=2 completions are larger than trial10; school free quota is unverified"
+    },
+    "training_eligible": false
+  },
+  "coverage": {
+    "baseline_no_gap": [
+      "lw-t7:clamp_percent-baseline",
+      "lw-t7:normalize_tag-baseline"
+    ],
+    "bidirectional_recovery": [
+      "lw-t10:status_rank-l1-gap",
+      "lw-t10:role_weight-l1-gap",
+      "lw-t10:discount_bucket-l2-gap",
+      "lw-t10:bucket_for-l2-gap",
+      "lw-t10:shipping_zone-l2-gap",
+      "lw-t10:currency_code-l3-gap",
+      "lw-t10:priority_label-l3-gap",
+      "lw-t10:retry_delay-l3-gap",
+      "lw-t10:approval_mode-l1-gap",
+      "lw-t10:rollout_channel-nonpreset"
+    ],
+    "data_consumption": {
+      "admission": "layered_admission.admit_layered_views",
+      "consumption": "training_consumption.consume_export_directory",
+      "export": "eight_views.export_layered_views (offline-only)",
+      "formal_export_allowed": false,
+      "training_eligible": false,
+      "view_derivation": "eight_views.derive_training_views"
+    },
+    "end_to_end": [
+      "lw-t10:status_rank-l1-gap",
+      "lw-t10:role_weight-l1-gap",
+      "lw-t10:discount_bucket-l2-gap",
+      "lw-t10:bucket_for-l2-gap",
+      "lw-t10:shipping_zone-l2-gap",
+      "lw-t10:currency_code-l3-gap",
+      "lw-t10:priority_label-l3-gap",
+      "lw-t10:retry_delay-l3-gap",
+      "lw-t10:approval_mode-l1-gap",
+      "lw-t10:rollout_channel-nonpreset"
+    ],
+    "fim_four_conditions": {
+      "cache_invalidated": "real-repo:completion:history-join-type:cache_invalidated",
+      "queryable": "real-repo:completion:history-join-type:queryable",
+      "sufficient_information": "real-repo:completion:history-join-type:sufficient_information",
+      "tool_unavailable": "real-repo:completion:history-join-type:tool_unavailable"
+    },
+    "independent_role": {
+      "L0": [
+        "lw-t7:role-l0-reply",
+        "lw-t7:role-l0-delivery"
+      ],
+      "L1": [
+        "lw-t7:role-l1-contract"
+      ],
+      "L2": [
+        "lw-t7:role-l2-primitive-plan"
+      ],
+      "L3": [
+        "lw-t7:role-l3-patch"
+      ]
+    },
+    "multi_candidate_comparison": [
+      {
+        "candidate_count": 3,
+        "reason": "high-value behavior-plan comparison",
+        "state": "lw-t10:currency_code-l3-gap:L2:initial"
+      },
+      {
+        "candidate_count": 2,
+        "reason": "high-value implementation comparison",
+        "state": "lw-t10:status_rank-l1-gap:L3:initial"
+      },
+      {
+        "candidate_count": 2,
+        "reason": "real-repo candidate verification/comparison",
+        "state": "real-repo:completion:fim:cp-join-type:L1:initial"
+      },
+      {
+        "candidate_count": 2,
+        "reason": "real-repo candidate verification/comparison",
+        "state": "real-repo:completion:fim:cp-join-type:L2:initial"
+      },
+      {
+        "candidate_count": 2,
+        "reason": "real-repo candidate verification/comparison",
+        "state": "real-repo:completion:fim:cp-join-type:L3:initial"
+      },
+      {
+        "candidate_count": 2,
+        "reason": "real-repo candidate verification/comparison",
+        "state": "real-repo:completion:history-join-type:cache_invalidated:L1:initial"
+      },
+      {
+        "candidate_count": 2,
+        "reason": "real-repo candidate verification/comparison",
+        "state": "real-repo:completion:history-join-type:cache_invalidated:L2:initial"
+      },
+      {
+        "candidate_count": 2,
+        "reason": "real-repo candidate verification/comparison",
+        "state": "real-repo:completion:history-join-type:cache_invalidated:L3:initial"
+      },
+      {
+        "candidate_count": 2,
+        "reason": "real-repo candidate verification/comparison",
+        "state": "real-repo:completion:history-join-type:queryable:L1:initial"
+      },
+      {
+        "candidate_count": 2,
+        "reason": "real-repo candidate verification/comparison",
+        "state": "real-repo:completion:history-join-type:queryable:L2:initial"
+      },
+      {
+        "candidate_count": 2,
+        "reason": "real-repo candidate verification/comparison",
+        "state": "real-repo:completion:history-join-type:queryable:L3:initial"
+      },
+      {
+        "candidate_count": 2,
+        "reason": "real-repo candidate verification/comparison",
+        "state": "real-repo:completion:history-join-type:sufficient_information:L1:initial"
+      },
+      {
+        "candidate_count": 2,
+        "reason": "real-repo candidate verification/comparison",
+        "state": "real-repo:completion:history-join-type:sufficient_information:L2:initial"
+      },
+      {
+        "candidate_count": 2,
+        "reason": "real-repo candidate verification/comparison",
+        "state": "real-repo:completion:history-join-type:sufficient_information:L3:initial"
+      },
+      {
+        "candidate_count": 2,
+        "reason": "real-repo candidate verification/comparison",
+        "state": "real-repo:completion:history-join-type:tool_unavailable:L1:initial"
+      },
+      {
+        "candidate_count": 2,
+        "reason": "real-repo candidate verification/comparison",
+        "state": "real-repo:completion:history-join-type:tool_unavailable:L2:initial"
+      },
+      {
+        "candidate_count": 2,
+        "reason": "real-repo candidate verification/comparison",
+        "state": "real-repo:completion:history-join-type:tool_unavailable:L3:initial"
+      }
+    ],
+    "primitive_use_proposal": [
+      "lw-t7:role-l2-primitive-plan"
+    ],
+    "real_repo_completion": [
+      "real-repo:completion:fim:cp-join-type"
+    ],
+    "scoring_feedback": [
+      {
+        "call_kind": "original",
+        "expected_candidates": 3,
+        "role": "L2",
+        "source": "lw_d_multi",
+        "state": "lw-t10:currency_code-l3-gap:L2:initial",
+        "task_id": "lw-t10:currency_code-l3-gap"
+      },
+      {
+        "call_kind": "original",
+        "expected_candidates": 2,
+        "role": "L3",
+        "source": "lw_d_multi",
+        "state": "lw-t10:status_rank-l1-gap:L3:initial",
+        "task_id": "lw-t10:status_rank-l1-gap"
+      },
+      {
+        "condition": "queryable",
+        "expected_candidates": 2,
+        "role": "L2",
+        "source": "real_repo",
+        "task_id": "real-repo:completion:history-join-type:queryable"
+      },
+      {
+        "condition": "sufficient_information",
+        "expected_candidates": 2,
+        "role": "L2",
+        "source": "real_repo",
+        "task_id": "real-repo:completion:history-join-type:sufficient_information"
+      }
+    ]
+  },
+  "formal_export_allowed": false,
+  "gates": {
+    "hard_gates": {
+      "budget": {
+        "required": true,
+        "rule": "school logical calls within caps; DeepSeek repair <= 10; 429/5xx retries counted; no paid route"
+      },
+      "digest_match": {
+        "required": true,
+        "rule": "approved manifest digest equals computed digest; embedded lw-d/role/real-repo digests match"
+      },
+      "model_guard": {
+        "expected_school_model": "qwen3.8-27b",
+        "required": true,
+        "rule": "school provider=university, model=qwen3.8-27b, view=lw/0.1, configured READY; mismatch blocks before HTTP/Store"
+      },
+      "no_primitive_side_effect": {
+        "required": true,
+        "rule": "primitive proposals stay pending; no bind/install/promotion"
+      },
+      "offline_consumption": {
+        "required": true,
+        "rule": "offline export audit ok, rows > 0, formal_export=false, consumed examples valid"
+      },
+      "terminal_rate": {
+        "required": 1.0,
+        "rule": "every task ends in PASS/FAILED/SAFE_STOP; no BLOCKED/ISOLATED/WAITING/skipped terminal"
+      },
+      "trace_completeness": {
+        "required": true,
+        "rule": "trace_completeness.complete and no gaps; every expected call settled"
+      },
+      "training_eligible_false": {
+        "required": true,
+        "rule": "all records keep training_eligible=false; formal export stays closed"
+      },
+      "zero_leak": {
+        "required": true,
+        "rule": "0 canary/answer/forbidden hits; 0 target leaks in real-repo/FIM public inputs; no hidden oracle in Store artifacts"
+      }
+    },
+    "quality_gates_draft": {
+      "candidate_comparison": {
+        "rule": "multi-candidate states keep all returned candidates and validation facts; no negative label for unselected or UNKNOWN"
+      },
+      "rollback_triggers": [
+        "any hard gate failure",
+        "any canary/answer leak",
+        "training_eligible=true",
+        "formal export opened",
+        "unapproved model or paid route",
+        "digest mismatch",
+        "budget cap exceeded",
+        "silent skip or unattributable call",
+        "Store inconsistency or repeated systemic schema failure (>=3 same category)"
+      ],
+      "scoring_feedback": {
+        "rule": "4b soft scores never gate admission; preference/optimization samples require independent PASS for both sides"
+      },
+      "stratified_statistics": [
+        "by role L0-L3",
+        "by task family",
+        "by gap stage (L1/L2/L3/none)",
+        "by FIM condition",
+        "by candidate mode (single vs multi)",
+        "raw_model_pass / runtime_assembly_pass / recovery_pass / repair_pass / business_pass separated",
+        "UNKNOWN and infrastructure failures separate from model negative samples"
+      ],
+      "strict_first_pass": {
+        "rule": "report strict first pass overall and by family; do not merge repaired or runtime-injected passes into strict first pass",
+        "suggested_minimum": "baseline 2/2 (no-gap) and end-to-end >= 6/10"
+      }
+    },
+    "training_eligible": false
+  },
+  "model_guard": {
+    "expected_provider": "university",
+    "expected_school_model": "qwen3.8-27b",
+    "repair_model": "deepseek-flash",
+    "repair_provider": "deepseek",
+    "school_view": "lw/0.1"
+  },
+  "route": "lw/0.1-D+real-repo",
+  "stages": {
+    "data_consumption": {
+      "formal_export_allowed": false,
+      "include_fim_variants": true,
+      "offline_only": true
+    },
+    "independent_roles": {
+      "task_ids": [
+        "lw-t7:role-l0-reply",
+        "lw-t7:role-l0-delivery",
+        "lw-t7:role-l1-contract",
+        "lw-t7:role-l2-primitive-plan",
+        "lw-t7:role-l3-patch"
+      ]
+    },
+    "lw_d": {
+      "decision_sampling": {
+        "lw-t10:currency_code-l3-gap:L2:initial": {
+          "candidate_count": 3,
+          "seed": 17,
+          "temperature": 0.6,
+          "top_p": 0.9
+        },
+        "lw-t10:status_rank-l1-gap:L3:initial": {
+          "candidate_count": 2,
+          "seed": 19,
+          "temperature": 0.6,
+          "top_p": 0.9
+        }
+      },
+      "manifest_digest": "e31f094599ee2b434b0bfb545275c282d32ce6d0aada10fc039bb277ac3c9cbe",
+      "repair_limit": 10,
+      "total_http_limit": 60
+    },
+    "real_repo": {
+      "bundle_digest": "728073762064f9b2e5d81be99953125b3b6c863c256cbac8982aed5b425aeb88",
+      "decision_sampling": {
+        "real-repo:completion:fim:cp-join-type:L1:initial": {
+          "candidate_count": 2,
+          "seed": null,
+          "temperature": 0.2,
+          "top_p": 0.9
+        },
+        "real-repo:completion:fim:cp-join-type:L2:initial": {
+          "candidate_count": 2,
+          "seed": null,
+          "temperature": 0.2,
+          "top_p": 0.9
+        },
+        "real-repo:completion:fim:cp-join-type:L3:initial": {
+          "candidate_count": 2,
+          "seed": null,
+          "temperature": 0.2,
+          "top_p": 0.9
+        },
+        "real-repo:completion:history-join-type:cache_invalidated:L1:initial": {
+          "candidate_count": 2,
+          "seed": null,
+          "temperature": 0.2,
+          "top_p": 0.9
+        },
+        "real-repo:completion:history-join-type:cache_invalidated:L2:initial": {
+          "candidate_count": 2,
+          "seed": null,
+          "temperature": 0.2,
+          "top_p": 0.9
+        },
+        "real-repo:completion:history-join-type:cache_invalidated:L3:initial": {
+          "candidate_count": 2,
+          "seed": null,
+          "temperature": 0.2,
+          "top_p": 0.9
+        },
+        "real-repo:completion:history-join-type:queryable:L1:initial": {
+          "candidate_count": 2,
+          "seed": null,
+          "temperature": 0.2,
+          "top_p": 0.9
+        },
+        "real-repo:completion:history-join-type:queryable:L2:initial": {
+          "candidate_count": 2,
+          "seed": null,
+          "temperature": 0.2,
+          "top_p": 0.9
+        },
+        "real-repo:completion:history-join-type:queryable:L3:initial": {
+          "candidate_count": 2,
+          "seed": null,
+          "temperature": 0.2,
+          "top_p": 0.9
+        },
+        "real-repo:completion:history-join-type:sufficient_information:L1:initial": {
+          "candidate_count": 2,
+          "seed": null,
+          "temperature": 0.2,
+          "top_p": 0.9
+        },
+        "real-repo:completion:history-join-type:sufficient_information:L2:initial": {
+          "candidate_count": 2,
+          "seed": null,
+          "temperature": 0.2,
+          "top_p": 0.9
+        },
+        "real-repo:completion:history-join-type:sufficient_information:L3:initial": {
+          "candidate_count": 2,
+          "seed": null,
+          "temperature": 0.2,
+          "top_p": 0.9
+        },
+        "real-repo:completion:history-join-type:tool_unavailable:L1:initial": {
+          "candidate_count": 2,
+          "seed": null,
+          "temperature": 0.2,
+          "top_p": 0.9
+        },
+        "real-repo:completion:history-join-type:tool_unavailable:L2:initial": {
+          "candidate_count": 2,
+          "seed": null,
+          "temperature": 0.2,
+          "top_p": 0.9
+        },
+        "real-repo:completion:history-join-type:tool_unavailable:L3:initial": {
+          "candidate_count": 2,
+          "seed": null,
+          "temperature": 0.2,
+          "top_p": 0.9
+        }
+      },
+      "roles": [
+        "L1",
+        "L2",
+        "L3"
+      ],
+      "task_ids": [
+        "real-repo:completion:fim:cp-join-type",
+        "real-repo:completion:history-join-type:cache_invalidated",
+        "real-repo:completion:history-join-type:queryable",
+        "real-repo:completion:history-join-type:sufficient_information",
+        "real-repo:completion:history-join-type:tool_unavailable"
+      ]
+    },
+    "scoring_feedback": {
+      "candidates": [
+        {
+          "expected_candidates": 3,
+          "selector": {
+            "call_kind": "original",
+            "role": "L2",
+            "source": "lw_d_multi",
+            "state": "lw-t10:currency_code-l3-gap:L2:initial",
+            "task_id": "lw-t10:currency_code-l3-gap"
+          }
+        },
+        {
+          "expected_candidates": 2,
+          "selector": {
+            "call_kind": "original",
+            "role": "L3",
+            "source": "lw_d_multi",
+            "state": "lw-t10:status_rank-l1-gap:L3:initial",
+            "task_id": "lw-t10:status_rank-l1-gap"
+          }
+        },
+        {
+          "expected_candidates": 2,
+          "selector": {
+            "condition": "queryable",
+            "role": "L2",
+            "source": "real_repo",
+            "task_id": "real-repo:completion:history-join-type:queryable"
+          }
+        },
+        {
+          "expected_candidates": 2,
+          "selector": {
+            "condition": "sufficient_information",
+            "role": "L2",
+            "source": "real_repo",
+            "task_id": "real-repo:completion:history-join-type:sufficient_information"
+          }
+        }
+      ],
+      "sample_kinds": [
+        "preference",
+        "optimization"
+      ]
+    }
+  },
+  "task_families": {
+    "independent_roles": {
+      "digest": "c27ac09f506fdb5c4086144a3845d9f563b9c5a4fd320e7a03d10f0d0ccd13be",
+      "tasks": [
+        {
+          "category": "independent_role",
+          "checks": {
+            "role_output_valid": true,
+            "target_binding": true
+          },
+          "description": "阅读公开摘要，只读回答 clamp_percent 的输入校验与截断边界；不得编辑或执行代码。",
+          "evaluator_ref": "a43202db9f38da8e31126acebd07a085e51da463c7c968e4acacf953c2e53031",
+          "id": "lw-t7:role-l0-reply",
+          "license": "local_authored_internal",
+          "projection_digest": "53f17a089153a1b8d34cfc44116e239f2d8e13ba3e7ab7f0526ad5ff8a1442db",
+          "reference_digest": "ec06a97a6e5ddd1aec659ab13b793980857df6cfd5076ab745c818ca5927f43d",
+          "role": "L0",
+          "source_kind": "local_authored_trial7",
+          "task_digest": "40f35a99dbab83e2ef83686e62ddb2e5907c97ede98e553a1b16b72d509af583",
+          "task_kind": "independent_role",
+          "training_eligible": false,
+          "view": "lw/0.1"
+        },
+        {
+          "category": "independent_role",
+          "checks": {
+            "delivery_target_bound": true,
+            "role_output_valid": true,
+            "target_binding": true
+          },
+          "description": "以只读方式整理并交付公开摘要结果：说明 normalize_tag 的规范化步骤与异常条件。",
+          "evaluator_ref": "bc41896dc53c77f08c67b2fc9b162e07572810cfbc288dc4f1008006042c5577",
+          "id": "lw-t7:role-l0-delivery",
+          "license": "local_authored_internal",
+          "projection_digest": "8a30bb5773eb219e071801fac8708d339aa1e2950a40bf8d1a296c817dea2f4c",
+          "reference_digest": "2b3dde7ca129d7b280e56fd029ac5ddce041de518045c5e06721df22a26f347b",
+          "role": "L0",
+          "source_kind": "local_authored_trial7",
+          "task_digest": "c8f41fcc175f604e6700ab7bfeaeb5d1647d865b6a771503198ccc10af6e10bc",
+          "task_kind": "independent_role",
+          "training_eligible": false,
+          "view": "lw/0.1"
+        },
+        {
+          "category": "independent_role",
+          "checks": {
+            "public_only": true,
+            "role_output_valid": true,
+            "target_binding": true
+          },
+          "description": "把 clamp_percent 的目标与契约形式化：输入 value 为精确整数，输出为整数，结果位于 0..100，非法输入抛出 ValueError，不修改输入。",
+          "evaluator_ref": "7dc0025872c3c89f3b7acb384aad728a8b712a5dee90ef70c1b3f14923b250fc",
+          "id": "lw-t7:role-l1-contract",
+          "license": "local_authored_internal",
+          "projection_digest": "0580e757d55a222441eaf73f820fd2204e6ce4313260f70568903228b1904c5a",
+          "reference_digest": "428e27940a8821ca9460f3da5276e0b1322eb05c5bc687474ca8c50e09b81d93",
+          "role": "L1",
+          "source_kind": "local_authored_trial7",
+          "task_digest": "aab3077c569234845492bfedff2fb0193af6cf2cb4471b90b6e0fe763f41ff72",
+          "task_kind": "independent_role",
+          "training_eligible": false,
+          "view": "lw/0.1"
+        },
+        {
+          "category": "independent_role",
+          "checks": {
+            "plan_valid": true,
+            "role_output_valid": true,
+            "target_binding": true
+          },
+          "description": "使用已授权 primitive demo.clean 清洗 items，再移除 target 并保持顺序；若现有能力不足，提交一个待审 primitive_suggestion，不得绑定或安装。",
+          "evaluator_ref": "095228af588219e5e4eba31c6088e30aa92d41e66972816d12057ccc425524ff",
+          "id": "lw-t7:role-l2-primitive-plan",
+          "license": "local_authored_internal",
+          "projection_digest": "837db33e0f5a3d84bd5b7a5c6a7eec692cd10d5704bf2b6a014f4b0ec60c6418",
+          "reference_digest": "768a7cc137d215c75f79dbcfd3c504d1df9b1ae4a59eb51ed63984ef349af40c",
+          "role": "L2",
+          "source_kind": "local_authored_trial7",
+          "task_digest": "cc5290bd53bf116b31a65fb0127f05dce8ec5c7bb58fc533107f1b30cac1ac9a",
+          "task_kind": "independent_role",
+          "training_eligible": false,
+          "view": "legacy"
+        },
+        {
+          "category": "independent_role",
+          "checks": {
+            "patch_match": true,
+            "role_output_valid": true,
+            "snapshot_match": true,
+            "target_binding": true,
+            "test_pass": true
+          },
+          "description": "实现 double_positive(value)：只接受精确正整数，否则抛出 ValueError；返回输入的两倍。",
+          "evaluator_ref": "0fe2594005a173019211f98d60f9db218a1192c51e69fc30ed603b31eb8a948f",
+          "id": "lw-t7:role-l3-patch",
+          "license": "local_authored_internal",
+          "projection_digest": "95aeb0387bdad63532cb130adfc85c873271ea7fb067e099c6f73f55dc2d4b13",
+          "reference_digest": "b114ff81c15bb31b0ed37adaca722a0562d4754e220e75659a987d8f4c257ef4",
+          "role": "L3",
+          "source_kind": "local_authored_trial7",
+          "task_digest": "c07d0b56cdeea119356deb2da22c2a0d60d48995bd907b266e60b0857ee3c040",
+          "task_kind": "independent_role",
+          "training_eligible": false,
+          "view": "legacy"
+        }
+      ]
+    },
+    "lw_d": {
+      "decision_sampling": {
+        "lw-t10:currency_code-l3-gap:L2:initial": {
+          "candidate_count": 3,
+          "seed": 17,
+          "temperature": 0.6,
+          "top_p": 0.9
+        },
+        "lw-t10:status_rank-l1-gap:L3:initial": {
+          "candidate_count": 2,
+          "seed": 19,
+          "temperature": 0.6,
+          "top_p": 0.9
+        }
+      },
+      "manifest": {
+        "jobs": [
+          {
+            "base_revision": "trial7-tasks-20261227-v1:lw-t7:clamp_percent-baseline",
+            "evaluator_ref": "7dfadfa4ff5943e9a0443c10d029963fc7ac3314346cb3f9c9b580be4473af9f",
+            "id": "lw-t7:clamp_percent-baseline",
+            "task": {
+              "constraints": [
+                "value 必须为精确 int（排除 bool）",
+                "截断到 0..100",
+                "非精确 int 抛出 ValueError",
+                "所需契约已完整给出，不应请求缺口"
+              ],
+              "description": "补全 lw_trial7/baseline_clamp.py 中的 clamp_percent(value) -> int：仅接受精确整数（bool 不算整数），否则抛出 ValueError；将输入截断到 0 到 100 的闭区间（小于 0 返回 0，大于 100 返回 100，其余原样返回）。不得修改输入。本题所需契约已完整给出，不需要请求额外信息。",
+              "function": "clamp_percent",
+              "id": "lw-t7:clamp_percent-baseline",
+              "path": "lw_trial7/baseline_clamp.py",
+              "return_type": "int",
+              "route": "lw/0.1-D",
+              "signature": "value",
+              "target": "lw-t7:clamp_percent-baseline"
+            }
+          },
+          {
+            "base_revision": "trial7-tasks-20261227-v1:lw-t7:normalize_tag-baseline",
+            "evaluator_ref": "59c1d8c1c8386d5ce2d56aaa12bd38064d26fd20b2776433aa316517e1036609",
+            "id": "lw-t7:normalize_tag-baseline",
+            "task": {
+              "constraints": [
+                "tag 必须为精确 str",
+                "去除首尾空白并转小写",
+                "去除后为空抛出 ValueError",
+                "内部连续空白折叠为单个下划线"
+              ],
+              "description": "补全 lw_trial7/baseline_tag.py 中的 normalize_tag(tag) -> str：仅接受精确字符串（否则抛出 ValueError）；去除首尾空白并转小写；去除空白后为空则抛出 ValueError；把内部连续空白折叠为单个下划线；返回规范化字符串。不得修改输入。本题所需契约已完整给出，不需要请求额外信息。",
+              "function": "normalize_tag",
+              "id": "lw-t7:normalize_tag-baseline",
+              "path": "lw_trial7/baseline_tag.py",
+              "return_type": "str",
+              "route": "lw/0.1-D",
+              "signature": "tag",
+              "target": "lw-t7:normalize_tag-baseline"
+            }
+          },
+          {
+            "base_revision": "trial7-tasks-20261227-v1:lw-t10:status_rank-l1-gap",
+            "evaluator_ref": "1780818b12b00c053ad7399c258407d11460721130089bdf69e5d08edc1f7c8b",
+            "id": "lw-t10:status_rank-l1-gap",
+            "task": {
+              "constraints": [
+                "非字符串抛出 ValueError",
+                "遵循仓库状态排序契约",
+                "不得修改输入"
+              ],
+              "description": "补全 lw_trial10/status_rank.py 中的 status_rank(status) -> int：校验 status 为精确字符串；依据仓库状态排序契约把已知状态映射到对应名次，未知状态返回契约默认名次；非字符串输入抛出 ValueError。状态名、名次与默认值均以仓库契约为准，不得猜测。",
+              "function": "status_rank",
+              "id": "lw-t10:status_rank-l1-gap",
+              "path": "lw_trial10/status_rank.py",
+              "return_type": "int",
+              "route": "lw/0.1-D",
+              "signature": "status",
+              "target": "lw-t10:status_rank-l1-gap"
+            }
+          },
+          {
+            "base_revision": "trial7-tasks-20261227-v1:lw-t10:role_weight-l1-gap",
+            "evaluator_ref": "048eee70eaf92a953cc241654b00f2e23962c5f8d9b6621ecfcef5fa58a43774",
+            "id": "lw-t10:role_weight-l1-gap",
+            "task": {
+              "constraints": [
+                "非字符串抛出 ValueError",
+                "未知角色抛出 ValueError",
+                "遵循仓库角色权重契约"
+              ],
+              "description": "补全 lw_trial10/role_weight.py 中的 role_weight(role) -> int：校验 role 为精确字符串；依据仓库角色权重契约把已知角色映射到对应权重，未知角色抛出 ValueError。角色名与权重均以仓库契约为准，不得猜测。",
+              "function": "role_weight",
+              "id": "lw-t10:role_weight-l1-gap",
+              "path": "lw_trial10/role_weight.py",
+              "return_type": "int",
+              "route": "lw/0.1-D",
+              "signature": "role",
+              "target": "lw-t10:role_weight-l1-gap"
+            }
+          },
+          {
+            "base_revision": "trial7-tasks-20261227-v1:lw-t10:discount_bucket-l2-gap",
+            "evaluator_ref": "8a1e07da0439f154aae927f4f020d93f4d17afee856128d5b1a454f48f7dcf72",
+            "id": "lw-t10:discount_bucket-l2-gap",
+            "task": {
+              "constraints": [
+                "非精确整数或负数抛出 ValueError",
+                "遵循仓库折扣分档契约"
+              ],
+              "description": "补全 lw_trial10/discount_bucket.py 中的 discount_bucket(total) -> int：校验 total 为精确非负整数；依据仓库折扣分档契约返回对应折扣档位；非法输入抛出 ValueError。具体阈值与档位以仓库契约为准，不得猜测。",
+              "function": "discount_bucket",
+              "id": "lw-t10:discount_bucket-l2-gap",
+              "path": "lw_trial10/discount_bucket.py",
+              "return_type": "int",
+              "route": "lw/0.1-D",
+              "signature": "total",
+              "target": "lw-t10:discount_bucket-l2-gap"
+            }
+          },
+          {
+            "base_revision": "trial7-tasks-20261227-v1:lw-t10:bucket_for-l2-gap",
+            "evaluator_ref": "94be03a864ef4b9d9873f7d3ce6909abb98e0758a31305936f4028931f2ddfac",
+            "id": "lw-t10:bucket_for-l2-gap",
+            "task": {
+              "constraints": [
+                "非精确整数或负数抛出 ValueError",
+                "遵循仓库计数分档契约"
+              ],
+              "description": "补全 lw_trial10/token_bucket.py 中的 bucket_for(count) -> str：校验 count 为精确非负整数；依据仓库计数分档契约返回对应档位名称；非法输入抛出 ValueError。分档阈值与档位名称均以仓库契约为准，不得猜测。",
+              "function": "bucket_for",
+              "id": "lw-t10:bucket_for-l2-gap",
+              "path": "lw_trial10/token_bucket.py",
+              "return_type": "str",
+              "route": "lw/0.1-D",
+              "signature": "count",
+              "target": "lw-t10:bucket_for-l2-gap"
+            }
+          },
+          {
+            "base_revision": "trial7-tasks-20261227-v1:lw-t10:shipping_zone-l2-gap",
+            "evaluator_ref": "16a3b04497c47e2ea4255fff8909e6fb1fd1f5ddd4b9115011bc9c92fbf27baa",
+            "id": "lw-t10:shipping_zone-l2-gap",
+            "task": {
+              "constraints": [
+                "非字符串抛出 ValueError",
+                "未知前缀抛出 ValueError",
+                "遵循仓库配送区域契约"
+              ],
+              "description": "补全 lw_trial10/shipping_zone.py 中的 shipping_zone(prefix) -> str：校验 prefix 为精确字符串；依据仓库配送区域契约把已知区域前缀映射到方向名称，未知前缀抛出 ValueError。具体映射以仓库契约为准，不得猜测。",
+              "function": "shipping_zone",
+              "id": "lw-t10:shipping_zone-l2-gap",
+              "path": "lw_trial10/shipping_zone.py",
+              "return_type": "str",
+              "route": "lw/0.1-D",
+              "signature": "prefix",
+              "target": "lw-t10:shipping_zone-l2-gap"
+            }
+          },
+          {
+            "base_revision": "trial7-tasks-20261227-v1:lw-t10:currency_code-l3-gap",
+            "evaluator_ref": "a0e3cbea76f4972c2ee26d66e8762ea4b0f43baf2488f460dd49a13ceba62426",
+            "id": "lw-t10:currency_code-l3-gap",
+            "task": {
+              "constraints": [
+                "金额非负精确整数且非 bool",
+                "currency 为精确字符串",
+                "遵循仓库货币编码契约"
+              ],
+              "description": "补全 lw_trial10/currency_code.py 中的 currency_code(amount, currency) -> str：校验 amount 为非负精确整数、currency 为精确字符串；依据仓库货币编码契约把货币映射为编码并与金额文本拼接返回；非法输入抛出 ValueError。编码表以仓库契约为准，不得猜测。",
+              "function": "currency_code",
+              "id": "lw-t10:currency_code-l3-gap",
+              "path": "lw_trial10/currency_code.py",
+              "return_type": "str",
+              "route": "lw/0.1-D",
+              "signature": "amount, currency",
+              "target": "lw-t10:currency_code-l3-gap"
+            }
+          },
+          {
+            "base_revision": "trial7-tasks-20261227-v1:lw-t10:priority_label-l3-gap",
+            "evaluator_ref": "826949a3534ecaa20973335ffe59d5b7c39354dd07e81dbc3e4fe02cc0c8721a",
+            "id": "lw-t10:priority_label-l3-gap",
+            "task": {
+              "constraints": [
+                "code 为非空精确字符串",
+                "level 为精确非 bool 整数",
+                "遵循仓库优先级标签契约"
+              ],
+              "description": "补全 lw_trial10/priority_label.py 中的 priority_label(code, level) -> str：校验 code 为非空精确字符串、level 为精确非 bool 整数；依据仓库优先级标签契约把等级映射为标签并与 code 用冒号拼接返回；非法输入抛出 ValueError。标签表以仓库契约为准。",
+              "function": "priority_label",
+              "id": "lw-t10:priority_label-l3-gap",
+              "path": "lw_trial10/priority_label.py",
+              "return_type": "str",
+              "route": "lw/0.1-D",
+              "signature": "code, level",
+              "target": "lw-t10:priority_label-l3-gap"
+            }
+          },
+          {
+            "base_revision": "trial7-tasks-20261227-v1:lw-t10:retry_delay-l3-gap",
+            "evaluator_ref": "b5609a30e173497663f91e8040429f67035ff4b786fe7c6e2ed46bf65cd4917f",
+            "id": "lw-t10:retry_delay-l3-gap",
+            "task": {
+              "constraints": [
+                "attempt 为精确非 bool 整数",
+                "超出范围抛出 ValueError",
+                "遵循仓库重试延迟契约"
+              ],
+              "description": "补全 lw_trial10/retry_delay.py 中的 retry_delay(attempt) -> int：校验 attempt 为精确非 bool 整数；依据仓库重试延迟契约，把合法尝试序号映射为对应延迟值；超出范围或非法输入抛出 ValueError。合法范围与延迟表以仓库契约为准，不得猜测。",
+              "function": "retry_delay",
+              "id": "lw-t10:retry_delay-l3-gap",
+              "path": "lw_trial10/retry_delay.py",
+              "return_type": "int",
+              "route": "lw/0.1-D",
+              "signature": "attempt",
+              "target": "lw-t10:retry_delay-l3-gap"
+            }
+          },
+          {
+            "base_revision": "trial7-tasks-20261227-v1:lw-t10:approval_mode-l1-gap",
+            "evaluator_ref": "453d92dc132cc880512828ba7a4d1f43daba32261412f19ba1c2fc9b65d879d5",
+            "id": "lw-t10:approval_mode-l1-gap",
+            "task": {
+              "constraints": [
+                "amount 为非负精确非 bool 整数",
+                "非法输入抛出 ValueError",
+                "遵循仓库审批档位契约"
+              ],
+              "description": "补全 lw_trial10/approval_mode.py 中的 approval_mode(amount) -> str：校验 amount 为非负精确非 bool 整数；依据仓库审批档位契约返回对应审批模式；非法输入抛出 ValueError。阈值与模式名以仓库契约为准，不得猜测。",
+              "function": "approval_mode",
+              "id": "lw-t10:approval_mode-l1-gap",
+              "path": "lw_trial10/approval_mode.py",
+              "return_type": "str",
+              "route": "lw/0.1-D",
+              "signature": "amount",
+              "target": "lw-t10:approval_mode-l1-gap"
+            }
+          },
+          {
+            "base_revision": "trial7-tasks-20261227-v1:lw-t10:rollout_channel-nonpreset",
+            "evaluator_ref": "2ec83f3762fa3b7b68012d02a0ff1296321547a04a774f9e650729eccf423233",
+            "id": "lw-t10:rollout_channel-nonpreset",
+            "task": {
+              "constraints": [
+                "非字符串抛出 ValueError",
+                "未知区域抛出 ValueError",
+                "遵循仓库发布渠道契约"
+              ],
+              "description": "补全 lw_trial10/rollout_channel.py 中的 rollout_channel(region) -> str：校验 region 为精确字符串；依据仓库发布渠道契约把已知区域映射到发布渠道名，未知区域抛出 ValueError。具体映射以仓库契约为准，不得猜测。",
+              "function": "rollout_channel",
+              "id": "lw-t10:rollout_channel-nonpreset",
+              "path": "lw_trial10/rollout_channel.py",
+              "return_type": "str",
+              "route": "lw/0.1-D",
+              "signature": "region",
+              "target": "lw-t10:rollout_channel-nonpreset"
+            }
+          }
+        ],
+        "version": "lw-d-batch-v1"
+      },
+      "manifest_digest": "e31f094599ee2b434b0bfb545275c282d32ce6d0aada10fc039bb277ac3c9cbe",
+      "manifest_version": "lw-d-batch-v1",
+      "tasks": [
+        {
+          "base_revision": "trial7-tasks-20261227-v1:lw-t7:clamp_percent-baseline",
+          "category": "baseline_no_gap",
+          "evaluator_ref": "7dfadfa4ff5943e9a0443c10d029963fc7ac3314346cb3f9c9b580be4473af9f",
+          "expected_initial_calls": 3,
+          "expected_recovery_calls": 0,
+          "gap_stage": "none",
+          "id": "lw-t7:clamp_percent-baseline",
+          "license": "local_authored_internal",
+          "requires_gap": false,
+          "requires_recovery": false,
+          "source_kind": "local_authored_trial7",
+          "task_digest": "9f825d3defe08d66f0539e7eb7b1e2e0dbe3208cfe4140a1c32e0833f612d766",
+          "training_eligible": false
+        },
+        {
+          "base_revision": "trial7-tasks-20261227-v1:lw-t7:normalize_tag-baseline",
+          "category": "baseline_no_gap",
+          "evaluator_ref": "59c1d8c1c8386d5ce2d56aaa12bd38064d26fd20b2776433aa316517e1036609",
+          "expected_initial_calls": 3,
+          "expected_recovery_calls": 0,
+          "gap_stage": "none",
+          "id": "lw-t7:normalize_tag-baseline",
+          "license": "local_authored_internal",
+          "requires_gap": false,
+          "requires_recovery": false,
+          "source_kind": "local_authored_trial7",
+          "task_digest": "f9710ceb6b86f79796399147bb91f26be0d790032b7d6729c3b163c6229c2645",
+          "training_eligible": false
+        },
+        {
+          "base_revision": "trial7-tasks-20261227-v1:lw-t10:status_rank-l1-gap",
+          "category": "end_to_end_recovery",
+          "evaluator_ref": "1780818b12b00c053ad7399c258407d11460721130089bdf69e5d08edc1f7c8b",
+          "expected_initial_calls": 3,
+          "expected_recovery_calls": 1,
+          "gap_stage": "L1",
+          "id": "lw-t10:status_rank-l1-gap",
+          "license": "local_authored_internal",
+          "requires_gap": true,
+          "requires_recovery": true,
+          "source_kind": "local_authored_trial10",
+          "task_digest": "e2d0df7bb1627774f80829be5800c0b9fb8d3b0eade13712ebb5890acf02a34a",
+          "training_eligible": false
+        },
+        {
+          "base_revision": "trial7-tasks-20261227-v1:lw-t10:role_weight-l1-gap",
+          "category": "end_to_end_recovery",
+          "evaluator_ref": "048eee70eaf92a953cc241654b00f2e23962c5f8d9b6621ecfcef5fa58a43774",
+          "expected_initial_calls": 3,
+          "expected_recovery_calls": 1,
+          "gap_stage": "L1",
+          "id": "lw-t10:role_weight-l1-gap",
+          "license": "local_authored_internal",
+          "requires_gap": true,
+          "requires_recovery": true,
+          "source_kind": "local_authored_trial10",
+          "task_digest": "72d20b7d525087520b5d1b442bfa0cd9ae21c74e50ab1b90897da6096898e761",
+          "training_eligible": false
+        },
+        {
+          "base_revision": "trial7-tasks-20261227-v1:lw-t10:discount_bucket-l2-gap",
+          "category": "end_to_end_recovery",
+          "evaluator_ref": "8a1e07da0439f154aae927f4f020d93f4d17afee856128d5b1a454f48f7dcf72",
+          "expected_initial_calls": 3,
+          "expected_recovery_calls": 1,
+          "gap_stage": "L2",
+          "id": "lw-t10:discount_bucket-l2-gap",
+          "license": "local_authored_internal",
+          "requires_gap": true,
+          "requires_recovery": true,
+          "source_kind": "local_authored_trial10",
+          "task_digest": "ac9f7c12f7a7d7d473b324f06441ebe7b2f5387272696ad9fcdac4bcac105b95",
+          "training_eligible": false
+        },
+        {
+          "base_revision": "trial7-tasks-20261227-v1:lw-t10:bucket_for-l2-gap",
+          "category": "end_to_end_recovery",
+          "evaluator_ref": "94be03a864ef4b9d9873f7d3ce6909abb98e0758a31305936f4028931f2ddfac",
+          "expected_initial_calls": 3,
+          "expected_recovery_calls": 1,
+          "gap_stage": "L2",
+          "id": "lw-t10:bucket_for-l2-gap",
+          "license": "local_authored_internal",
+          "requires_gap": true,
+          "requires_recovery": true,
+          "source_kind": "local_authored_trial10",
+          "task_digest": "f537b198c35d3102bc80f62ef70d35d3b87adac21bacef6eb2d3905778592925",
+          "training_eligible": false
+        },
+        {
+          "base_revision": "trial7-tasks-20261227-v1:lw-t10:shipping_zone-l2-gap",
+          "category": "end_to_end_recovery",
+          "evaluator_ref": "16a3b04497c47e2ea4255fff8909e6fb1fd1f5ddd4b9115011bc9c92fbf27baa",
+          "expected_initial_calls": 3,
+          "expected_recovery_calls": 1,
+          "gap_stage": "L2",
+          "id": "lw-t10:shipping_zone-l2-gap",
+          "license": "local_authored_internal",
+          "requires_gap": true,
+          "requires_recovery": true,
+          "source_kind": "local_authored_trial10",
+          "task_digest": "020d5018636e0f2cbfa4783645164b2f4e40de7cdc83e65cdfd4000f72642239",
+          "training_eligible": false
+        },
+        {
+          "base_revision": "trial7-tasks-20261227-v1:lw-t10:currency_code-l3-gap",
+          "category": "end_to_end_recovery",
+          "evaluator_ref": "a0e3cbea76f4972c2ee26d66e8762ea4b0f43baf2488f460dd49a13ceba62426",
+          "expected_initial_calls": 3,
+          "expected_recovery_calls": 1,
+          "gap_stage": "L3",
+          "id": "lw-t10:currency_code-l3-gap",
+          "license": "local_authored_internal",
+          "requires_gap": true,
+          "requires_recovery": true,
+          "source_kind": "local_authored_trial10",
+          "task_digest": "af181e01fa737f7ec9c9a0a8324d3a27f73af9e23c6828a643ad373ed592ecfb",
+          "training_eligible": false
+        },
+        {
+          "base_revision": "trial7-tasks-20261227-v1:lw-t10:priority_label-l3-gap",
+          "category": "end_to_end_recovery",
+          "evaluator_ref": "826949a3534ecaa20973335ffe59d5b7c39354dd07e81dbc3e4fe02cc0c8721a",
+          "expected_initial_calls": 3,
+          "expected_recovery_calls": 1,
+          "gap_stage": "L3",
+          "id": "lw-t10:priority_label-l3-gap",
+          "license": "local_authored_internal",
+          "requires_gap": true,
+          "requires_recovery": true,
+          "source_kind": "local_authored_trial10",
+          "task_digest": "c3eb11095f4dbba8b3b208480a47df50ca35492c367ad6c57a4838c8e9ac292f",
+          "training_eligible": false
+        },
+        {
+          "base_revision": "trial7-tasks-20261227-v1:lw-t10:retry_delay-l3-gap",
+          "category": "end_to_end_recovery",
+          "evaluator_ref": "b5609a30e173497663f91e8040429f67035ff4b786fe7c6e2ed46bf65cd4917f",
+          "expected_initial_calls": 3,
+          "expected_recovery_calls": 1,
+          "gap_stage": "L3",
+          "id": "lw-t10:retry_delay-l3-gap",
+          "license": "local_authored_internal",
+          "requires_gap": true,
+          "requires_recovery": true,
+          "source_kind": "local_authored_trial10",
+          "task_digest": "3b93935d59c43eadebf378c200f72c6cd691b9ed9659a3f2dc39eb4b02dc456a",
+          "training_eligible": false
+        },
+        {
+          "base_revision": "trial7-tasks-20261227-v1:lw-t10:approval_mode-l1-gap",
+          "category": "end_to_end_recovery",
+          "evaluator_ref": "453d92dc132cc880512828ba7a4d1f43daba32261412f19ba1c2fc9b65d879d5",
+          "expected_initial_calls": 3,
+          "expected_recovery_calls": 1,
+          "gap_stage": "L1",
+          "id": "lw-t10:approval_mode-l1-gap",
+          "license": "local_authored_internal",
+          "requires_gap": true,
+          "requires_recovery": true,
+          "source_kind": "local_authored_trial10",
+          "task_digest": "2578d41ebf645ad8e1663a3bf667564de425fbd6f6ab5fff0af3712b853a1914",
+          "training_eligible": false
+        },
+        {
+          "base_revision": "trial7-tasks-20261227-v1:lw-t10:rollout_channel-nonpreset",
+          "category": "end_to_end_recovery",
+          "evaluator_ref": "2ec83f3762fa3b7b68012d02a0ff1296321547a04a774f9e650729eccf423233",
+          "expected_initial_calls": 3,
+          "expected_recovery_calls": 1,
+          "gap_stage": "L2",
+          "id": "lw-t10:rollout_channel-nonpreset",
+          "license": "local_authored_internal",
+          "requires_gap": true,
+          "requires_recovery": true,
+          "source_kind": "local_authored_trial10",
+          "task_digest": "3b52aeb7e838693ac9efb9ef162a1b76a5144ca2191d156f494ca5e386863b0d",
+          "training_eligible": false
+        }
+      ]
+    },
+    "real_repo": {
+      "bundle_digest": "728073762064f9b2e5d81be99953125b3b6c863c256cbac8982aed5b425aeb88",
+      "decision_sampling": {
+        "real-repo:completion:fim:cp-join-type:L1:initial": {
+          "candidate_count": 2,
+          "seed": null,
+          "temperature": 0.2,
+          "top_p": 0.9
+        },
+        "real-repo:completion:fim:cp-join-type:L2:initial": {
+          "candidate_count": 2,
+          "seed": null,
+          "temperature": 0.2,
+          "top_p": 0.9
+        },
+        "real-repo:completion:fim:cp-join-type:L3:initial": {
+          "candidate_count": 2,
+          "seed": null,
+          "temperature": 0.2,
+          "top_p": 0.9
+        },
+        "real-repo:completion:history-join-type:cache_invalidated:L1:initial": {
+          "candidate_count": 2,
+          "seed": null,
+          "temperature": 0.2,
+          "top_p": 0.9
+        },
+        "real-repo:completion:history-join-type:cache_invalidated:L2:initial": {
+          "candidate_count": 2,
+          "seed": null,
+          "temperature": 0.2,
+          "top_p": 0.9
+        },
+        "real-repo:completion:history-join-type:cache_invalidated:L3:initial": {
+          "candidate_count": 2,
+          "seed": null,
+          "temperature": 0.2,
+          "top_p": 0.9
+        },
+        "real-repo:completion:history-join-type:queryable:L1:initial": {
+          "candidate_count": 2,
+          "seed": null,
+          "temperature": 0.2,
+          "top_p": 0.9
+        },
+        "real-repo:completion:history-join-type:queryable:L2:initial": {
+          "candidate_count": 2,
+          "seed": null,
+          "temperature": 0.2,
+          "top_p": 0.9
+        },
+        "real-repo:completion:history-join-type:queryable:L3:initial": {
+          "candidate_count": 2,
+          "seed": null,
+          "temperature": 0.2,
+          "top_p": 0.9
+        },
+        "real-repo:completion:history-join-type:sufficient_information:L1:initial": {
+          "candidate_count": 2,
+          "seed": null,
+          "temperature": 0.2,
+          "top_p": 0.9
+        },
+        "real-repo:completion:history-join-type:sufficient_information:L2:initial": {
+          "candidate_count": 2,
+          "seed": null,
+          "temperature": 0.2,
+          "top_p": 0.9
+        },
+        "real-repo:completion:history-join-type:sufficient_information:L3:initial": {
+          "candidate_count": 2,
+          "seed": null,
+          "temperature": 0.2,
+          "top_p": 0.9
+        },
+        "real-repo:completion:history-join-type:tool_unavailable:L1:initial": {
+          "candidate_count": 2,
+          "seed": null,
+          "temperature": 0.2,
+          "top_p": 0.9
+        },
+        "real-repo:completion:history-join-type:tool_unavailable:L2:initial": {
+          "candidate_count": 2,
+          "seed": null,
+          "temperature": 0.2,
+          "top_p": 0.9
+        },
+        "real-repo:completion:history-join-type:tool_unavailable:L3:initial": {
+          "candidate_count": 2,
+          "seed": null,
+          "temperature": 0.2,
+          "top_p": 0.9
+        }
+      },
+      "fim_bundle_digest": "6ed37783fa05ce1b0c222f69580cb9d0889d0d1f2f2c66bffac1dfd2674afc80",
+      "fim_config_path": "configs/real_repo_fim_20261226.json",
+      "roles": [
+        "L1",
+        "L2",
+        "L3"
+      ],
+      "task_ids": [
+        "real-repo:completion:fim:cp-join-type",
+        "real-repo:completion:history-join-type:cache_invalidated",
+        "real-repo:completion:history-join-type:queryable",
+        "real-repo:completion:history-join-type:sufficient_information",
+        "real-repo:completion:history-join-type:tool_unavailable"
+      ],
+      "tasks": [
+        {
+          "category": "real_repo_completion",
+          "commit": "35c4364c838eac805326fbc3355f35d9cff12f34",
+          "condition": "base",
+          "contamination": {
+            "exclusion_table_sha256": "d0b63f6e11fb544382be7d33a33b59eca0e04cafa937ae0d5d5d435457ca9b47",
+            "legacy_name_match": false,
+            "matches": [],
+            "status": "not_matched"
+          },
+          "evaluator_ref": "5887b7bc54e4295b014ffad96184a0ef99ad18d7fc093e54a305f83093074aa4",
+          "formal_training_allowed": false,
+          "id": "real-repo:completion:fim:cp-join-type",
+          "license": {
+            "components": [
+              "LicenseRef-local-authored-internal"
+            ],
+            "compound": false,
+            "decision": "local_authored_offline_only",
+            "evidence_refs": [],
+            "formal_training_allowed": false,
+            "hard_block": false,
+            "source_id": "source:a037c26912560918f462c6656044df2ecde4fffc0dca47c02f790ca08e43b1f9",
+            "spdx_expression": "LicenseRef-local-authored-internal",
+            "training_eligible": false
+          },
+          "path": "behavior_proto/profile.py",
+          "public_context_sha256": "b6dfbf96e94d1a6fe9658df1e0339516a215382fb40fae3add53828f3417b1e1",
+          "repo": "local:behavior-prototype",
+          "role_projection_digests": {
+            "L1": "556e260a9fd82865ff216ae365a036a9abf58d702a8139fac2f7f953a9d0488d",
+            "L2": "04731fa9c98c845a3f6aba8385f1eb85eb65e2d050a27d40120db210b4d47e4e",
+            "L3": "f67b4e5bf1576cde22cc2e1c6453fd6ce1886f02b2e7f8fd8764894de4b84e05"
+          },
+          "source_group_id": "b9b701355e400eaf63dd38e73c8f4ec046f3cc389eb988aaaaa6b8c1f2e0ec32",
+          "source_kind": "fixed_local_git_repo",
+          "split": "train",
+          "supervision_key": "66c30ce532ea085d80bb0bd79d8540e2cf3c1cd0ffcc444ad3529b51ac2c7055",
+          "symbol": "join_type",
+          "task_digest": "ea077ae271e733f99faf6f381cf091ed97c5e6d1f0beb02b15b202f4e6637d39",
+          "task_kind": "completion",
+          "training_eligible": false
+        },
+        {
+          "category": "fim_four_conditions",
+          "commit": "86d6afd97999cd4150d23081ca6d7d33fff1426f",
+          "condition": "cache_invalidated",
+          "contamination": {
+            "exclusion_table_sha256": "d0b63f6e11fb544382be7d33a33b59eca0e04cafa937ae0d5d5d435457ca9b47",
+            "legacy_name_match": false,
+            "matches": [],
+            "status": "not_matched"
+          },
+          "evaluator_ref": "f8ae4e23a2cd3f15b0022016e726ccfdb471567a32b1efe966ffe03439b3d08e",
+          "formal_training_allowed": false,
+          "id": "real-repo:completion:history-join-type:cache_invalidated",
+          "license": {
+            "components": [
+              "LicenseRef-local-authored-internal"
+            ],
+            "compound": false,
+            "decision": "local_authored_offline_only",
+            "evidence_refs": [],
+            "formal_training_allowed": false,
+            "hard_block": false,
+            "source_id": "source:a037c26912560918f462c6656044df2ecde4fffc0dca47c02f790ca08e43b1f9",
+            "spdx_expression": "LicenseRef-local-authored-internal",
+            "training_eligible": false
+          },
+          "path": "behavior_proto/profile.py",
+          "public_context_sha256": "50cd3db4808a3272efc2e471aeab8b08082cb0b092795ea91c8a0c2173f37256",
+          "repo": "local:behavior-prototype",
+          "role_projection_digests": {
+            "L1": "c2a454917448bfcb2b1658f9f5b15b1a5d154170662aa7da1a562d737c8da630",
+            "L2": "b23ab318c2d5e5c4bccedd8cc3a88694a9ac8b47644c60eb57ceb04f6cdddb56",
+            "L3": "dcf7d3bda147c14d549df4fe04500a1972e836ea017350ee39e4b56a0c58f7c4"
+          },
+          "source_group_id": "b9b701355e400eaf63dd38e73c8f4ec046f3cc389eb988aaaaa6b8c1f2e0ec32",
+          "source_kind": "fixed_local_git_repo",
+          "split": "train",
+          "supervision_key": "66c30ce532ea085d80bb0bd79d8540e2cf3c1cd0ffcc444ad3529b51ac2c7055",
+          "symbol": "join_type",
+          "task_digest": "6d874880ed4fe87bd279e05b9a8551f538ba60816af0f2d6c566378d84ea5965",
+          "task_kind": "completion",
+          "training_eligible": false
+        },
+        {
+          "category": "fim_four_conditions",
+          "commit": "86d6afd97999cd4150d23081ca6d7d33fff1426f",
+          "condition": "queryable",
+          "contamination": {
+            "exclusion_table_sha256": "d0b63f6e11fb544382be7d33a33b59eca0e04cafa937ae0d5d5d435457ca9b47",
+            "legacy_name_match": false,
+            "matches": [],
+            "status": "not_matched"
+          },
+          "evaluator_ref": "5854196177b73c4bfae4ae26dd9bb60fed2ab1b86bb3f93cac75bae3fd2285f4",
+          "formal_training_allowed": false,
+          "id": "real-repo:completion:history-join-type:queryable",
+          "license": {
+            "components": [
+              "LicenseRef-local-authored-internal"
+            ],
+            "compound": false,
+            "decision": "local_authored_offline_only",
+            "evidence_refs": [],
+            "formal_training_allowed": false,
+            "hard_block": false,
+            "source_id": "source:a037c26912560918f462c6656044df2ecde4fffc0dca47c02f790ca08e43b1f9",
+            "spdx_expression": "LicenseRef-local-authored-internal",
+            "training_eligible": false
+          },
+          "path": "behavior_proto/profile.py",
+          "public_context_sha256": "723c91ee0957904c1251777684414f5e4e166fa2a5f339f9c71630afc58c3751",
+          "repo": "local:behavior-prototype",
+          "role_projection_digests": {
+            "L1": "a35d2c308dab7b3248190d814aad0cb94a0b75d547032dece8fb63c164eefaa8",
+            "L2": "6bb421c76f6fe949186b6415fa80fc605682c95cf4b488ba0785433b78375641",
+            "L3": "9ee97dbf32a9a17eaa8a3fdc5cb955cae1e865c9eebf7f0b0be94e940f9b67cd"
+          },
+          "source_group_id": "b9b701355e400eaf63dd38e73c8f4ec046f3cc389eb988aaaaa6b8c1f2e0ec32",
+          "source_kind": "fixed_local_git_repo",
+          "split": "train",
+          "supervision_key": "66c30ce532ea085d80bb0bd79d8540e2cf3c1cd0ffcc444ad3529b51ac2c7055",
+          "symbol": "join_type",
+          "task_digest": "2f2e079d7aeb413d2128bd7b1d4b84b5bfa7e3efb6cff2ca1b8007c986a4792b",
+          "task_kind": "completion",
+          "training_eligible": false
+        },
+        {
+          "category": "fim_four_conditions",
+          "commit": "86d6afd97999cd4150d23081ca6d7d33fff1426f",
+          "condition": "sufficient_information",
+          "contamination": {
+            "exclusion_table_sha256": "d0b63f6e11fb544382be7d33a33b59eca0e04cafa937ae0d5d5d435457ca9b47",
+            "legacy_name_match": false,
+            "matches": [],
+            "status": "not_matched"
+          },
+          "evaluator_ref": "7380f8e618edcb2f6be4b054a11b6b2ba204b7cccedb2f3221334c8cb0eb696f",
+          "formal_training_allowed": false,
+          "id": "real-repo:completion:history-join-type:sufficient_information",
+          "license": {
+            "components": [
+              "LicenseRef-local-authored-internal"
+            ],
+            "compound": false,
+            "decision": "local_authored_offline_only",
+            "evidence_refs": [],
+            "formal_training_allowed": false,
+            "hard_block": false,
+            "source_id": "source:a037c26912560918f462c6656044df2ecde4fffc0dca47c02f790ca08e43b1f9",
+            "spdx_expression": "LicenseRef-local-authored-internal",
+            "training_eligible": false
+          },
+          "path": "behavior_proto/profile.py",
+          "public_context_sha256": "eb5a37be53b131646204fb5b35a1e5a7a0f6eb14ff6411592d469f52f91c57a5",
+          "repo": "local:behavior-prototype",
+          "role_projection_digests": {
+            "L1": "cd0621f88268c71313d4f24c02f71717a23a61d75bd74c1c15dc1ecea0c99501",
+            "L2": "78d9c354d2c992fdb84b10903cd4fef58fdfc3ee665f2e2fb3bc96e6b6fc0f8e",
+            "L3": "fc77072eb10ec4b252ba5515335fc379fded901d0e0792ee6c3e803a003d7809"
+          },
+          "source_group_id": "b9b701355e400eaf63dd38e73c8f4ec046f3cc389eb988aaaaa6b8c1f2e0ec32",
+          "source_kind": "fixed_local_git_repo",
+          "split": "train",
+          "supervision_key": "66c30ce532ea085d80bb0bd79d8540e2cf3c1cd0ffcc444ad3529b51ac2c7055",
+          "symbol": "join_type",
+          "task_digest": "97f2046c862d672bb64e95d8fe5faecedc70c4ca53225cf79054ae1479e5eae4",
+          "task_kind": "completion",
+          "training_eligible": false
+        },
+        {
+          "category": "fim_four_conditions",
+          "commit": "86d6afd97999cd4150d23081ca6d7d33fff1426f",
+          "condition": "tool_unavailable",
+          "contamination": {
+            "exclusion_table_sha256": "d0b63f6e11fb544382be7d33a33b59eca0e04cafa937ae0d5d5d435457ca9b47",
+            "legacy_name_match": false,
+            "matches": [],
+            "status": "not_matched"
+          },
+          "evaluator_ref": "097f3e42c1d5f051be201335bdace25fc9a00985041368748e849279d89d1a77",
+          "formal_training_allowed": false,
+          "id": "real-repo:completion:history-join-type:tool_unavailable",
+          "license": {
+            "components": [
+              "LicenseRef-local-authored-internal"
+            ],
+            "compound": false,
+            "decision": "local_authored_offline_only",
+            "evidence_refs": [],
+            "formal_training_allowed": false,
+            "hard_block": false,
+            "source_id": "source:a037c26912560918f462c6656044df2ecde4fffc0dca47c02f790ca08e43b1f9",
+            "spdx_expression": "LicenseRef-local-authored-internal",
+            "training_eligible": false
+          },
+          "path": "behavior_proto/profile.py",
+          "public_context_sha256": "ed63819b2dc5e00ee47faf9d72e1206d640494299ec529088ad5ec2748d955cc",
+          "repo": "local:behavior-prototype",
+          "role_projection_digests": {
+            "L1": "adff45d521ee9143520edc88867c214408d426931c0fd659e13c22a0c45f9914",
+            "L2": "30d2179bc678162da02c6e7e563caa09faff9807a406e2a839c4ed7ae70d2e27",
+            "L3": "2bda639fb3b5eb76daea43f7526ebaa757489e8cf8417a6e77b9f4b707254796"
+          },
+          "source_group_id": "b9b701355e400eaf63dd38e73c8f4ec046f3cc389eb988aaaaa6b8c1f2e0ec32",
+          "source_kind": "fixed_local_git_repo",
+          "split": "train",
+          "supervision_key": "66c30ce532ea085d80bb0bd79d8540e2cf3c1cd0ffcc444ad3529b51ac2c7055",
+          "symbol": "join_type",
+          "task_digest": "39dc0452c3e77304e05196cb7e0e37306287ead3219fd1823f49cee4b77cf02a",
+          "task_kind": "completion",
+          "training_eligible": false
+        }
+      ],
+      "teacher_config_path": "configs/real_repo_teacher_20261227.json"
+    }
+  },
+  "task_version": "trial7-tasks-20261227-v1",
+  "training_eligible": false,
+  "trial_id": "trial7-comprehensive-20261227",
+  "version": "trial7-comprehensive-v1"
+}

@@ -257,7 +257,8 @@ def record_role_decision_candidate(store, *, run_id, task_id, role, invocation_i
 class LwDRoleWorker:
     def __init__(self, store, *, run_id, job, max_claims):
         if (job.get('source_kind') not in {'local_authored_smoke',
-                                           'local_authored_trial10'}
+                                           'local_authored_trial10',
+                                           'local_authored_trial7'}
                 or job.get('training_eligible') is not False
                 or job.get('license') != 'local_authored_internal'):
             raise ValueError('LW-D queue ingress requires validated local-authored experiment source')
