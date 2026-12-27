@@ -1,6 +1,7 @@
 """Quality filtering and lineage grouping for stable JSONL and optional Parquet."""
 import argparse
 import collections
+import copy
 import hashlib
 import json
 from pathlib import Path
@@ -130,8 +131,13 @@ def _record_view_markers(record):
 def export(records, destination, *, debug=False, current_versions, exclusions_verified=False,
            excluded_lineages=(), parquet=False, admission=None, lineage_index_output=None,
            source_index=None, view_index=None, view_manifest=None,
-           require_source_index=False):
+           require_source_index=False, layered_admission=None, offline_only=False,
+           metadata_by_record=None, offline_metadata=None):
     records = list(records)
+    if layered_admission is not None and (not offline_only or debug):
+        raise ValueError("layered_admission export is offline-only and cannot use debug bypass; formal export remains closed")
+    if offline_only and layered_admission is None:
+        raise ValueError("offline_only export requires layered_admission")
     for record in records:
         validate("task_record", record)
     mapping = groups(records)  # Build before filtering so alternate views remain in the same split.
@@ -175,11 +181,13 @@ def export(records, destination, *, debug=False, current_versions, exclusions_ve
                 reason = "cross_arm_same_group"
             elif trusted_index is None and (require_source_index or _record_view_markers(row)):
                 reason = "missing_source_index"
+            elif layered_admission is not None:
+                reason = layered_admission.reject_export_row(row)
         if reason is None and group in blocked_groups:
             reason = "evaluation_lineage"
         if reason is None and row["versions"] != current_versions:
             reason = "STALE"
-        if not debug and reason is None:
+        if not debug and reason is None and layered_admission is None:
             if row["mode"] != "real":
                 reason = "mock_or_fixture"
             elif (group in incomplete_groups if admission is not None else not exclusions_verified):
@@ -223,6 +231,8 @@ def export(records, destination, *, debug=False, current_versions, exclusions_ve
                     "terminal": row["terminal"], "label_scope": row["label_scope"],
                     "source_refs": row["source_refs"], "loss_mask": "completion_only_at_tokenization",
                     "student_logprob": None}
+        if isinstance(metadata_by_record, dict) and row["record_id"] in metadata_by_record:
+            metadata.update(copy.deepcopy(metadata_by_record[row["record_id"]]))
         if evidence is not None:
             metadata["runtime_evidence"] = evidence
         splits[split].append({"sample_id": row["record_id"], "task_type": row["task_type"],
@@ -249,12 +259,29 @@ def export(records, destination, *, debug=False, current_versions, exclusions_ve
             target = directory / (split + ".parquet")
             pq.write_table(pa.Table.from_pylist(rows, schema=arrow_schema), target)
             files[target.name] = hashlib.sha256(target.read_bytes()).hexdigest()
-    manifest = {"schema_version": "df-0.1", "mode": "debug" if debug else "training",
+    if offline_only:
+        offline_payload = copy.deepcopy(offline_metadata) if isinstance(offline_metadata, dict) else {}
+        offline_payload.update({
+            "schema_version": offline_payload.get("schema_version", "df-offline-layered-export-0.1"),
+            "formal_export": False,
+            "training_eligible": False,
+            "offline_only": True,
+            "rows": len(unique),
+            "manifest_mode": "debug",
+            "group_mapping": copy.deepcopy(group_splits),
+            "filters": dict(rejected),
+            "files": copy.deepcopy(files),
+        })
+        offline_path = directory / "offline_manifest.json"
+        offline_path.write_text(canonical(offline_payload) + "\n", encoding="utf-8")
+        files[offline_path.name] = hashlib.sha256(offline_path.read_bytes()).hexdigest()
+    manifest = {"schema_version": "df-0.1", "mode": "debug" if debug or offline_only else "training",
                 "rows": len(unique), "projects": len({p for row, _, _ in unique.values() for p in row["lineage"]}),
                 "trajectories": len({row["trajectory_id"] for row, _, _ in unique.values()}),
                 "group_mapping": group_splits, "filters": dict(rejected), "files": files,
                 "versions": [digest(current_versions)], "token_count": None,
-                "token_method": "NOT_RUN: training tokenizer not selected"}
+                "token_method": ("OFFLINE_ONLY: df-offline-byte-tokenizer-0.1; formal training tokenizer not selected"
+                                 if offline_only else "NOT_RUN: training tokenizer not selected")}
     validate("dataset_manifest", manifest)
     (directory / "manifest.json").write_text(canonical(manifest) + "\n")
     return manifest
