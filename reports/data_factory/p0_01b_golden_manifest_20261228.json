@@ -1,0 +1,643 @@
+{
+  "schema_version": "minari-p0-01b-golden-manifest-0.1",
+  "ticket": "P0-01b",
+  "date": "2026-12-28",
+  "baseline_head": "aed4d40cb0b395ccb1cea5e3ca11473b2e8c73a5",
+  "baseline_head_short": "aed4d40",
+  "purpose": "Self-contained golden baseline extracted from committed old evidence for deterministic offline replay; fixes semantics only, changes no code, config, tests or historical records.",
+  "constraints": {
+    "read_only": true,
+    "network_calls": 0,
+    "teacher_calls": 0,
+    "formal_export_allowed": false,
+    "training_eligible": false,
+    "runs_required": false,
+    "frozen_contracts_changed": false
+  },
+  "source_digests": {
+    "docs/MINARI_MULTILINGUAL_PROFILE_PRODUCTION_PROPOSAL.md": "e1adc6b023246a02f215955bd85076c53b15e5b6dafdfb76e2d39c3a527dc61b",
+    "reports/data_factory/P0_01A_EVIDENCE_INVENTORY_20261228.md": "03b54c405dc3d78085036615eb28d69dbf6c90b407eb846a2dd834cfa177599f",
+    "reports/data_factory/real_repo_fim_20261226/offline_bundle.json": "97c4d5132877519fb7a766474632064e0f2714ef551d180f446ccc77493d90f2",
+    "reports/data_factory/TRIAL7_MANIFEST_20261227.json": "d49e73752e61fc4d20542923b192557eb025c058f090f35caabc930ee30de228",
+    "reports/data_factory/TRIAL7_FIX_SUPPLEMENT_20261227.md": "5b634fdc29cc69d4d06d5634643bcb25a50e5b4c166324ec058846157a91c2d4",
+    "reports/data_factory/BIDIRECTIONAL_RECOVERY_ACCEPTANCE_20261225.md": "c20841007627200c1672921b31070c50f416dfbf3cc59bb89ef30ec7462598b1"
+  },
+  "anchors": {
+    "trial7_manifest_canonical_digest": "6a3dd0587cdfb0a0e1bdf7cabb15f6e7569d9ceadb213bf242a40c9ce9597d29",
+    "trial7_fim_bundle_file_sha256": "97c4d5132877519fb7a766474632064e0f2714ef551d180f446ccc77493d90f2",
+    "trial7_fim_bundle_canonical_digest": "6ed37783fa05ce1b0c222f69580cb9d0889d0d1f2f2c66bffac1dfd2674afc80",
+    "trial7_completion_bundle_digest": "728073762064f9b2e5d81be99953125b3b6c863c256cbac8982aed5b425aeb88",
+    "missing_parent_root_commit": "67ec78dcf6c54f9ab0fa133be7554676704e4126"
+  },
+  "fim_bundle_summary": {
+    "schema_version": "df-real-repo-fim-bundle-0.1",
+    "version": "df-real-repo-fim-0.1",
+    "formal_admission": "unchanged",
+    "training_eligible": false,
+    "network_calls": 0,
+    "teacher_calls": 0,
+    "store_written": false,
+    "counts": {
+      "sources_total": 12,
+      "sources_selected": 1,
+      "fim_samples": 3,
+      "history_pairs": 2,
+      "condition_variants": 4,
+      "groups": 2,
+      "skipped": 9
+    },
+    "required_commits": [
+      "35c4364c838eac805326fbc3355f35d9cff12f34",
+      "69be281de87e30b7323b537cf3c37edb4fdfd2e1",
+      "86d6afd97999cd4150d23081ca6d7d33fff1426f"
+    ]
+  },
+  "completion_rebuild_config": {
+    "chunk_chars": 4000,
+    "max_context_chunks": 48,
+    "primary_samples": {
+      "completion": "fim:cp-join-type",
+      "history": "fim:history-join-type",
+      "refactor": "fim:cp-join-type",
+      "continuation": "fim:a7bc4fd45182d84e975190453dbd72dd715d01d1ad52ef5d5dcb42d82001323e"
+    },
+    "task_notes": {
+      "fim:cp-join-type": {
+        "completion": "Complete the masked function body using the visible prefix, suffix, dependency context and docstring contract; return one bounded patch against the masked snapshot line.",
+        "refactor": "Refactor the visible implementation while preserving observable behavior, signature, docstring and existing dependencies; return one bounded replacement for the function body."
+      },
+      "fim:history-join-type": {
+        "completion": "Complete the masked function body at the current revision from the visible context and public contract; observe any cache-invalidation or tool-availability instructions in the condition payload.",
+        "repair": "Repair the function so it also joins iterator, iterable and generator member types using the existing element_type helper semantics, while preserving all existing join behavior."
+      },
+      "fim:a7bc4fd45182d84e975190453dbd72dd715d01d1ad52ef5d5dcb42d82001323e": {
+        "continuation": "Continue the file after the visible prefix by implementing the required helper declarations (finite_member, union_type, element_type, instantiate_type) with the stated signatures while preserving all existing definitions above the marker."
+      }
+    }
+  },
+  "eight_view_inventory": {
+    "source": "reports/data_factory/TRIAL7_FIX_SUPPLEMENT_20261227.md#8.1 (reproduced in reports/data_factory/P0_01A_EVIDENCE_INVENTORY_20261228.md#4.4)",
+    "total": 81,
+    "real_model_views": 74,
+    "original_fim_views": 7,
+    "counts": {
+      "INTERACTION": 2,
+      "GROUNDING": 18,
+      "REASONING": 14,
+      "IMPLEMENTATION-FIM": 23,
+      "REVERSE_TRANSLATION": 0,
+      "RECOVERY": 24,
+      "DELIVERY": 0,
+      "REVIEW-PREFERENCE": 0
+    },
+    "status": {
+      "INTERACTION": "READY",
+      "GROUNDING": "READY",
+      "REASONING": "READY",
+      "IMPLEMENTATION-FIM": "READY",
+      "REVERSE_TRANSLATION": "NOT_RUN",
+      "RECOVERY": "READY",
+      "DELIVERY": "NOT_RUN",
+      "REVIEW-PREFERENCE": "NOT_RUN"
+    },
+    "not_run_reasons": {
+      "REVERSE_TRANSLATION": "no_reverse_translation_source (无生产逆向来源)",
+      "DELIVERY": "runtime_delivery_excluded_not_model_generated (确定性 Runtime delivery 非模型生成)",
+      "REVIEW-PREFERENCE": "no_verified_preference_source (无双方独立 PASS 的偏好样本)"
+    },
+    "training_eligible": false
+  },
+  "samples": [
+    {
+      "id": "golden:fim:cp-join-type",
+      "type": "trial7_fim_fixed_source",
+      "provenance": {
+        "source_path": "reports/data_factory/real_repo_fim_20261226/offline_bundle.json",
+        "source_digest": "97c4d5132877519fb7a766474632064e0f2714ef551d180f446ccc77493d90f2",
+        "report_refs": [
+          "reports/data_factory/P0_01A_EVIDENCE_INVENTORY_20261228.md#3",
+          "reports/data_factory/REAL_REPO_FIM_PIPELINE_20261226.md",
+          "reports/data_factory/TRIAL7_FIX_SUPPLEMENT_20261227.md#8.1"
+        ],
+        "locator": "fim_samples[sample_id=fim:cp-join-type]",
+        "commit": "35c4364c838eac805326fbc3355f35d9cff12f34",
+        "code_refs": [
+          "data_factory/real_repo_fim.py::verify_fim_sample",
+          "data_factory/real_repo_fim.py::derive_offline_bundle"
+        ]
+      },
+      "minimal_fields": {
+        "sample_id": "fim:cp-join-type",
+        "source_kind": "function_body",
+        "commit": "35c4364c838eac805326fbc3355f35d9cff12f34",
+        "path": "behavior_proto/profile.py",
+        "symbol": "join_type",
+        "target_sha256": "250ff32c83172b14125cb8fa4755d1d47cf2c955143e88ffb538585c64ff2d65",
+        "history": null
+      },
+      "expected": {
+        "verdict": "CONSISTENT",
+        "consistent": true,
+        "reasons": [],
+        "history_parent_direct": null
+      },
+      "training_eligible": false
+    },
+    {
+      "id": "golden:fim:history-join-type",
+      "type": "trial7_fim_fixed_source",
+      "provenance": {
+        "source_path": "reports/data_factory/real_repo_fim_20261226/offline_bundle.json",
+        "source_digest": "97c4d5132877519fb7a766474632064e0f2714ef551d180f446ccc77493d90f2",
+        "report_refs": [
+          "reports/data_factory/P0_01A_EVIDENCE_INVENTORY_20261228.md#3",
+          "reports/data_factory/REAL_REPO_FIM_PIPELINE_20261226.md"
+        ],
+        "locator": "fim_samples[sample_id=fim:history-join-type]",
+        "commit": "86d6afd97999cd4150d23081ca6d7d33fff1426f",
+        "parent_commit": "69be281de87e30b7323b537cf3c37edb4fdfd2e1",
+        "code_refs": [
+          "data_factory/real_repo_fim.py::verify_fim_sample",
+          "data_factory/real_repo_fim.py::_direct_parent"
+        ]
+      },
+      "minimal_fields": {
+        "sample_id": "fim:history-join-type",
+        "source_kind": "function_body",
+        "commit": "86d6afd97999cd4150d23081ca6d7d33fff1426f",
+        "path": "behavior_proto/profile.py",
+        "symbol": "join_type",
+        "target_sha256": "250ff32c83172b14125cb8fa4755d1d47cf2c955143e88ffb538585c64ff2d65",
+        "history": {
+          "status": "paired",
+          "parent_commit": "69be281de87e30b7323b537cf3c37edb4fdfd2e1",
+          "child_commit": "86d6afd97999cd4150d23081ca6d7d33fff1426f",
+          "scope": "function_body",
+          "pair_sha256": "9a29f8a980b079dfcccfe5de6f9a20e3d49fbdb9b60c8f9dc985d843b5f010fb"
+        }
+      },
+      "expected": {
+        "verdict": "CONSISTENT",
+        "consistent": true,
+        "reasons": [],
+        "history_parent_direct": true
+      },
+      "training_eligible": false
+    },
+    {
+      "id": "golden:fim:code-region:a7bc4fd4",
+      "type": "trial7_fim_fixed_source",
+      "provenance": {
+        "source_path": "reports/data_factory/real_repo_fim_20261226/offline_bundle.json",
+        "source_digest": "97c4d5132877519fb7a766474632064e0f2714ef551d180f446ccc77493d90f2",
+        "report_refs": [
+          "reports/data_factory/P0_01A_EVIDENCE_INVENTORY_20261228.md#3",
+          "reports/data_factory/REAL_REPO_FIM_PIPELINE_20261226.md"
+        ],
+        "locator": "fim_samples[sample_id=fim:a7bc4fd45182d84e975190453dbd72dd715d01d1ad52ef5d5dcb42d82001323e]",
+        "commit": "86d6afd97999cd4150d23081ca6d7d33fff1426f",
+        "parent_commit": "69be281de87e30b7323b537cf3c37edb4fdfd2e1",
+        "code_refs": [
+          "data_factory/real_repo_fim.py::verify_fim_sample",
+          "data_factory/real_repo_fim.py::_direct_parent"
+        ]
+      },
+      "minimal_fields": {
+        "sample_id": "fim:a7bc4fd45182d84e975190453dbd72dd715d01d1ad52ef5d5dcb42d82001323e",
+        "source_kind": "code_region",
+        "commit": "86d6afd97999cd4150d23081ca6d7d33fff1426f",
+        "path": "behavior_proto/profile.py",
+        "symbol": null,
+        "target_sha256": "235680fb9604b807b4dc63ca7d740437d85c96fe8286db181b152b10e66171a6",
+        "history": {
+          "status": "paired",
+          "parent_commit": "69be281de87e30b7323b537cf3c37edb4fdfd2e1",
+          "child_commit": "86d6afd97999cd4150d23081ca6d7d33fff1426f",
+          "scope": "code_region",
+          "pair_sha256": "9cf944a1f79f93417228989f95f0fc9dd5a4d7b539bea94992e1511c262852f0"
+        }
+      },
+      "expected": {
+        "verdict": "CONSISTENT",
+        "consistent": true,
+        "reasons": [],
+        "history_parent_direct": true
+      },
+      "training_eligible": false
+    },
+    {
+      "id": "golden:fim-history-pair:function_body",
+      "type": "trial7_fim_history_pair",
+      "provenance": {
+        "source_path": "reports/data_factory/real_repo_fim_20261226/offline_bundle.json",
+        "source_digest": "97c4d5132877519fb7a766474632064e0f2714ef551d180f446ccc77493d90f2",
+        "report_refs": [
+          "reports/data_factory/P0_01A_EVIDENCE_INVENTORY_20261228.md#3",
+          "reports/data_factory/REAL_REPO_FIM_PIPELINE_20261226.md"
+        ],
+        "locator": "history_pairs[scope=function_body]",
+        "commits": [
+          "69be281de87e30b7323b537cf3c37edb4fdfd2e1",
+          "86d6afd97999cd4150d23081ca6d7d33fff1426f"
+        ],
+        "code_refs": [
+          "data_factory/real_repo_fim.py::_direct_parent",
+          "data_factory/real_repo_fim.py::_history_pair"
+        ]
+      },
+      "minimal_fields": {
+        "scope": "function_body",
+        "status": "paired",
+        "parent_commit": "69be281de87e30b7323b537cf3c37edb4fdfd2e1",
+        "child_commit": "86d6afd97999cd4150d23081ca6d7d33fff1426f",
+        "path": "behavior_proto/profile.py",
+        "symbol": "join_type",
+        "direct_parent": true,
+        "actual_modification": true,
+        "old_region_sha256": "9a6e58460bec099a691e900b55f79e20baecd1674fdcf6673455690598b0bac7",
+        "new_region_sha256": "250ff32c83172b14125cb8fa4755d1d47cf2c955143e88ffb538585c64ff2d65",
+        "diff_hunk_sha256": "54c262e15b0c02320368a342faf25c41af2e40a83b7587c3f51e5d413ea141ef",
+        "pair_sha256": "9a29f8a980b079dfcccfe5de6f9a20e3d49fbdb9b60c8f9dc985d843b5f010fb"
+      },
+      "expected": {
+        "verdict": "PAIRED",
+        "status": "paired",
+        "direct_parent": true,
+        "actual_modification": true,
+        "pair_digest_ok": true
+      },
+      "training_eligible": false
+    },
+    {
+      "id": "golden:fim-history-pair:code_region",
+      "type": "trial7_fim_history_pair",
+      "provenance": {
+        "source_path": "reports/data_factory/real_repo_fim_20261226/offline_bundle.json",
+        "source_digest": "97c4d5132877519fb7a766474632064e0f2714ef551d180f446ccc77493d90f2",
+        "report_refs": [
+          "reports/data_factory/P0_01A_EVIDENCE_INVENTORY_20261228.md#3",
+          "reports/data_factory/REAL_REPO_FIM_PIPELINE_20261226.md"
+        ],
+        "locator": "history_pairs[scope=code_region]",
+        "commits": [
+          "69be281de87e30b7323b537cf3c37edb4fdfd2e1",
+          "86d6afd97999cd4150d23081ca6d7d33fff1426f"
+        ],
+        "code_refs": [
+          "data_factory/real_repo_fim.py::_direct_parent",
+          "data_factory/real_repo_fim.py::_history_pair"
+        ]
+      },
+      "minimal_fields": {
+        "scope": "code_region",
+        "status": "paired",
+        "parent_commit": "69be281de87e30b7323b537cf3c37edb4fdfd2e1",
+        "child_commit": "86d6afd97999cd4150d23081ca6d7d33fff1426f",
+        "path": "behavior_proto/profile.py",
+        "symbol": null,
+        "direct_parent": true,
+        "actual_modification": true,
+        "old_region_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "new_region_sha256": "235680fb9604b807b4dc63ca7d740437d85c96fe8286db181b152b10e66171a6",
+        "diff_hunk_sha256": "f888b68a61e3833fb0be15162828ff4e070955543b8e849c67f28d3f201ac814",
+        "pair_sha256": "9cf944a1f79f93417228989f95f0fc9dd5a4d7b539bea94992e1511c262852f0"
+      },
+      "expected": {
+        "verdict": "PAIRED",
+        "status": "paired",
+        "direct_parent": true,
+        "actual_modification": true,
+        "pair_digest_ok": true
+      },
+      "training_eligible": false
+    },
+    {
+      "id": "golden:completion:exact",
+      "type": "completion_exact",
+      "provenance": {
+        "source_path": "reports/data_factory/TRIAL7_MANIFEST_20261227.json",
+        "source_digest": "d49e73752e61fc4d20542923b192557eb025c058f090f35caabc930ee30de228",
+        "bundle_path": "reports/data_factory/real_repo_fim_20261226/offline_bundle.json",
+        "bundle_digest": "97c4d5132877519fb7a766474632064e0f2714ef551d180f446ccc77493d90f2",
+        "report_refs": [
+          "reports/data_factory/TRIAL7_FIX_SUPPLEMENT_20261227.md#4.1",
+          "reports/data_factory/TRIAL7_MANIFEST_PREP_20261227.md"
+        ],
+        "locator": "task_families.real_repo.tasks[id=real-repo:completion:fim:cp-join-type]",
+        "commit": "35c4364c838eac805326fbc3355f35d9cff12f34",
+        "code_refs": [
+          "data_factory/real_repo_teacher.py::verify_candidate",
+          "data_factory/real_repo_teacher.py::_CompletionReconstructionRunner",
+          "data_factory/real_repo_teacher.py::build_tasks_from_bundle"
+        ]
+      },
+      "minimal_fields": {
+        "task_id": "real-repo:completion:fim:cp-join-type",
+        "task_kind": "completion",
+        "condition": "base",
+        "path": "behavior_proto/profile.py",
+        "symbol": "join_type",
+        "commit": "35c4364c838eac805326fbc3355f35d9cff12f34",
+        "task_digest": "ea077ae271e733f99faf6f381cf091ed97c5e6d1f0beb02b15b202f4e6637d39",
+        "base_hash": "94d236c5f1717be4678861ee32937f17cf644ee21f7592fa60ed5a8afa993358",
+        "region": {
+          "start_line": 210,
+          "end_line": 210
+        },
+        "masked_line": "    raise NotImplementedError('DF_FIM_MASK cp-join-type')",
+        "expected_source_sha256": "3deb8edf2b0060d11315f6eb5e90195d0b17ec72aaa2fdbf09fd4b3c669f3824",
+        "candidate": {
+          "kind": "exact_expected_replacement",
+          "source": "oracle.expected_replacement_text",
+          "expected_replacement_sha256": "9ce42e3374de2f03df63b21cc3f1efd30337ea2555f252dd7aa19f2527b71739"
+        }
+      },
+      "expected": {
+        "verdict": "PASS",
+        "status": "PASS",
+        "executed": true,
+        "honest_unknown": false,
+        "negative_sample": null,
+        "checks": {
+          "syntax_parse": "PASS",
+          "exact_source_reconstruction": "PASS",
+          "functional_correctness": "UNKNOWN"
+        }
+      },
+      "training_eligible": false
+    },
+    {
+      "id": "golden:completion:nonexact",
+      "type": "completion_nonexact",
+      "provenance": {
+        "source_path": "reports/data_factory/TRIAL7_MANIFEST_20261227.json",
+        "source_digest": "d49e73752e61fc4d20542923b192557eb025c058f090f35caabc930ee30de228",
+        "bundle_path": "reports/data_factory/real_repo_fim_20261226/offline_bundle.json",
+        "bundle_digest": "97c4d5132877519fb7a766474632064e0f2714ef551d180f446ccc77493d90f2",
+        "report_refs": [
+          "reports/data_factory/TRIAL7_FIX_SUPPLEMENT_20261227.md#4.1",
+          "reports/data_factory/TRIAL7_FIX_SUPPLEMENT_20261227.md#4.2"
+        ],
+        "locator": "task_families.real_repo.tasks[id=real-repo:completion:history-join-type:sufficient_information]",
+        "commit": "86d6afd97999cd4150d23081ca6d7d33fff1426f",
+        "code_refs": [
+          "data_factory/real_repo_teacher.py::verify_candidate",
+          "data_factory/real_repo_teacher.py::_CompletionReconstructionRunner",
+          "data_factory/real_repo_teacher.py::build_tasks_from_bundle"
+        ],
+        "note": "Raw live Trial7 candidate bytes live in untracked reports/data_factory/runs/ and were not read; this self-contained sample reconstructs the old non-exact class from the committed fixed source with a minimal parseable alternative replacement."
+      },
+      "minimal_fields": {
+        "task_id": "real-repo:completion:history-join-type:sufficient_information",
+        "task_kind": "completion",
+        "condition": "sufficient_information",
+        "path": "behavior_proto/profile.py",
+        "symbol": "join_type",
+        "commit": "86d6afd97999cd4150d23081ca6d7d33fff1426f",
+        "task_digest": "97f2046c862d672bb64e95d8fe5faecedc70c4ca53225cf79054ae1479e5eae4",
+        "base_hash": "dcac9577ab4755912cc3670cf4af8c866934d7355ccc101d0af858da648c07bc",
+        "region": {
+          "start_line": 210,
+          "end_line": 210
+        },
+        "masked_line": "    raise NotImplementedError('DF_FIM_MASK history-join-type')",
+        "expected_source_sha256": "3deb8edf2b0060d11315f6eb5e90195d0b17ec72aaa2fdbf09fd4b3c669f3824",
+        "candidate": {
+          "kind": "l3_local_edit_patch",
+          "mode": "patch",
+          "start_line": 210,
+          "end_line": 210,
+          "original": "    raise NotImplementedError('DF_FIM_MASK history-join-type')",
+          "replacement_text": "    return UNKNOWN\n",
+          "replacement_sha256": "ab60ba3027e21f71677b361b387588aef93377cea59ddc27aa6d70ea27f63702"
+        }
+      },
+      "expected": {
+        "verdict": "UNKNOWN",
+        "status": "UNKNOWN",
+        "executed": false,
+        "honest_unknown": true,
+        "negative_sample": false,
+        "checks": {
+          "syntax_parse": "PASS",
+          "exact_source_reconstruction": "UNKNOWN",
+          "functional_correctness": "UNKNOWN"
+        }
+      },
+      "training_eligible": false
+    },
+    {
+      "id": "golden:l2:goal-ref-root",
+      "type": "l2_wrong_reference",
+      "provenance": {
+        "source_path": "reports/data_factory/TRIAL7_MANIFEST_20261227.json",
+        "source_digest": "d49e73752e61fc4d20542923b192557eb025c058f090f35caabc930ee30de228",
+        "report_refs": [
+          "reports/data_factory/TRIAL7_FIX_SUPPLEMENT_20261227.md#5",
+          "reports/data_factory/TRIAL7_FIX_SUPPLEMENT_20261227.md#A3",
+          "reports/data_factory/P0_01A_EVIDENCE_INVENTORY_20261228.md#4.4"
+        ],
+        "locator": "task_families.independent_roles.tasks[id=lw-t7:role-l2-primitive-plan]",
+        "code_refs": [
+          "data_factory/l2_behavior_plan.py::validate_behavior_plan",
+          "data_factory/layered_harness.py::validate_role_output",
+          "data_factory/layered_harness.py::_trajectory_error",
+          "data_factory/trial7_manifest.py::verify_role_task"
+        ]
+      },
+      "minimal_fields": {
+        "task_id": "lw-t7:role-l2-primitive-plan",
+        "role": "L2",
+        "view": "legacy",
+        "task_digest": "cc5290bd53bf116b31a65fb0127f05dce8ec5c7bb58fc533107f1b30cac1ac9a",
+        "projection_digest": "837db33e0f5a3d84bd5b7a5c6a7eec692cd10d5704bf2b6a014f4b0ec60c6418",
+        "base_value": "reference_output",
+        "override": {
+          "goal_ref": "root"
+        }
+      },
+      "expected": {
+        "verdict": "SCHEMA_ERROR",
+        "category": "SCHEMA_ERROR",
+        "error_code": "BEHAVIOR_PLAN_GOAL_REF",
+        "field": "$.goal_ref",
+        "actual": "root",
+        "verify_role_task_status": "FAIL"
+      },
+      "training_eligible": false
+    },
+    {
+      "id": "golden:recovery:request",
+      "type": "recovery_upward_request",
+      "provenance": {
+        "source_path": "reports/data_factory/BIDIRECTIONAL_RECOVERY_ACCEPTANCE_20261225.md",
+        "source_digest": "c20841007627200c1672921b31070c50f416dfbf3cc59bb89ef30ec7462598b1",
+        "report_refs": [
+          "reports/data_factory/BIDIRECTIONAL_RECOVERY_ACCEPTANCE_20261225.md#阶段-2-五类真实任务",
+          "data_factory/bidirectional_experiment.py::_task_1_repo_cache_interface",
+          "data_factory/bidirectional_recovery.py::request"
+        ],
+        "locator": "stage2 task 1: bred:repo_cache_interface (entry-02, cache hit)",
+        "reported_store_refs": {
+          "request_id": "d6c0a474c005526e96ad08f983ff82a5f79d4f09afc0054b55c7a006121c240d",
+          "evidence_ref": "ad1ebf6047ef4429796f50981c56876f2bade607a66715f9448b24d4a4d7c5d8",
+          "resume_message_ref": "1ac9a4fbc8188f64334247cda5b5de8e2eb0c5b22832f5b3af887c43cc3a8f0c",
+          "delivery_ref": "51b088e6cdb05636d61815924be3f3e1038a2f8c21203e3d00ba105416f9d1d0"
+        },
+        "note": "Reported refs are provenance only from the committed report; raw Store artifacts are untracked under reports/data_factory/runs/ and were not read. Replay reproduces the judgment class with deterministic minimal records through the real recovery code."
+      },
+      "minimal_fields": {
+        "run_id": "p0-01b-recovery",
+        "task_id": "bred:repo_cache_interface",
+        "node_id": "repo-cache-interface",
+        "role": "L3",
+        "category": "REPOSITORY_FACT",
+        "gap_kind": "l3_need_context",
+        "cache_key": "binding_counts_interface",
+        "revision": "rev-binding-counts-1",
+        "missing": "binding_counts 接口契约（返回字段与验收规则）",
+        "why": "初始投影未包含接口契约，无法确定返回键与验收规则",
+        "expected_evidence": "已验证仓库接口缓存",
+        "blocked": "binding_counts 实现",
+        "recovery_source": "cache",
+        "evidence_contract": {
+          "path": "data_factory/runtime_metrics.py",
+          "function": "binding_counts",
+          "signature": "binding_counts(records)",
+          "return_keys": [
+            "binding_attempt_steps",
+            "accepted_binding_events",
+            "unique_target_primitive_bindings"
+          ],
+          "rules": [
+            "count every row whose action.action equals BIND as a binding attempt",
+            "accepted iff feedback.gate equals PASS and feedback.effective_bindings is truthy",
+            "unique_target_primitive_bindings counts unique (action.target, action.params.primitive) pairs only among accepted BIND events"
+          ],
+          "source": "repo:data_factory/runtime_metrics.py",
+          "revision": "rev-binding-counts-1",
+          "training_eligible": false
+        }
+      },
+      "expected": {
+        "verdict": "RECOVERABLE",
+        "status": "RECOVERABLE",
+        "source": "cache",
+        "request_step": "REQUEST",
+        "evidence_step": "EVIDENCE_ACCEPTED",
+        "verification": "VERIFIED"
+      },
+      "training_eligible": false
+    },
+    {
+      "id": "golden:recovery:feedback",
+      "type": "recovery_feedback_resume",
+      "provenance": {
+        "source_path": "reports/data_factory/BIDIRECTIONAL_RECOVERY_ACCEPTANCE_20261225.md",
+        "source_digest": "c20841007627200c1672921b31070c50f416dfbf3cc59bb89ef30ec7462598b1",
+        "report_refs": [
+          "reports/data_factory/BIDIRECTIONAL_RECOVERY_ACCEPTANCE_20261225.md#阶段-2-五类真实任务",
+          "data_factory/bidirectional_recovery.py::resume",
+          "data_factory/bidirectional_recovery.py::record_delivery",
+          "data_factory/bidirectional_recovery.py::inspect_delivery_lineage"
+        ],
+        "locator": "stage2 task 1: bred:repo_cache_interface (resume -> delivery -> lineage)",
+        "code_refs": [
+          "data_factory/layered_harness.py::LayeredRuntime.request_information",
+          "data_factory/layered_harness.py::LayeredRuntime.resume_information",
+          "data_factory/layered_harness.py::LayeredRuntime.record_information_delivery",
+          "data_factory/layered_harness.py::LayeredRuntime.inspect_information_lineage"
+        ]
+      },
+      "minimal_fields": {
+        "request_entry": "golden:recovery:request",
+        "task_id": "bred:repo_cache_interface",
+        "node_id": "repo-cache-interface",
+        "role": "L3",
+        "resumed_candidate": {
+          "kind": "l3_local_edit",
+          "target": "repo-cache-interface",
+          "path": "data_factory/runtime_metrics.py",
+          "mode": "patch",
+          "start_line": 2,
+          "end_line": 2,
+          "original": "    return value",
+          "replacement": "    return {\"binding_attempt_steps\": 0, \"accepted_binding_events\": 0, \"unique_target_primitive_bindings\": 0}",
+          "base_hash": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
+        },
+        "delivery": {
+          "kind": "l0_final_delivery",
+          "target": "repo-cache-interface",
+          "status": "DELIVERED",
+          "summary": "Verified recovery",
+          "result": "binding_counts contract recovered",
+          "limitations": []
+        },
+        "required_steps": [
+          "REQUEST",
+          "CACHE_LOOKUP",
+          "EVIDENCE_ACCEPTED",
+          "RESUME",
+          "RESUME_RESULT",
+          "DELIVERY"
+        ],
+        "expected_trajectories": {
+          "original": "original",
+          "recovery": "compensation"
+        }
+      },
+      "expected": {
+        "verdict": "PASS",
+        "status": "PASS",
+        "verification_status": "PASS",
+        "delivery_verification": "PASS",
+        "lineage_complete": true,
+        "missing": []
+      },
+      "training_eligible": false
+    },
+    {
+      "id": "golden:preflight:missing-parent-commit",
+      "type": "missing_parent_preflight",
+      "provenance": {
+        "source_path": "configs/real_repo_fim_20261226.json",
+        "report_refs": [
+          "reports/data_factory/P0_01A_EVIDENCE_INVENTORY_20261228.md#4.1",
+          "docs/MINARI_MULTILINGUAL_PROFILE_PRODUCTION_PROPOSAL.md#9.1"
+        ],
+        "locator": "repo root commit with no first parent + injected history_function probe",
+        "code_refs": [
+          "data_factory/real_repo_fim.py::_direct_parent",
+          "data_factory/real_repo_fim.py::history_function_sample",
+          "data_factory/real_repo_fim.py::derive_offline_bundle"
+        ]
+      },
+      "minimal_fields": {
+        "child_commit": "67ec78dcf6c54f9ab0fa133be7554676704e4126",
+        "parent_commit": "ffffffffffffffffffffffffffffffffffffffff",
+        "path": "behavior_proto/profile.py",
+        "symbol": "join_type",
+        "source_config": "configs/real_repo_fim_20261226.json",
+        "probe_target": {
+          "id": "missing-parent-probe",
+          "kind": "history_function",
+          "source_repo": "local:behavior-prototype",
+          "parent_commit": "ffffffffffffffffffffffffffffffffffffffff",
+          "child_commit": "67ec78dcf6c54f9ab0fa133be7554676704e4126",
+          "path": "behavior_proto/profile.py",
+          "symbol": "join_type",
+          "marker": "DF_FIM_MASK missing-parent-probe"
+        }
+      },
+      "expected": {
+        "verdict": "REJECTED",
+        "error_code": "missing_parent_commit",
+        "skipped_reason": "missing_parent_commit",
+        "silent_root_fallback": false,
+        "auto_filled_parent": false,
+        "accepted_sample_count": 3
+      },
+      "training_eligible": false
+    }
+  ]
+}
