@@ -275,3 +275,18 @@ Codex 在已批准工程范围内可自主连续开发/测试/诊断/修复，�
 - [x] D 检索与冷启动（依赖 C 投影接口；core_v1 已实现、定向 52/52，集成边界 BLOCKED 部分交付：layered_harness.py 封闭投影 Schema 不含 D 新字段、l2_ndt_experiment.py 冻结投影未选 core_v1，接线在 E 集成时完成）
 - [x] E 交接与验证（依赖 C；lw_handoff_01 落地、D 两项接线缺口关闭，定向双模 OK，全量 1245 双模仅沙箱 socket 6 项、守夜沙箱外复跑 8/8 双模解除，PASS）
 - [x] F 轨迹和导出（依赖 A-E，生产前启用；定向双模 173 OK、全量 1268 双模仅沙箱 socket 6 项、守夜沙箱外复跑 31/31 双模解除，PASS）
+
+## 多语言 Profile 生产前定型（2026-12-28 提案，docs/MINARI_MULTILINGUAL_PROFILE_PRODUCTION_PROPOSAL.md）
+验收口径：每单定向测试；全部完成后 Muse 脚本串行跑一遍全量双模（常模→-O）。
+- [ ] P0-01a 旧证据库存清单与分桶（只读）— qwen
+- [ ] P0-01b 金样抽取与回放基线 — ds
+- [ ] P0-02a Registry 骨架+Selection 绑定 — sol medium
+- [ ] P0-02b Python 适配器接 Registry+逐行绑定 — ds
+- [ ] P0-02c 四组拒绝测试 — qwen
+- [ ] P0-03a receipt 结构+证据分域 — ds
+- [ ] P0-03b 正式策略入口 — ds
+- [ ] P0-04a L0 工具边界+L1 引用回填审计 — ds
+- [ ] P0-04b L2 类型方向/状态/权限检查 — sol medium
+- [ ] P0-05a PY1-6 验收集落地 — qwen
+- [ ] P0-05b Python completion/repair 首链接入 — ds
+- [ ] P0-06 发布前演练 — ds
