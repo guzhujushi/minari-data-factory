@@ -50,7 +50,10 @@ CAPABILITIES = ("types", "scope")
 TS_MAJOR = 5
 NODE_MAJOR = 22
 MAX_SAFE_INTEGER = 9007199254740991
+DEFAULT_MAX_RULES_BYTES = 1024 * 1024
+DEFAULT_MAX_SOURCE_BYTES = 1024 * 1024
 _SNAPSHOT_FIELDS = ("repo", "commit", "blobs", "build_targets")
+_TS_SOURCE_SUFFIXES = {".ts", ".tsx", ".mts", ".cts"}
 _ID = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,47}\Z")
 _BARE_HASH = re.compile(r"(?:sha256:)?[0-9a-f]{64}\Z", re.I)
 _VERSION = re.compile(r"v?(\d+)\.(\d+)\.(\d+)")
@@ -86,6 +89,12 @@ def _reject(code, message, **details):
     raise ProfileRegistryError(code, message, details)
 
 
+def _positive_byte_limit(value, field):
+    if type(value) is not int or value <= 0:
+        _reject("INVALID_FIELD", "byte limit must be a positive integer", field=field)
+    return value
+
+
 def _canonical_bytes(data):
     return json.dumps(
         data, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
@@ -107,10 +116,23 @@ def _reject_nonfinite(token):
             field="typescript_rules", token=token)
 
 
-def _read_rules_file(path):
+def _read_rules_file(path, *, max_bytes=DEFAULT_MAX_RULES_BYTES):
+    _positive_byte_limit(max_bytes, "max_rules_bytes")
     if not isinstance(path, (str, Path)):
         _reject("INVALID_FIELD", "rules_path must be a path or string", field="rules_path")
     path = Path(path)
+    try:
+        size = path.stat().st_size
+    except FileNotFoundError:
+        _reject("MISSING_FIELD", "typescript rules file is missing",
+                location="typescript_rules", missing=["rules_path"])
+    except (OSError, ValueError) as exc:
+        _reject("INVALID_FIELD", "typescript rules file could not be read",
+                field="typescript_rules", error=type(exc).__name__)
+    if size > max_bytes:
+        _reject("INVALID_FIELD", "typescript rules file exceeds size limit",
+                field="typescript_rules", reason="INPUT_TOO_LARGE",
+                max_bytes=max_bytes, actual_bytes=size)
     try:
         raw = path.read_bytes()
     except FileNotFoundError:
@@ -119,6 +141,10 @@ def _read_rules_file(path):
     except (OSError, ValueError) as exc:
         _reject("INVALID_FIELD", "typescript rules file could not be read",
                 field="typescript_rules", error=type(exc).__name__)
+    if len(raw) > max_bytes:
+        _reject("INVALID_FIELD", "typescript rules file exceeds size limit",
+                field="typescript_rules", reason="INPUT_TOO_LARGE",
+                max_bytes=max_bytes, actual_bytes=len(raw))
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError:
@@ -136,25 +162,36 @@ def _read_rules_file(path):
     return data, hashlib.sha256(raw).hexdigest()
 
 
-def _rules_and_digest(rules=None, rules_path=None):
+def _rules_and_digest(rules=None, rules_path=None, *,
+                      max_bytes=DEFAULT_MAX_RULES_BYTES):
+    _positive_byte_limit(max_bytes, "max_rules_bytes")
     if rules is not None and rules_path is not None:
         _reject("INVALID_FIELD", "pass either rules or rules_path, not both",
                 field="typescript_rules")
     if rules_path is not None:
-        return _read_rules_file(rules_path)
+        return _read_rules_file(rules_path, max_bytes=max_bytes)
     data = copy.deepcopy(DEFAULT_RULES) if rules is None else rules
     if not isinstance(data, Mapping):
         _reject("INVALID_FIELD", "typescript rules must be a mapping",
                 field="typescript_rules")
     try:
         raw = _canonical_bytes(data)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RecursionError):
         _reject("INVALID_FIELD", "typescript rules are not canonically serializable",
                 field="typescript_rules")
-    return copy.deepcopy(dict(data)), hashlib.sha256(raw).hexdigest()
+    if len(raw) > max_bytes:
+        _reject("INVALID_FIELD", "typescript rules exceed size limit",
+                field="typescript_rules", reason="INPUT_TOO_LARGE",
+                max_bytes=max_bytes, actual_bytes=len(raw))
+    try:
+        detached = copy.deepcopy(dict(data))
+    except RecursionError:
+        _reject("INVALID_FIELD", "typescript rules are too deeply nested",
+                field="typescript_rules")
+    return detached, hashlib.sha256(raw).hexdigest()
 
 
-def _rules_identity(data):
+def _rules_identity(data, *, language=LANGUAGE, language_version=LANGUAGE_VERSION):
     missing = [field for field in ("id", "revision")
                if field not in data or data[field] is None or data[field] == ""]
     if missing:
@@ -169,12 +206,21 @@ def _rules_identity(data):
     if type(revision) is not int or revision <= 0:
         _reject("INVALID_REVISION", "typescript rules revision must be a positive integer",
                 field="typescript_rules.revision")
+    if "language" in data and data["language"] != language:
+        _reject("PROFILE_MISMATCH", "typescript rules language differs from profile",
+                field="language", registered=language, repository=data["language"])
+    if "language_version" in data and data["language_version"] != language_version:
+        _reject("PROFILE_MISMATCH",
+                "typescript rules language_version differs from profile",
+                field="language_version", registered=language_version,
+                repository=data["language_version"])
     return profile_id, revision
 
 
-def load_typescript_rules(rules_path=None, *, rules=None):
+def load_typescript_rules(rules_path=None, *, rules=None,
+                          max_bytes=DEFAULT_MAX_RULES_BYTES):
     """Read and validate TypeScript rules without executing repository code."""
-    data, _ = _rules_and_digest(rules=rules, rules_path=rules_path)
+    data, _ = _rules_and_digest(rules=rules, rules_path=rules_path, max_bytes=max_bytes)
     _rules_identity(data)
     return data
 
@@ -194,7 +240,8 @@ def _valid_capabilities(capabilities):
 
 def typescript_profile_description(*, rules_path=None, rules=None, language=LANGUAGE,
                                    language_version=LANGUAGE_VERSION,
-                                   capabilities=CAPABILITIES):
+                                   capabilities=CAPABILITIES,
+                                   max_rules_bytes=DEFAULT_MAX_RULES_BYTES):
     """Build the TypeScript ProfileDescription from explicit rules.
 
     ``profile_id`` and ``revision`` come from the rules payload (missing values
@@ -202,13 +249,22 @@ def typescript_profile_description(*, rules_path=None, rules=None, language=LANG
     raw rules file bytes, or of the canonical JSON bytes for built-in/mapping
     rules.
     """
-    data, rules_digest = _rules_and_digest(rules=rules, rules_path=rules_path)
-    profile_id, revision = _rules_identity(data)
+    data, rules_digest = _rules_and_digest(
+        rules=rules, rules_path=rules_path, max_bytes=max_rules_bytes)
     for field, value in (("language", language),
                          ("language_version", language_version)):
         if not isinstance(value, str) or not value.strip() or value != value.strip():
             _reject("INVALID_FIELD", "expected nonempty, unpadded text",
                     field="profile." + field)
+    if language != LANGUAGE:
+        _reject("LANGUAGE_CONFLICT", "typescript profile description must be TypeScript",
+                requested_language=language, registered=LANGUAGE)
+    if language_version != LANGUAGE_VERSION:
+        _reject("PROFILE_MISMATCH", "typescript profile requires the locked language version",
+                field="profile.language_version", expected=LANGUAGE_VERSION,
+                actual=language_version)
+    profile_id, revision = _rules_identity(
+        data, language=language, language_version=language_version)
     caps = _valid_capabilities(capabilities)
     return ProfileDescription(
         profile_id=profile_id,
@@ -223,7 +279,8 @@ def typescript_profile_description(*, rules_path=None, rules=None, language=LANG
 
 def register_typescript_profile(registry, *, rules_path=None, rules=None,
                                 language=LANGUAGE, language_version=LANGUAGE_VERSION,
-                                capabilities=CAPABILITIES):
+                                capabilities=CAPABILITIES,
+                                max_rules_bytes=DEFAULT_MAX_RULES_BYTES):
     """Explicitly register the TypeScript ProfileDescription in ``registry``."""
     if not isinstance(registry, Registry):
         _reject("INVALID_FIELD", "expected a Profile Registry", field="registry")
@@ -233,6 +290,7 @@ def register_typescript_profile(registry, *, rules_path=None, rules=None,
         language=language,
         language_version=language_version,
         capabilities=capabilities,
+        max_rules_bytes=max_rules_bytes,
     )
     registry.register(description)
     return description
@@ -343,8 +401,9 @@ def validate_typescript_type_table(types, *, language=LANGUAGE, profile_id=None)
 
 def resolve_typescript_type(ref, types, *, language=LANGUAGE, profile_id=None):
     """Resolve one ref strictly from the explicit TypeScript table."""
-    if not isinstance(ref, str) or not ref:
-        _reject("INVALID_FIELD", "type ref must be nonempty text", field="type_ref")
+    if not isinstance(ref, str) or not _ID.fullmatch(ref):
+        _reject("INVALID_FIELD", "type ref must be a short inert identifier",
+                field="type_ref")
     table = validate_typescript_type_table(types, language=language, profile_id=profile_id)
     if ref not in table:
         _reject("TYPE_UNMAPPED",
@@ -419,7 +478,7 @@ def check_tsconfig_evidence(evidence):
         _reject("MISSING_FIELD", "required evidence field missing",
                 location="tsconfig", missing=["jsx"])
     jsx = evidence["jsx"]
-    if jsx not in (False, None, "none"):
+    if not (jsx is False or jsx is None or jsx == "none"):
         _reject("TS_CONFIG_UNSUPPORTED", "first batch accepts no-JSX .ts only",
                 field="tsconfig.jsx", actual=jsx)
     module = _need(evidence, "module", "tsconfig")
@@ -627,7 +686,7 @@ def check_readonly_alias_evidence(evidence):
                 or assertion.get("kind") in {"as", "non_null_assertion", "readonly_cast"}):
             _reject("TS_ASSERTION_MASK", "type assertion must not mask alias facts",
                     field="alias.type_assertion")
-    elif assertion not in (False, None):
+    elif assertion is not False and assertion is not None:
         _reject("TS_ASSERTION_MASK", "type assertion must not replace effect evidence",
                 field="alias.type_assertion", actual=assertion)
     effect = _need(evidence, "effect_test", "alias")
@@ -733,6 +792,9 @@ def check_no_any_or_assertion_masking(evidence):
         if not isinstance(item, Mapping):
             _reject("INVALID_FIELD", "assertion record must be a mapping",
                     field=f"typing.assertions[{index}]")
+        if "masks_key_fact" in item and type(item["masks_key_fact"]) is not bool:
+            _reject("INVALID_FIELD", "masks_key_fact must be boolean",
+                    field=f"typing.assertions[{index}].masks_key_fact")
         if item.get("masks_key_fact") is True:
             _reject("TS_ASSERTION_MASK", "type assertion masks a key fact",
                     field=f"typing.assertions[{index}]", site=item.get("site"))
@@ -760,6 +822,9 @@ def check_module_run_evidence(evidence, toolchain=None):
         return {"status": "UNKNOWN", "reason": "INFRA_FAILURE",
                 "detail": "missing Node is T, not a business failure",
                 "training_eligible": False}
+    if "node_missing" in evidence and type(evidence["node_missing"]) is not bool:
+        _reject("INVALID_FIELD", "node_missing must be boolean",
+                field="module.node_missing")
     mode = _need(evidence, "module_mode", "module")
     if (not isinstance(mode, str) or not mode.strip()
             or mode.lower() in {"unknown", "none", "auto"}):
@@ -770,14 +835,17 @@ def check_module_run_evidence(evidence, toolchain=None):
         _reject("INVALID_FIELD", "path_aliases must be a mapping",
                 field="module.path_aliases")
     for alias, target in aliases.items():
-        if (not isinstance(target, str) or not target.strip()
+        if not isinstance(alias, str) or not alias.strip() or "\x00" in alias:
+            _reject("INVALID_FIELD", "path alias key must be nonempty text",
+                    field="module.path_aliases", alias=alias)
+        if (not isinstance(target, str) or not target.strip() or "\x00" in target
                 or target.lower() in {"unknown", "unresolved"}):
             _reject("UNRESOLVED_PATH_ALIAS", "path alias does not resolve",
                     alias=alias, target=target)
     configured = _need(evidence, "configured_target", "module")
     runtime = _need(evidence, "runtime_target", "module")
     for field, value in (("configured_target", configured), ("runtime_target", runtime)):
-        if not isinstance(value, str) or not value.strip():
+        if not isinstance(value, str) or not value.strip() or "\x00" in value:
             _reject("INVALID_FIELD", "target must be a nonempty path",
                     field="module." + field, actual=value)
     if configured != runtime:
@@ -789,6 +857,9 @@ def check_module_run_evidence(evidence, toolchain=None):
             or any(not isinstance(part, str) or not part for part in command)):
         _reject("MISSING_FIELD", "explicit runtime command required",
                 location="module", missing=["run_command"])
+    if any("\x00" in part for part in command):
+        _reject("INVALID_FIELD", "runtime command must not contain NUL bytes",
+                field="module.run_command")
     return {"status": "PASS", "module_mode": mode, "configured_target": configured,
             "runtime_target": runtime, "run_command": list(command),
             "training_eligible": False}
@@ -846,6 +917,9 @@ def _run_process(argv, *, cwd=None, timeout=10, runner=None, env=None):
             return {"returncode": None, "reason": "TOOLCHAIN_MISSING"}
         except subprocess.TimeoutExpired:
             return {"returncode": None, "reason": "TIMEOUT"}
+        except ValueError as exc:
+            return {"returncode": None, "reason": "INVALID_COMMAND",
+                    "error": type(exc).__name__}
         except OSError as exc:
             return {"returncode": None, "reason": "TOOLCHAIN_PROBE_FAILED",
                     "error": type(exc).__name__}
@@ -857,12 +931,16 @@ def _run_process(argv, *, cwd=None, timeout=10, runner=None, env=None):
     try:
         completed = subprocess.run(
             list(argv), cwd=cwd, capture_output=True, text=True,
-            timeout=timeout, check=False, shell=False, env=env,
+            encoding="utf-8", errors="replace", timeout=timeout,
+            check=False, shell=False, env=env,
         )
     except FileNotFoundError:
         return {"returncode": None, "reason": "TOOLCHAIN_MISSING"}
     except subprocess.TimeoutExpired:
         return {"returncode": None, "reason": "TIMEOUT"}
+    except ValueError as exc:
+        return {"returncode": None, "reason": "INVALID_COMMAND",
+                "error": type(exc).__name__}
     except OSError as exc:
         return {"returncode": None, "reason": "TOOLCHAIN_PROBE_FAILED",
                 "error": type(exc).__name__}
@@ -1009,6 +1087,8 @@ def _probe_tool_candidates(name, candidates, arg, major, expected, *,
 
 def probe_typescript_toolchain(*, node_path=None, tsc_path=None, runner=None, timeout=10):
     """Probe node/tsc via explicit paths, PATH and nvm; degrade to UNKNOWN."""
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0:
+        _reject("INVALID_FIELD", "timeout must be positive", field="timeout")
     node_candidates = _tool_candidates(
         "node", node_path, preferred_dirs=_bin_dir_hint(tsc_path))
     node_tool = _probe_tool_candidates(
@@ -1052,8 +1132,69 @@ def _step_result(run):
             "stdout": run.get("stdout", ""), "stderr": run.get("stderr", "")}
 
 
+def _project_input_problem(root, config, out, max_bytes):
+    """Return an explicit UNKNOWN reason for oversized/non-UTF-8 project inputs."""
+    def inspect(path):
+        try:
+            size = path.stat().st_size
+        except OSError as exc:
+            return {"reason": "INPUT_UNREADABLE", "path": str(path),
+                    "error": type(exc).__name__}
+        if size > max_bytes:
+            return {"reason": "INPUT_TOO_LARGE", "path": str(path),
+                    "max_bytes": max_bytes, "actual_bytes": size}
+        try:
+            raw = path.read_bytes()
+        except OSError as exc:
+            return {"reason": "INPUT_UNREADABLE", "path": str(path),
+                    "error": type(exc).__name__}
+        if len(raw) > max_bytes:
+            return {"reason": "INPUT_TOO_LARGE", "path": str(path),
+                    "max_bytes": max_bytes, "actual_bytes": len(raw)}
+        try:
+            raw.decode("utf-8")
+        except UnicodeDecodeError:
+            return {"reason": "INPUT_ENCODING_INVALID", "path": str(path)}
+        return None
+
+    problem = inspect(config)
+    if problem is not None:
+        return problem
+    try:
+        candidates = sorted(root.rglob("*"))
+    except OSError as exc:
+        return {"reason": "INPUT_UNREADABLE", "path": str(root),
+                "error": type(exc).__name__}
+    for path in candidates:
+        if not path.is_file() or path.suffix not in _TS_SOURCE_SUFFIXES:
+            continue
+        if out in path.parents:
+            continue
+        try:
+            relative = path.relative_to(root)
+        except ValueError:
+            continue
+        if any(part in {"node_modules", ".git"} for part in relative.parts):
+            continue
+        problem = inspect(path)
+        if problem is not None:
+            return problem
+    return None
+
+
+def _probe_tool_ok(tool, major):
+    if not isinstance(tool, Mapping) or tool.get("status") != "OK":
+        return False
+    binary = tool.get("binary")
+    if not isinstance(binary, str) or not binary:
+        return False
+    parsed = _parse_version(tool.get("version"))
+    return parsed is not None and parsed[0] == major
+
+
 def run_typescript_validation(*, project_root, tsconfig_path, test_command, out_dir,
-                              runner=None, probe=None, timeout=120):
+                              runner=None, probe=None, timeout=120,
+                              max_source_bytes=DEFAULT_MAX_SOURCE_BYTES):
     """Run tsc --noEmit, tsc emit to out_dir, then a locked test command.
 
     If the toolchain is missing or version-mismatched, or any step hits an
@@ -1063,12 +1204,18 @@ def run_typescript_validation(*, project_root, tsconfig_path, test_command, out_
     signal; case selection and independent assertions stay with the trusted
     driver (proposal §6.3).
     """
+    _positive_byte_limit(max_source_bytes, "max_source_bytes")
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0:
+        _reject("INVALID_FIELD", "timeout must be positive", field="timeout")
     for field, value in (("project_root", project_root), ("tsconfig_path", tsconfig_path),
                          ("out_dir", out_dir)):
-        if not isinstance(value, (str, Path)) or not str(value).strip():
-            _reject("INVALID_FIELD", "path must be nonempty", field=field)
+        if (not isinstance(value, (str, Path)) or not str(value).strip()
+                or "\x00" in str(value)):
+            _reject("INVALID_FIELD", "path must be nonempty without NUL bytes",
+                    field=field)
     if (not isinstance(test_command, (list, tuple)) or not test_command
-            or any(not isinstance(part, str) or not part for part in test_command)):
+            or any(not isinstance(part, str) or not part or "\x00" in part
+                   for part in test_command)):
         _reject("INVALID_FIELD", "test_command must be an explicit list of arguments",
                 field="test_command")
     root = Path(project_root).resolve()
@@ -1104,10 +1251,10 @@ def run_typescript_validation(*, project_root, tsconfig_path, test_command, out_
         return result
     tools = probe.get("tools") if isinstance(probe.get("tools"), Mapping) else {}
     ts_tool = tools.get("typescript") if isinstance(tools.get("typescript"), Mapping) else {}
-    tsc_bin = ts_tool.get("binary")
     node_tool = tools.get("node") if isinstance(tools.get("node"), Mapping) else {}
-    node_bin = node_tool.get("binary")
-    if not isinstance(tsc_bin, str) or not tsc_bin:
+    if (probe.get("degraded") is True
+            or not _probe_tool_ok(ts_tool, TS_MAJOR)
+            or not _probe_tool_ok(node_tool, NODE_MAJOR)):
         result.update({
             "status": "UNKNOWN", "reason": "TOOLCHAIN_UNAVAILABLE",
             "compile": {"status": "UNKNOWN", "reason": "TOOLCHAIN_UNAVAILABLE"},
@@ -1115,12 +1262,16 @@ def run_typescript_validation(*, project_root, tsconfig_path, test_command, out_
             "test": {"status": "UNKNOWN", "reason": "TOOLCHAIN_UNAVAILABLE"},
         })
         return result
-    if not isinstance(node_bin, str) or not node_bin:
+    tsc_bin = ts_tool["binary"]
+    node_bin = node_tool["binary"]
+    problem = _project_input_problem(root, config, out, max_source_bytes)
+    if problem is not None:
+        reason = problem["reason"]
         result.update({
-            "status": "UNKNOWN", "reason": "TOOLCHAIN_UNAVAILABLE",
-            "compile": {"status": "UNKNOWN", "reason": "TOOLCHAIN_UNAVAILABLE"},
-            "emit": {"status": "UNKNOWN", "reason": "TOOLCHAIN_UNAVAILABLE"},
-            "test": {"status": "UNKNOWN", "reason": "TOOLCHAIN_UNAVAILABLE"},
+            "status": "UNKNOWN", "reason": reason, "input": problem,
+            "compile": {"status": "UNKNOWN", "reason": reason},
+            "emit": {"status": "UNKNOWN", "reason": reason},
+            "test": {"status": "UNKNOWN", "reason": reason},
         })
         return result
     try:
@@ -1211,7 +1362,8 @@ def validate_typescript_batch(rows, selections):
 
 
 __all__ = [
-    "ADAPTER_ID", "BINDING_FIELD", "CAPABILITIES", "DEFAULT_RULES", "DEFAULT_RULES_PATH",
+    "ADAPTER_ID", "BINDING_FIELD", "CAPABILITIES", "DEFAULT_MAX_RULES_BYTES",
+    "DEFAULT_MAX_SOURCE_BYTES", "DEFAULT_RULES", "DEFAULT_RULES_PATH",
     "LANGUAGE", "LANGUAGE_VERSION", "MAX_SAFE_INTEGER", "NODE_MAJOR", "REPO_ROOT",
     "TS_MAJOR", "bind_typescript_row", "build_typescript_snapshot",
     "check_discriminated_union_evidence", "check_module_run_evidence",
