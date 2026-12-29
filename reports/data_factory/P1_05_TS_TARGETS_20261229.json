@@ -1,0 +1,995 @@
+{
+  "schema_version": "p1-05-ts-targets-v1",
+  "task": "P1-05d",
+  "language": "TypeScript",
+  "generated_at": "2026-12-29",
+  "report_path": "reports/data_factory/P1_05_TS_SAMPLING_20261229.md",
+  "approved_sources_path": "docs/REAL_REPO_APPROVED_SOURCES.md",
+  "approved_sources": [
+    {
+      "repo": "colinhacks/zod",
+      "license": "MIT"
+    },
+    {
+      "repo": "typeorm/typeorm",
+      "license": "MIT"
+    }
+  ],
+  "unapproved_source_substitutions": [],
+  "red_lines": {
+    "training_eligible": false,
+    "production_permissions": "disabled",
+    "formal_export": "disabled",
+    "freeze_status": "unchanged",
+    "teacher_api_called": false,
+    "env_or_secrets_read": false,
+    "existing_code_tests_todo_modified": false,
+    "git_add_commit_push": false
+  },
+  "clone_attempts": [
+    {
+      "repo": "colinhacks/zod",
+      "url": "https://github.com/colinhacks/zod.git",
+      "destination": "/tmp/p1_05_ts_sampling_20261229/zod",
+      "depth": 1,
+      "command": "git clone --depth 1 https://github.com/colinhacks/zod.git /tmp/p1_05_ts_sampling_20261229/zod",
+      "status": "failed",
+      "error": "fatal: unable to access 'https://github.com/colinhacks/zod.git/': Could not resolve host: github.com",
+      "note": "网络权限升级请求也未获放行；未改用未批准源；目标目录未生成。"
+    },
+    {
+      "repo": "typeorm/typeorm",
+      "url": "https://github.com/typeorm/typeorm.git",
+      "destination": "/tmp/p1_05_ts_sampling_20261229/typeorm",
+      "depth": 1,
+      "command": "git clone --depth 1 https://github.com/typeorm/typeorm.git /tmp/p1_05_ts_sampling_20261229/typeorm",
+      "status": "failed",
+      "error": "fatal: unable to access 'https://github.com/typeorm/typeorm.git/': Could not resolve host: github.com",
+      "note": "网络权限升级请求也未获放行；未改用未批准源；目标目录未生成。"
+    }
+  ],
+  "environment": {
+    "node": "v20.20.2",
+    "npm": "10.8.2",
+    "corepack": "0.34.6",
+    "nub": "not found",
+    "pnpm": "not found",
+    "corepack_pnpm_version": {
+      "status": "failed",
+      "exit_code": 1,
+      "error": "Error when performing the request to https://registry.npmjs.org/pnpm/latest; getaddrinfo EAI_AGAIN registry.npmjs.org"
+    },
+    "local_tools_used": {
+      "vitest": {
+        "version": "5.0.5",
+        "path": "/home/guzhujushi/freellmapi/client/node_modules/vitest"
+      },
+      "typescript": {
+        "version": "6.0.3",
+        "path": "/home/guzhujushi/freellmapi/node_modules/typescript"
+      },
+      "chai": {
+        "version": "6.3.0",
+        "path": "/home/guzhujushi/freellmapi/client/node_modules/chai"
+      },
+      "dayjs": {
+        "version": "1.11.23",
+        "path": "/home/guzhujushi/jaide-mcp-bridge/node_modules/dayjs"
+      }
+    },
+    "network": "github.com 与 registry.npmjs.org 在沙箱内 DNS 失败；升级网络请求未放行。"
+  },
+  "repositories": [
+    {
+      "repo": "colinhacks/zod",
+      "license": "MIT",
+      "default_branch": "main",
+      "head_commit": "43ef1883df72bf73116cd49c5f9e5be057a6ced1",
+      "head_commit_date": "2026-12-23T20:06:38Z",
+      "head_commit_message": "feat(v4): add z.serialize() and z.deserialize() (#6828)",
+      "package_version": "4.6.7",
+      "package_manager": "nub@0.11.6",
+      "nvmrc": "24",
+      "build_command": "nub run -r --filter zod --filter @zod/mini build",
+      "test_command": "nub exec --node vitest run",
+      "clone_status": "failed_no_clone",
+      "source_inspection": "GitHub 连接器只读检查 main 文件；另有本机 npm 缓存官方 zod@4.6.7 包源码用于本地定向 Vitest 测试。不是 main HEAD 的完整 clone。",
+      "official_build_test_status": "not_runnable",
+      "official_build_test_reason": "环境 Node v20.20.2 与仓库 .nvmrc=24 不一致；本机无 nub；在官方 4.6.7 包目录执行 npm run build / npm test 均退出 127：sh: 1: nub: not found。",
+      "targeted_test_status": "passed",
+      "targeted_test_summary": "Vitest 5.0.5 在 zod@4.6.7 快照上：6 个目标相关测试文件 117/117 通过；按 6 个目标筛选 32/32 通过。",
+      "version_drift_note": "zod@4.6.7 NPM 快照不是 main HEAD 的完整 checkout；core/regexes.ts、core/checks.ts 等快照 blob 与 main blob 不同。main 目标符号与测试标题经 GitHub 只读接口核对；datetime.test.ts/bigint.test.ts/email-regex.test.ts 与 main blob 相同。完整 main HEAD 构建/全量测试未运行。",
+      "targeted_test_config_note": "临时 vitest.local.config.ts 仅设置 resolve.conditions=[@zod/source,default]、watch:false、isolate:true、typecheck.enabled:false；未复制官方 fail-on-console/typecheck/setup，因此 117/32 只证明运行期行为，不证明官方类型检查/CI 配置。"
+    },
+    {
+      "repo": "typeorm/typeorm",
+      "license": "MIT",
+      "default_branch": "master",
+      "head_commit": "908d33f52c3d0f214fad71bb3e0f32da2401a20b",
+      "head_commit_date": "2026-12-28T07:48:08Z",
+      "head_commit_message": "fix(mssql): load views from databases with a case-sensitive collation (#13235)",
+      "package_version": "1.1.4",
+      "package_manager": "pnpm@12.22.0",
+      "node_engines": "^20.19.0 || ^22.13.0 || >=24.11.0",
+      "node_compatible": true,
+      "build_command": "pnpm --filter typeorm run compile",
+      "test_command": "pnpm --filter typeorm run test",
+      "clone_status": "failed_no_clone",
+      "source_inspection": "GitHub 连接器只读检查 master 文件；6 个源文件与 2 个上游单测文件在 /tmp 中通过 git hash-object 对上 GitHub blob SHA；另加本地定向 harness。",
+      "official_build_test_status": "not_runnable",
+      "official_build_test_reason": "本机无 pnpm；corepack pnpm --version 因 registry.npmjs.org DNS EAI_AGAIN 失败；Mocha、sinon、@sqltools/formatter、ansis、sql-highlight 等依赖缺失且离线无法安装。",
+      "targeted_test_status": "passed",
+      "targeted_test_summary": "Vitest 5.0.5 + Chai 6.3.0 + dayjs 1.11.23，TZ=UTC：3 文件、24/24 测试通过（6 项上游测试原文 + 18 项定向 harness）。",
+      "not_run_upstream_files": [
+        {
+          "path": "packages/typeorm/test/unit/util/date-utils.test.ts",
+          "reason": "从 ../../../src 导入整包入口，离线子集没有完整 TypeORM 源码树与依赖。"
+        },
+        {
+          "path": "packages/typeorm/test/unit/util/string-utils.test.ts",
+          "reason": "StringUtils -> PlatformTools 需要 @sqltools/formatter、ansis、sql-highlight，本机未安装。"
+        }
+      ],
+      "targeted_test_config_note": "临时 vitest.local.config.mts 仅启用 globals 并关闭 typecheck；24/24 是本地定向复验，不是 TypeORM 官方 .mocharc.json/Mocha 运行。"
+    }
+  ],
+  "targets": [
+    {
+      "id": "TS-ZOD-01",
+      "repo": "colinhacks/zod",
+      "commit": "43ef1883df72bf73116cd49c5f9e5be057a6ced1",
+      "group": "string/format",
+      "name": "nanoidOfLength / z.nanoid",
+      "source_locations": [
+        {
+          "path": "packages/zod/src/v4/core/regexes.ts",
+          "symbol": "nanoidOfLength(length)",
+          "quote": "return new RegExp(`^[a-zA-Z0-9_-]{${length}}$`);"
+        },
+        {
+          "path": "packages/zod/src/v4/core/schemas.ts",
+          "symbol": "$ZodNanoID",
+          "quote": "if (def.length !== undefined && (!Number.isInteger(def.length) || def.length < 1)) throw new Error(`Invalid nanoid length: ${def.length}`);"
+        }
+      ],
+      "paths_normal": [
+        {
+          "input": "z.nanoid({ length: 64 }).parse('ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_')",
+          "expected": "返回长度 64 的原字符串；nanoidOfLength(64) 匹配 64 个 [a-zA-Z0-9_-]"
+        }
+      ],
+      "paths_boundary": [
+        {
+          "input": "z.nanoid().safeParse('lfNZluvAxMkf7Q8C5H-QS') / z.string().nanoid({ length: 10 }).safeParse('IRFa-VaY2b')",
+          "expected": "默认长度 21 与自定义长度 10 的精确边界成功；长度不符失败"
+        }
+      ],
+      "paths_error": [
+        {
+          "input": "z.nanoid({ length: 0 }) / { length: -1 } / { length: 1.5 }",
+          "expected": "抛出 Invalid nanoid length: <value>"
+        }
+      ],
+      "test_evidence": {
+        "path": "packages/zod/src/v4/classic/tests/string.test.ts",
+        "tests": [
+          "nanoid",
+          "bad nanoid",
+          "nanoid custom length",
+          "nanoid rejects a length that is not a positive integer"
+        ],
+        "executed_environment": "zod@4.6.7 npm 快照 + Vitest 5.0.5（main HEAD 的测试标题已只读核对存在）",
+        "executed_result": "按 nanoid 过滤 4 passed"
+      },
+      "path_types": [
+        "normal",
+        "boundary",
+        "error"
+      ],
+      "training_eligible": false
+    },
+    {
+      "id": "TS-ZOD-02",
+      "repo": "colinhacks/zod",
+      "commit": "43ef1883df72bf73116cd49c5f9e5be057a6ced1",
+      "group": "length/unicode",
+      "name": "$ZodCheckMinLength / codePointLength",
+      "source_locations": [
+        {
+          "path": "packages/zod/src/v4/core/checks.ts",
+          "symbol": "$ZodCheckMinLength",
+          "quote": "if (length >= def.minimum) return;"
+        },
+        {
+          "path": "packages/zod/src/v4/core/checks.ts",
+          "symbol": "$ZodCheckMinLength",
+          "quote": "const length = typeof input === \"string\" && units >= def.minimum && units < def.minimum * 2 ? util.codePointLength(input) : units;"
+        },
+        {
+          "path": "packages/zod/src/v4/core/util.ts",
+          "symbol": "codePointLength(str)",
+          "quote": "export function codePointLength(str: string): number {",
+          "quotes": [
+            "export function codePointLength(str: string): number {",
+            "if ((str.charCodeAt(i) & 0xfc00) === 0xd800 && (str.charCodeAt(i + 1) & 0xfc00) === 0xdc00) {"
+          ]
+        }
+      ],
+      "paths_normal": [
+        {
+          "input": "z.string().min(5).parse('abcdef')",
+          "expected": "返回 'abcdef'"
+        }
+      ],
+      "paths_boundary": [
+        {
+          "input": "'😀'.repeat(5) (5 code points / 10 UTF-16 units) vs repeat(4); z.string().min(0).parse(''); z.string().length(1).safeParse('\\uD83D')",
+          "expected": "5 个 emoji 满足 min(5)/max(5)/length(5)；4 个不满足 min(5)；空串满足 min(0)；孤立代理项计 1"
+        }
+      ],
+      "paths_error": [
+        {
+          "input": "z.string().min(5).parse('abcd'); z.string().max(0).parse('a')",
+          "expected": "抛出长度校验错误"
+        }
+      ],
+      "test_evidence": {
+        "path": "packages/zod/src/v4/classic/tests/string.test.ts",
+        "tests": [
+          "boundary cases with zero length",
+          "length checks count Unicode code points, not UTF-16 code units"
+        ],
+        "executed_environment": "zod@4.6.7 npm 快照 + Vitest 5.0.5",
+        "executed_result": "按这两个标题过滤 2 passed；整个 string.test.ts 在 117 项全量过滤中通过"
+      },
+      "path_types": [
+        "normal",
+        "boundary",
+        "error"
+      ],
+      "training_eligible": false
+    },
+    {
+      "id": "TS-ZOD-03",
+      "repo": "colinhacks/zod",
+      "commit": "43ef1883df72bf73116cd49c5f9e5be057a6ced1",
+      "group": "number/check",
+      "name": "$ZodCheckMultipleOf / floatSafeRemainder",
+      "source_locations": [
+        {
+          "path": "packages/zod/src/v4/core/checks.ts",
+          "symbol": "$ZodCheckMultipleOf",
+          "quote": "if (typeof payload.value !== typeof def.value) throw new Error(\"Cannot mix number and bigint in multiple_of check.\");"
+        },
+        {
+          "path": "packages/zod/src/v4/core/checks.ts",
+          "symbol": "$ZodCheckMultipleOf",
+          "quote": "util.floatSafeRemainder(payload.value, def.value as number) === 0"
+        },
+        {
+          "path": "packages/zod/src/v4/core/util.ts",
+          "symbol": "floatSafeRemainder(val, step)",
+          "quote": "export function floatSafeRemainder(val: number, step: number): number {",
+          "quotes": [
+            "export function floatSafeRemainder(val: number, step: number): number {",
+            "const roundedRatio = Math.round(ratio);",
+            "if (Math.abs(ratio - roundedRatio) < tolerance) return 0;"
+          ]
+        }
+      ],
+      "paths_normal": [
+        {
+          "input": "z.number().multipleOf(5).parse(15); z.number().multipleOf(0.07).safeParse(2.03)",
+          "expected": "15 返回 15；2.03 接受为 exact decimal multiple"
+        }
+      ],
+      "paths_boundary": [
+        {
+          "input": "z.number().multipleOf(1e-7).safeParse(0/1e-7/2e-7/3e-7 vs 2.5e-7/1.5e-7); z.number().multipleOf(0).safeParse(10/0)",
+          "expected": "整倍数接受，非整倍数拒绝；零除数对 10 和 0 均失败"
+        }
+      ],
+      "paths_error": [
+        {
+          "input": "z.number().multipleOf(5).parse(7.5); z.bigint().multipleOf(0n).safeParse(1n)",
+          "expected": "7.5 抛出 not_multiple_of；0n 安全返回失败而非抛 RangeError；混合 number/bigint 的源码分支抛错（本次未单独执行该混合分支）"
+        }
+      ],
+      "test_evidence": {
+        "path": "packages/zod/src/v4/classic/tests/number.test.ts",
+        "tests": [
+          "multipleOf",
+          ".multipleOf() accepts exact decimal multiples",
+          ".multipleOf() with positive divisor",
+          ".multipleOf() with negative divisor",
+          ".multipleOf() with scientific notation (multi-digit exponents)",
+          ".multipleOf() with small floats / scientific notation (#5792)"
+        ],
+        "additional_path": "packages/zod/src/v4/classic/tests/bigint.test.ts::multipleOf(0n) does not throw from safeParse",
+        "executed_environment": "zod@4.6.7 npm 快照 + Vitest 5.0.5",
+        "executed_result": "number.test.ts 按 multipleOf 过滤 6 passed；bigint.test.ts 6 项包含在 117 项全文件通过结果中"
+      },
+      "path_types": [
+        "normal",
+        "boundary",
+        "error"
+      ],
+      "training_eligible": false
+    },
+    {
+      "id": "TS-ZOD-04",
+      "repo": "colinhacks/zod",
+      "commit": "43ef1883df72bf73116cd49c5f9e5be057a6ced1",
+      "group": "datetime/format",
+      "name": "datetime(args)",
+      "source_locations": [
+        {
+          "path": "packages/zod/src/v4/core/regexes.ts",
+          "symbol": "datetime(args)",
+          "quote": "const qualified = `${timeSource({ precision: args.precision, seconds: true })}(?:${opts.join(\"|\")})`;"
+        },
+        {
+          "path": "packages/zod/src/v4/core/regexes.ts",
+          "symbol": "datetime(args)",
+          "quote": "return new RegExp(`^${dateSource}T(?:${timeRegex})$`);"
+        }
+      ],
+      "paths_normal": [
+        {
+          "input": "z.iso.datetime().parse('2022-10-13T09:52:31.816Z')",
+          "expected": "通过；默认带 Z/offset 必须有秒"
+        }
+      ],
+      "paths_boundary": [
+        {
+          "input": "precision: 3 的 '.000Z/.123Z' vs '.1Z/.12Z'; offset: true 的 '+03:15' vs '+24:00/+00:60/+0315'; local: true 的 '2022-10-13T12:52'",
+          "expected": "严格按精度/offset/local 规则接受或拒绝"
+        }
+      ],
+      "paths_error": [
+        {
+          "input": "z.iso.datetime().parse(''), ('foo'), ('2020-10-14'), ('2020-10-14T17:42:29+00:00')",
+          "expected": "全部抛错（默认模式）"
+        }
+      ],
+      "test_evidence": {
+        "path": "packages/zod/src/v4/classic/tests/datetime.test.ts",
+        "tests": [
+          "basic datetime parsing",
+          "datetime parsing with precision 3",
+          "datetime parsing with offset",
+          "datetime parsing with local option",
+          "datetime requires seconds once a Z or offset is present",
+          "datetime pattern has no empty alternation branch"
+        ],
+        "main_blob_match": "489385a63ccd9d1481b91cb1d712b7a2a77b578d",
+        "executed_environment": "zod@4.6.7 npm 快照 + Vitest 5.0.5（测试文件 blob 与 main 一致）",
+        "executed_result": "datetime.test.ts 16/16 passed"
+      },
+      "path_types": [
+        "normal",
+        "boundary",
+        "error"
+      ],
+      "training_eligible": false
+    },
+    {
+      "id": "TS-ZOD-05",
+      "repo": "colinhacks/zod",
+      "commit": "43ef1883df72bf73116cd49c5f9e5be057a6ced1",
+      "group": "number/check",
+      "name": "$ZodCheckGreaterThan",
+      "source_locations": [
+        {
+          "path": "packages/zod/src/v4/core/checks.ts",
+          "symbol": "$ZodCheckGreaterThan",
+          "quote": "if (def.inclusive ? payload.value >= def.value : payload.value > def.value) { return; }"
+        }
+      ],
+      "paths_normal": [
+        {
+          "input": "z.number().gt(0).gt(5).parse(6); z.number().gte(5).parse(5)",
+          "expected": "6 返回 6；5 返回 5"
+        }
+      ],
+      "paths_boundary": [
+        {
+          "input": "z.number().gt(5).parse(5); z.number().gte(5).parse(4); z.number().gt(0).gte(1).gte(5).parse(5)",
+          "expected": "严格 gt 在等于时拒绝；gte 在等于时接受；链式保留下界 5"
+        }
+      ],
+      "paths_error": [
+        {
+          "input": "z.number().gt(5).parse(5); z.number().gte(5).parse(4)",
+          "expected": "抛出 too_small 错误；非 number 输入由 number schema 先行拒绝"
+        }
+      ],
+      "test_evidence": {
+        "path": "packages/zod/src/v4/classic/tests/number.test.ts",
+        "tests": [
+          ".gt() validation",
+          ".gte() validation"
+        ],
+        "executed_environment": "zod@4.6.7 npm 快照 + Vitest 5.0.5",
+        "executed_result": "按 gt/gte 标题过滤 2 passed"
+      },
+      "path_types": [
+        "normal",
+        "boundary",
+        "error"
+      ],
+      "training_eligible": false
+    },
+    {
+      "id": "TS-ZOD-06",
+      "repo": "colinhacks/zod",
+      "commit": "43ef1883df72bf73116cd49c5f9e5be057a6ced1",
+      "group": "string/format",
+      "name": "uuid(version?)",
+      "source_locations": [
+        {
+          "path": "packages/zod/src/v4/core/regexes.ts",
+          "symbol": "uuid(version?)",
+          "quote": "if (!version)",
+          "quotes": [
+            "if (!version)",
+            "return /^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$/;"
+          ]
+        }
+      ],
+      "paths_normal": [
+        {
+          "input": "z.string().uuid().safeParse('9491d710-3185-4e06-bea0-6a2f275345e0')",
+          "expected": "success=true"
+        }
+      ],
+      "paths_boundary": [
+        {
+          "input": "z.string().uuid().safeParse('00000000-0000-0000-0000-000000000000' / 'ffffffff-ffff-ffff-ffff-ffffffffffff'); uuid(4) vs nil",
+          "expected": "未指定版本时两个哨兵通过；指定版本 4 时 nil 失败"
+        }
+      ],
+      "paths_error": [
+        {
+          "input": "z.string().uuid().safeParse('9491d710-3185-0e06-bea0-6a2f275345e0') / ('9491d710-3185-5e06-0ea0-6a2f275345e0') / ('purr')",
+          "expected": "版本 nibble 0、variant 0、非 UUID 均失败/抛错"
+        }
+      ],
+      "test_evidence": {
+        "path": "packages/zod/src/v4/classic/tests/string.test.ts",
+        "tests": [
+          "good uuid",
+          "bad uuid"
+        ],
+        "executed_environment": "zod@4.6.7 npm 快照 + Vitest 5.0.5",
+        "executed_result": "按 uuid 过滤 2 passed；redos.test.ts 未单独运行，不计入通过"
+      },
+      "path_types": [
+        "normal",
+        "boundary",
+        "error"
+      ],
+      "training_eligible": false
+    },
+    {
+      "id": "TS-ORM-01",
+      "repo": "typeorm/typeorm",
+      "commit": "908d33f52c3d0f214fad71bb3e0f32da2401a20b",
+      "group": "version/util",
+      "name": "VersionUtils.isGreaterOrEqual",
+      "source_locations": [
+        {
+          "path": "packages/typeorm/src/util/VersionUtils.ts",
+          "symbol": "VersionUtils.isGreaterOrEqual",
+          "line": 2,
+          "blob_sha": "1100c9f6613729e1c0a4fd06f019cc424d0bca3b",
+          "quote": "if (!version) {",
+          "quotes": [
+            "if (!version) {",
+            "return false",
+            "const a = v1[i] ?? 0",
+            "return true"
+          ]
+        },
+        {
+          "path": "packages/typeorm/src/util/VersionUtils.ts",
+          "symbol": "parseVersion",
+          "line": 32,
+          "quote": "return version.split(\".\").map((value) => parseInt(value, 10))"
+        }
+      ],
+      "paths_normal": [
+        {
+          "input": "VersionUtils.isGreaterOrEqual('1.2.3', '1.2.2')",
+          "expected": "true；目标更大时为 false"
+        }
+      ],
+      "paths_boundary": [
+        {
+          "input": "('1.2','1.2.0'); ('10.0','10.0.5'); ('1.2','1.2')",
+          "expected": "true; false; true（缺失段补 0）"
+        }
+      ],
+      "paths_error": [
+        {
+          "input": "('', ''); (undefined, '0.0.1'); ('abc', '1.0')",
+          "expected": "前两项 false（上游测试）；非数字对实测 true（NaN 比较未命中，记录为风险，不改代码）"
+        }
+      ],
+      "test_evidence": {
+        "path": "packages/typeorm/test/unit/util/version-utils.test.ts",
+        "blob_sha": "83a006d676d73116ddbff878d936b9cec1666d9f",
+        "tests": [
+          "should return false when comparing invalid versions",
+          "should return false when targetVersion is larger",
+          "should return true when targetVersion is smaller"
+        ],
+        "executed_environment": "Vitest 5.0.5 + Chai 6.3.0 + Node v20.20.2",
+        "executed_result": "上游文件 3 passed + 本地 harness 边界/异常 3 passed",
+        "executed_harness": "test/unit/util/targeted-harness.test.ts (临时 /tmp 子集，不提交)"
+      },
+      "path_types": [
+        "normal",
+        "boundary",
+        "error"
+      ],
+      "training_eligible": false
+    },
+    {
+      "id": "TS-ORM-02",
+      "repo": "typeorm/typeorm",
+      "commit": "908d33f52c3d0f214fad71bb3e0f32da2401a20b",
+      "group": "binary/util",
+      "name": "Uint8ArrayUtils.isUint8Array",
+      "source_locations": [
+        {
+          "path": "packages/typeorm/src/util/Uint8ArrayUtils.ts",
+          "symbol": "isUint8Array",
+          "line": 6,
+          "blob_sha": "5197e22b6c3684316d321c0aeaf4203f1869d4fb",
+          "quote": "if (!ArrayBuffer.isView(value)) {",
+          "quotes": [
+            "if (!ArrayBuffer.isView(value)) {",
+            "return false",
+            "return Object.prototype.toString.call(value) === \"[object Uint8Array]\""
+          ]
+        }
+      ],
+      "paths_normal": [
+        {
+          "input": "new Uint8Array([1,2,3]); Buffer.from([1,2,3])",
+          "expected": "true; true"
+        }
+      ],
+      "paths_boundary": [
+        {
+          "input": "vm.runInNewContext('new Uint8Array([1,2,3])')",
+          "expected": "true（跨 realm）"
+        }
+      ],
+      "paths_error": [
+        {
+          "input": "new Uint16Array([1,2]); [1,2,3]; null",
+          "expected": "false; false; false"
+        }
+      ],
+      "test_evidence": {
+        "path": "packages/typeorm/test/unit/util/uint8-array-utils.test.ts",
+        "blob_sha": "c58ff70bd182c5e1a266b732ce702b9ddfedcc27",
+        "tests": [
+          "returns true for cross-realm Uint8Array values"
+        ],
+        "executed_environment": "Vitest 5.0.5 + Chai 6.3.0 + Node v20.20.2",
+        "executed_result": "上游跨 realm 1 passed + 本地 harness 3 passed",
+        "executed_harness": "test/unit/util/targeted-harness.test.ts (临时 /tmp 子集，不提交)"
+      },
+      "path_types": [
+        "normal",
+        "boundary",
+        "error"
+      ],
+      "training_eligible": false
+    },
+    {
+      "id": "TS-ORM-03",
+      "repo": "typeorm/typeorm",
+      "commit": "908d33f52c3d0f214fad71bb3e0f32da2401a20b",
+      "group": "binary/util",
+      "name": "Uint8ArrayUtils.areUint8ArraysEqual",
+      "source_locations": [
+        {
+          "path": "packages/typeorm/src/util/Uint8ArrayUtils.ts",
+          "symbol": "areUint8ArraysEqual",
+          "line": 18,
+          "blob_sha": "5197e22b6c3684316d321c0aeaf4203f1869d4fb",
+          "quote": "if (left === right) {",
+          "quotes": [
+            "if (left === right) {",
+            "return true",
+            "if (left.byteLength !== right.byteLength) {",
+            "return false",
+            "if (isBuffer(left) && isBuffer(right)) {",
+            "return left.equals(right)"
+          ]
+        }
+      ],
+      "paths_normal": [
+        {
+          "input": "areUint8ArraysEqual(new Uint8Array([1,2]), new Uint8Array([1,2])) / ([1,3])",
+          "expected": "true / false"
+        }
+      ],
+      "paths_boundary": [
+        {
+          "input": "同一引用; Buffer.from([1,2]) vs Buffer.from([1,2]); 两个空 Uint8Array()",
+          "expected": "true; true; true"
+        }
+      ],
+      "paths_error": [
+        {
+          "input": "new Uint8Array([1]) vs new Uint8Array([1,1])",
+          "expected": "false（长度不匹配不抛错）"
+        }
+      ],
+      "test_evidence": {
+        "path": "packages/typeorm/test/unit/util/uint8-array-utils.test.ts",
+        "blob_sha": "c58ff70bd182c5e1a266b732ce702b9ddfedcc27",
+        "tests": [
+          "returns true for the same reference",
+          "compares Buffer values by content"
+        ],
+        "executed_environment": "Vitest 5.0.5 + Chai 6.3.0 + Node v20.20.2",
+        "executed_result": "上游文件 2 passed + 本地 harness 3 passed",
+        "executed_harness": "test/unit/util/targeted-harness.test.ts (临时 /tmp 子集，不提交)"
+      },
+      "path_types": [
+        "normal",
+        "boundary",
+        "error"
+      ],
+      "training_eligible": false
+    },
+    {
+      "id": "TS-ORM-04",
+      "repo": "typeorm/typeorm",
+      "commit": "908d33f52c3d0f214fad71bb3e0f32da2401a20b",
+      "group": "date/util",
+      "name": "DateUtils.mixedDateToDateString",
+      "source_locations": [
+        {
+          "path": "packages/typeorm/src/util/DateUtils.ts",
+          "symbol": "DateUtils.mixedDateToDateString",
+          "line": 47,
+          "blob_sha": "47c546d1004c76c1286e27dfb64eb12889c2f2e7",
+          "quote": "const utc = options?.utc ?? false",
+          "quotes": [
+            "const utc = options?.utc ?? false",
+            "this.formatZerolessValue(value.getUTCFullYear(), 4)"
+          ]
+        },
+        {
+          "path": "packages/typeorm/src/util/DateUtils.ts",
+          "symbol": "DateUtils.formatZerolessValue",
+          "quote": "const pad = \"0\".repeat(totalLength)",
+          "quotes": [
+            "const pad = \"0\".repeat(totalLength)",
+            "return String(`${pad}${value}`).slice(-totalLength)"
+          ]
+        }
+      ],
+      "paths_normal": [
+        {
+          "input": "DateUtils.mixedDateToDateString(new Date(Date.UTC(2023,4,9,12,34,56)), {utc:true})",
+          "expected": "'2023-05-09'"
+        }
+      ],
+      "paths_boundary": [
+        {
+          "input": "new Date(Date.UTC(2024,0,1)); 字符串 '2024-01-01'",
+          "expected": "'2024-01-01'; 字符串原样返回 '2024-01-01'"
+        }
+      ],
+      "paths_error": [
+        {
+          "input": "new Date(NaN), {utc:true}",
+          "expected": "不抛错；实测返回 '0NaN-aN-aN'（记录为错误路径风险）"
+        }
+      ],
+      "test_evidence": {
+        "upstream_case": "should expose its static helpers through the public export（UTC 日期 2023-05-09）；该上游文件导入 ../../../src 整包入口，离线子集未直接运行",
+        "executed_environment": "本地 harness 导入哈希核对的 DateUtils.ts + dayjs 1.11.23 + Vitest 5.0.5，TZ=UTC",
+        "executed_result": "本地 harness normal/boundary/error 3 passed",
+        "upstream_test_file": "packages/typeorm/test/unit/util/date-utils.test.ts",
+        "executed_harness": "test/unit/util/targeted-harness.test.ts (临时 /tmp 子集，不提交)"
+      },
+      "path_types": [
+        "normal",
+        "boundary",
+        "error"
+      ],
+      "training_eligible": false
+    },
+    {
+      "id": "TS-ORM-05",
+      "repo": "typeorm/typeorm",
+      "commit": "908d33f52c3d0f214fad71bb3e0f32da2401a20b",
+      "group": "json/util",
+      "name": "DateUtils.stringToSimpleJson",
+      "source_locations": [
+        {
+          "path": "packages/typeorm/src/util/DateUtils.ts",
+          "symbol": "DateUtils.stringToSimpleJson",
+          "line": 291,
+          "blob_sha": "47c546d1004c76c1286e27dfb64eb12889c2f2e7",
+          "quote": "return typeof value === \"string\" ? JSON.parse(value) : value"
+        }
+      ],
+      "paths_normal": [
+        {
+          "input": "DateUtils.stringToSimpleJson('{\"id\":1,\"ok\":true}')",
+          "expected": "{id:1, ok:true}"
+        }
+      ],
+      "paths_boundary": [
+        {
+          "input": "对象 {id:2}; null",
+          "expected": "返回同一对象引用 / null（非字符串不解析）"
+        }
+      ],
+      "paths_error": [
+        {
+          "input": "DateUtils.stringToSimpleJson('{bad')",
+          "expected": "抛出 SyntaxError"
+        }
+      ],
+      "test_evidence": {
+        "upstream_direct_test": "未在 date-utils.test.ts 找到该函数的直接断言",
+        "executed_environment": "本地 harness 导入哈希核对的 DateUtils.ts + dayjs 1.11.23 + Vitest 5.0.5",
+        "executed_result": "本地 harness normal/boundary/error 3 passed",
+        "upstream_test_file": "packages/typeorm/test/unit/util/date-utils.test.ts (未覆盖该函数)",
+        "executed_harness": "test/unit/util/targeted-harness.test.ts (临时 /tmp 子集，不提交)"
+      },
+      "path_types": [
+        "normal",
+        "boundary",
+        "error"
+      ],
+      "training_eligible": false
+    },
+    {
+      "id": "TS-ORM-06",
+      "repo": "typeorm/typeorm",
+      "commit": "908d33f52c3d0f214fad71bb3e0f32da2401a20b",
+      "group": "hash/util",
+      "name": "RandomGenerator.sha1",
+      "source_locations": [
+        {
+          "path": "packages/typeorm/src/util/RandomGenerator.ts",
+          "symbol": "RandomGenerator.sha1",
+          "line": 60,
+          "blob_sha": "7acc1976fb3e664ee3b24634b1982e4a3239b622",
+          "quote": "static sha1(str: string) {",
+          "quotes": [
+            "static sha1(str: string) {",
+            "const bytes = new TextEncoder().encode(str)",
+            "return ans.toLowerCase()"
+          ]
+        }
+      ],
+      "paths_normal": [
+        {
+          "input": "RandomGenerator.sha1('hello')",
+          "expected": "'aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d'"
+        }
+      ],
+      "paths_boundary": [
+        {
+          "input": "RandomGenerator.sha1(''); RandomGenerator.sha1('Hello 世界 🚀')",
+          "expected": "'da39a3ee5e6b4b0d3255bfef95601890afd80709'; '19a7cb569225354be51f904259a633be7c57c251'"
+        }
+      ],
+      "paths_error": [
+        {
+          "input": "RandomGenerator.sha1(undefined as unknown as string)",
+          "expected": "不抛错；实测按空字节处理，返回空串 SHA-1（记录为输入校验缺口）"
+        }
+      ],
+      "test_evidence": {
+        "upstream_case": "SHA1 hash tests（hello、非 ASCII、空串等）；上游文件因 StringUtils -> PlatformTools 依赖缺失未直接运行",
+        "executed_environment": "本地 harness 导入哈希核对的 RandomGenerator.ts + Vitest 5.0.5",
+        "executed_result": "本地 harness normal/boundary/error 3 passed",
+        "upstream_test_file": "packages/typeorm/test/unit/util/string-utils.test.ts (上游文件存在 SHA-1 断言，但本机未直接运行)",
+        "executed_harness": "test/unit/util/targeted-harness.test.ts (临时 /tmp 子集，不提交)"
+      },
+      "path_types": [
+        "normal",
+        "boundary",
+        "error"
+      ],
+      "training_eligible": false
+    }
+  ],
+  "duplicate_index": {
+    "scope": {
+      "zod_files_scanned": 107,
+      "zod_non_locale_files_scanned": 43,
+      "typeorm_utility_files_scanned": 6,
+      "method": "去空行/注释/纯括号，空白规范化后 3 行窗口 SHA-1 哈希；跨仓另做 6-token shingle Jaccard；人工复核语义近重复。",
+      "limitations": "没有完整 clone；TypeORM 只覆盖 6 个哈希核对工具文件；结果不是全仓去重结论。"
+    },
+    "summary": {
+      "zod_all_v4_duplicate_3line_windows": 500,
+      "zod_non_locale_duplicate_3line_windows": 236,
+      "zod_locale_shared_template_files": 61,
+      "typeorm_subset_duplicate_3line_windows": 0,
+      "cross_repo_high_confidence_exact_3line_duplicates": 0,
+      "cross_repo_max_6gram_jaccard": 0.0022
+    },
+    "entries": [
+      {
+        "id": "DUP-01",
+        "kind": "cross_repo_near_duplicate",
+        "confidence": "medium",
+        "left": {
+          "repo": "colinhacks/zod",
+          "path": "packages/zod/src/v4/core/util.ts",
+          "symbol": "escapeRegex",
+          "quote": "return str.replace(/[.*+?^${}()|[\\]\\\\]/g, \"\\\\$&\");"
+        },
+        "right": {
+          "repo": "typeorm/typeorm",
+          "path": "packages/typeorm/src/util/escapeRegExp.ts",
+          "symbol": "escapeRegExp",
+          "quote": "const ESCAPE_REGEXP = /[.*+\\-?^${}()|[\\]\\\\]/g; export const escapeRegExp = (s: string) => s.replaceAll(ESCAPE_REGEXP, \"\\\\$&\");"
+        },
+        "note": "同目标近重复；TypeORM 额外转义 '-'，Zod 使用 replace（ESCAPE_REGEXP 常量 vs 字面量）。"
+      },
+      {
+        "id": "DUP-02",
+        "kind": "cross_repo_near_duplicate",
+        "confidence": "medium",
+        "left": {
+          "repo": "colinhacks/zod",
+          "path": "packages/zod/src/v4/core/util.ts",
+          "symbol": "isObject",
+          "quote": "return typeof data === \"object\" && data !== null && !Array.isArray(data);"
+        },
+        "right": {
+          "repo": "typeorm/typeorm",
+          "path": "packages/typeorm/src/util/ObjectUtils.ts",
+          "symbol": "ObjectUtils.isObject",
+          "quote": "return val !== null && typeof val === \"object\""
+        },
+        "note": "语义近重复；Zod 额外排除数组。"
+      },
+      {
+        "id": "DUP-03",
+        "kind": "cross_repo_semantic_duplicate",
+        "confidence": "low_medium",
+        "left": {
+          "repo": "colinhacks/zod",
+          "path": "packages/zod/src/v4/core/util.ts",
+          "symbol": "isPlainObject",
+          "quote": "const ctor = o.constructor; ... if (Object.prototype.hasOwnProperty.call(prot, \"isPrototypeOf\") === false) return false;"
+        },
+        "right": {
+          "repo": "typeorm/typeorm",
+          "path": "packages/typeorm/src/util/OrmUtils.ts",
+          "symbol": "OrmUtils.isPlainObject",
+          "quote": "return !item.constructor || item.constructor === Object"
+        },
+        "note": "同目标语义重复但严格度不同；OrmUtils.ts 仅经 GitHub 只读接口审阅，未纳入本地哈希子集。"
+      },
+      {
+        "id": "DUP-04",
+        "kind": "zod_internal_pattern",
+        "confidence": "observed",
+        "files": [
+          "packages/zod/src/v4/core/api.ts",
+          "packages/zod/src/v4/classic/schemas.ts",
+          "packages/zod/src/v4/mini/schemas.ts"
+        ],
+        "window": [
+          "type: \"enum\",",
+          "entries,",
+          "...util.normalizeParams(params),"
+        ],
+        "occurrences": 6,
+        "window_hash": "71950eb42986",
+        "note": "基于 zod@4.6.7 快照扫描；main 未全量复核。快照示例行号 core/api.ts:1419-1421、1439-1441；classic/schemas.ts:2160-2162、2176-2178。"
+      },
+      {
+        "id": "DUP-05",
+        "kind": "zod_internal_pattern",
+        "confidence": "observed",
+        "files": [
+          "packages/zod/src/v4/core/compile.ts",
+          "packages/zod/src/v4/core/memoizer.ts",
+          "packages/zod/src/v4/core/visit.ts"
+        ],
+        "window": [
+          "case \"boolean\":",
+          "case \"bigint\":",
+          "case \"symbol\":"
+        ],
+        "occurrences": 4,
+        "window_hash": "9210e292cc78",
+        "note": "基于 zod@4.6.7 快照扫描；main 未全量复核。"
+      },
+      {
+        "id": "DUP-06",
+        "kind": "zod_locale_template",
+        "confidence": "observed",
+        "files": [
+          "packages/zod/src/v4/locales/*.ts (61 files)"
+        ],
+        "window": [
+          "export default function (): { localeError: errors.$ZodErrorMap } {",
+          "return {",
+          "localeError: error(),"
+        ],
+        "occurrences": 61,
+        "note": "结构性 locale 文件模板重复；不应作为独立业务目标去重。"
+      }
+    ]
+  },
+  "evidence_runs": [
+    {
+      "id": "EV-ZOD-01",
+      "command": "node /home/guzhujushi/freellmapi/client/node_modules/vitest/vitest.mjs run --root /tmp/p1_05_ts_sampling_20261229/zod_pkg --config vitest.local.config.ts src/v4/classic/tests/string.test.ts src/v4/classic/tests/number.test.ts src/v4/classic/tests/datetime.test.ts src/v4/classic/tests/bigint.test.ts src/v4/core/tests/email-regex.test.ts src/v4/classic/tests/string-formats.test.ts --reporter=default",
+      "result": "Test Files 6 passed (6); Tests 117 passed (117)",
+      "log": "/tmp/p1_05_ts_sampling_20261229/zod_selected_tests.log"
+    },
+    {
+      "id": "EV-ZOD-02",
+      "command": "filtered Vitest runs: nanoid / length checks+boundary / multipleOf / datetime.test.ts / gt+gte / uuid",
+      "result": "4 + 2 + 6 + 16 + 2 + 2 = 32 passed",
+      "log": "/tmp/p1_05_ts_sampling_20261229/zod_targeted_tests.log"
+    },
+    {
+      "id": "EV-ZOD-03",
+      "command": "cd /tmp/p1_05_ts_sampling_20261229/zod_pkg && npm run build && npm test",
+      "result": "both exit 127: sh: 1: nub: not found",
+      "log": "/tmp/p1_05_ts_sampling_20261229/zod_official_cmd_attempts.log"
+    },
+    {
+      "id": "EV-ORM-01",
+      "command": "cd /tmp/p1_05_ts_sampling_20261229/typeorm_subset/packages/typeorm && TZ=UTC node /home/guzhujushi/freellmapi/client/node_modules/vitest/vitest.mjs run --config vitest.local.config.mts --reporter=verbose",
+      "result": "Test Files 3 passed (3); Tests 24 passed (24) (6 upstream + 18 targeted harness)",
+      "log": "/tmp/p1_05_ts_sampling_20261229/typeorm_subset_tests.log"
+    },
+    {
+      "id": "EV-ENV-01",
+      "command": "corepack pnpm --version",
+      "result": "exit 1; getaddrinfo EAI_AGAIN registry.npmjs.org（pnpm 无法下载）"
+    }
+  ],
+  "blockers": [
+    "两仓 git clone 因 github.com DNS 解析失败，且网络提权未放行；当前没有完整仓库 checkout。",
+    "Zod 官方工作流需要 Node 24、nub@0.11.6 和完整依赖；本地只有 Node 20.20.2 与 Vitest 5.0.5。",
+    "TypeORM 官方工作流需要 pnpm@12.22.0、Mocha 12.0.3 和大量驱动/开发依赖；本机缺失且离线无法安装。"
+  ],
+  "next_steps": [
+    "在可联网环境按批准源重新执行 shallow clone 到 /tmp，记录 main/master HEAD 的完整 commit 后重跑官方 build/test。",
+    "Zod 在 Node 24 + nub@0.11.6 环境运行 npm run build / npm test，并确认 main HEAD 与 4.6.7 快照的目标差异。",
+    "TypeORM 在 pnpm@12.22.0 环境执行 pnpm --filter typeorm run compile / pnpm --filter typeorm run test，补齐 date-utils、string-utils、OrmUtils 等上游测试。",
+    "人工复审 12 个候选目标后再决定下一阶段样本准入；维持 training_eligible=false、生产权限关闭、正式导出关闭与冻结不动。"
+  ],
+  "training_eligible": false,
+  "production_permissions": "disabled",
+  "formal_export": "disabled",
+  "formal_export_enabled": false,
+  "freeze_status": "unchanged",
+  "target_summary": {
+    "total": 12,
+    "by_repo": {
+      "colinhacks/zod": 6,
+      "typeorm/typeorm": 6
+    },
+    "normal": 12,
+    "boundary": 12,
+    "error": 12,
+    "targets_with_executed_test_evidence": 12,
+    "training_eligible": false
+  }
+}
