@@ -1,0 +1,1225 @@
+{
+  "schema": "p1_05_rust_targets_v1",
+  "date": "2026-12-29",
+  "language": "Rust",
+  "task": "P1-05b Rust 真实源取样盘点",
+  "training_eligible": false,
+  "production_permissions": "closed",
+  "formal_export": "closed",
+  "frozen_state": "untouched",
+  "result": "PARTIAL_BLOCKED",
+  "result_summary": "12 个 Rust 候选目标已定位并完成函数级真实 rustc 测试（47 passed / 0 failed）；三仓 git clone 因网络解析失败，仓库级 cargo build/test 未运行。",
+  "acceptance_self_check": {
+    "target_count_expected": 12,
+    "target_count_actual": 12,
+    "report_contains_per_repo_empirical_conclusion": true,
+    "json_parseable": true,
+    "repo_level_cargo_tests_passed": false,
+    "scope_limit": "function-level isolated harnesses only; no repository-level cargo build/test was run"
+  },
+  "toolchain": {
+    "rustc": "rustc 1.75.0 (82e1608df 2023-12-21) (built from a source tarball)",
+    "cargo": "cargo 1.75.0",
+    "edition_2024_supported": false,
+    "edition_2024_probe": {
+      "command": "rustc --edition 2024 /tmp/p1_05_rust_sampling_20261229/edition2024_probe.rs",
+      "exit_code": 1,
+      "stderr": "error: the crate requires edition 2024, but the latest edition supported by this Rust version is 2021"
+    },
+    "cargo_cache": {
+      "path": "/home/guzhujushi/.cargo",
+      "observed_entries": [
+        ".package-cache (0 bytes)",
+        ".package-cache-mutate (0 bytes)"
+      ],
+      "registry_cache_present": false
+    }
+  },
+  "clone_results": [
+    {
+      "repo": "sharkdp/fd",
+      "url": "https://github.com/sharkdp/fd.git",
+      "command": "GIT_TERMINAL_PROMPT=0 git clone --depth 1 https://github.com/sharkdp/fd.git /tmp/p1_05_rust_sampling_20261229/fd",
+      "status": "failed",
+      "exit_code": 128,
+      "stderr": "fatal: unable to access 'https://github.com/sharkdp/fd.git/': Could not resolve host: github.com",
+      "escalated_retry": "rejected: approval request failed",
+      "checkout_created": false
+    },
+    {
+      "repo": "BurntSushi/ripgrep",
+      "url": "https://github.com/BurntSushi/ripgrep.git",
+      "command": "GIT_TERMINAL_PROMPT=0 git clone --depth 1 https://github.com/BurntSushi/ripgrep.git /tmp/p1_05_rust_sampling_20261229/ripgrep",
+      "status": "failed",
+      "exit_code": 128,
+      "stderr": "fatal: unable to access 'https://github.com/BurntSushi/ripgrep.git/': Could not resolve host: github.com",
+      "escalated_retry": "same sandbox network restriction; unsandboxed retry not granted",
+      "checkout_created": false
+    },
+    {
+      "repo": "serde-rs/serde",
+      "url": "https://github.com/serde-rs/serde.git",
+      "command": "GIT_TERMINAL_PROMPT=0 git clone --depth 1 https://github.com/serde-rs/serde.git /tmp/p1_05_rust_sampling_20261229/serde",
+      "status": "failed",
+      "exit_code": 128,
+      "stderr": "fatal: unable to access 'https://github.com/serde-rs/serde.git/': Could not resolve host: github.com",
+      "escalated_retry": "same sandbox network restriction; unsandboxed retry not granted",
+      "checkout_created": false
+    }
+  ],
+  "repos": [
+    {
+      "repo": "sharkdp/fd",
+      "approved_source_row": "docs/REAL_REPO_APPROVED_SOURCES.md:4",
+      "approved_license_label": "Apache-2.0",
+      "default_branch": "master",
+      "pinned_commit": "d5e53849ce96ee1dd8a9a8daa50942bc820d7811",
+      "pinned_tree": "42985caf78609ff1abdaec8a4ddf7c8ede7e5432",
+      "commit_date_utc": "2026-12-13T06:34:54Z",
+      "version": "10.5.2",
+      "manifest": "Cargo.toml",
+      "manifest_blob_sha": "1f2fb297135c7b2a353884c9657f47446753b750",
+      "manifest_license": "MIT OR Apache-2.0",
+      "license_review_required": true,
+      "license_note": "批准清单只列 Apache-2.0；manifest 原文为 MIT OR Apache-2.0（含 Apache-2.0）。需人工复核实际选用许可。",
+      "edition": "2024",
+      "rust_version": "1.90.0",
+      "toolchain_compatible_with_msrv": false,
+      "clone": {
+        "status": "failed_network",
+        "checkout_created": false
+      },
+      "repo_level_cargo_check_test": {
+        "status": "BLOCKED_NOT_RUN",
+        "command_run": false,
+        "reasons": [
+          "git clone --depth 1 failed: Could not resolve host: github.com",
+          "installed rustc 1.75.0 supports at most edition 2021; manifest requires edition 2024 and rust-version 1.90.0",
+          "~/.cargo has no registry cache and sandbox network is blocked"
+        ]
+      },
+      "fallback_source_read": {
+        "backend": "GitHub connector REST API (same approved repository, not a git clone)",
+        "full_checkout": false,
+        "selected_files": [
+          {
+            "path": "src/sanitize.rs",
+            "blob_sha": "90a69c7dd4da6271801ba8474c6eaaa904059342",
+            "local_git_hash_verified": true
+          },
+          {
+            "path": "src/fmt/input.rs",
+            "blob_sha": "fcc8b771e0262088c7eab958e80554572e4227e3",
+            "local_git_hash_verified": true
+          },
+          {
+            "path": "src/exit_codes.rs",
+            "blob_sha": "9ab4b84bf2b9d02d3172791e391dde5a72f1f6fd",
+            "local_git_hash_verified": true
+          },
+          {
+            "path": "src/hyperlink.rs",
+            "blob_sha": "0973e4eb0dbdf057798fcd30fbdce94686444a05",
+            "local_git_hash_verified": true
+          },
+          {
+            "path": "Cargo.toml",
+            "blob_sha": "1f2fb297135c7b2a353884c9657f47446753b750",
+            "local_git_hash_verified": true
+          }
+        ]
+      },
+      "function_level_evidence": {
+        "targets": 4,
+        "harnesses": 4,
+        "tests_passed": 22,
+        "tests_failed": 0,
+        "scope": "isolated rustc --edition 2021 --test; not repository-level cargo test"
+      }
+    },
+    {
+      "repo": "BurntSushi/ripgrep",
+      "approved_source_row": "docs/REAL_REPO_APPROVED_SOURCES.md:4",
+      "approved_license_label": "Unlicense",
+      "default_branch": "master",
+      "pinned_commit": "496a9db8afade4e21334133af92fabff15f7cf4e",
+      "pinned_tree": "f09393cce5b057824c49c6c011e48ea68f62b656",
+      "commit_date_utc": "2026-12-23T18:01:36Z",
+      "version": "16.0.0",
+      "manifest": "Cargo.toml",
+      "manifest_blob_sha": "7be40e671b15c0be4973656764e6635581e0f3aa",
+      "manifest_license": "Unlicense OR MIT",
+      "license_review_required": true,
+      "license_note": "批准清单只列 Unlicense；manifest 原文为 Unlicense OR MIT（含 Unlicense）。需人工复核实际选用许可。",
+      "edition": "2024",
+      "rust_version": "1.96",
+      "toolchain_compatible_with_msrv": false,
+      "clone": {
+        "status": "failed_network",
+        "checkout_created": false
+      },
+      "repo_level_cargo_check_test": {
+        "status": "BLOCKED_NOT_RUN",
+        "command_run": false,
+        "reasons": [
+          "git clone --depth 1 failed: Could not resolve host: github.com",
+          "installed rustc 1.75.0 supports at most edition 2021; workspace requires edition 2024 and rust-version 1.96",
+          "~/.cargo has no registry cache and sandbox network is blocked"
+        ]
+      },
+      "fallback_source_read": {
+        "backend": "GitHub connector REST API (same approved repository, not a git clone)",
+        "full_checkout": false,
+        "selected_files": [
+          {
+            "path": "crates/globset/src/fnv.rs",
+            "blob_sha": "91174e20b734ba1a44f116173e91be33baa4bc88",
+            "local_git_hash_verified": true
+          },
+          {
+            "path": "crates/globset/src/pathutil.rs",
+            "blob_sha": "64273c746d5e54bf151022fc18c156951bf3ede1",
+            "local_git_hash_verified": true
+          },
+          {
+            "path": "crates/ignore/src/pathutil.rs",
+            "blob_sha": "716001198a2a5c5dad0fa30445a5af884afc068f",
+            "local_git_hash_verified": true
+          },
+          {
+            "path": "crates/printer/src/counter.rs",
+            "blob_sha": "3f74d935008dc321bc222a35800fc6614102469b",
+            "local_git_hash_verified": true
+          },
+          {
+            "path": "crates/printer/src/util.rs",
+            "blob_sha": "16c0e2b1de86810924c12c2c8aba714c6edc1b30",
+            "local_git_hash_verified": false,
+            "note": "仅按 GitHub API 定向读取 280-520 行区间；未完整落盘"
+          }
+        ]
+      },
+      "function_level_evidence": {
+        "targets": 4,
+        "harnesses": 4,
+        "tests_passed": 13,
+        "tests_failed": 0,
+        "scope": "isolated rustc --edition 2021 --test; not repository-level cargo test"
+      }
+    },
+    {
+      "repo": "serde-rs/serde",
+      "approved_source_row": "docs/REAL_REPO_APPROVED_SOURCES.md:4",
+      "approved_license_label": "Apache-2.0",
+      "default_branch": "master",
+      "pinned_commit": "8efca92505350244fc238dedb719d9d28b00bb21",
+      "pinned_tree": "5b8bd15f96370cf2fa86715ec508b823034d0be4",
+      "commit_date_utc": "2026-12-24T02:22:57Z",
+      "version": "serde 1.0.230 / serde_core 1.0.230",
+      "manifest": "serde_core/Cargo.toml, serde/Cargo.toml",
+      "manifest_blob_sha": {
+        "serde_core/Cargo.toml": "fe91c3683ef0a4afcde0c89d71a96f5cae70335f",
+        "serde/Cargo.toml": "d4de885acc746c76dca7e197717389de29acb6ec"
+      },
+      "manifest_license": "MIT OR Apache-2.0",
+      "license_review_required": true,
+      "license_note": "批准清单只列 Apache-2.0；serde_core/Cargo.toml 与 serde/Cargo.toml 原文均为 MIT OR Apache-2.0（含 Apache-2.0）。需人工复核实际选用许可。",
+      "edition": "2021",
+      "rust_version": "1.71",
+      "toolchain_compatible_with_msrv": true,
+      "clone": {
+        "status": "failed_network",
+        "checkout_created": false
+      },
+      "repo_level_cargo_check_test": {
+        "status": "BLOCKED_NOT_RUN",
+        "command_run": false,
+        "reasons": [
+          "git clone --depth 1 failed: Could not resolve host: github.com",
+          "installed rustc/cargo 1.75.0 satisfies edition 2021 / rust-version 1.71, but no full checkout or dependency cache exists",
+          "~/.cargo has no registry cache and sandbox network is blocked; workspace dev-dependencies (e.g. proc-macro2/quote/syn) are not cached"
+        ]
+      },
+      "fallback_source_read": {
+        "backend": "GitHub connector REST API (same approved repository, not a git clone)",
+        "full_checkout": false,
+        "selected_files": [
+          {
+            "path": "serde_core/src/private/size_hint.rs",
+            "blob_sha": "783281b46c4e0a84b4cb562971b42ab921508d51",
+            "local_git_hash_verified": true
+          },
+          {
+            "path": "serde_core/src/private/string.rs",
+            "blob_sha": "c8121a0da718908f5ce1011926a7c363ad77c7cc",
+            "local_git_hash_verified": true
+          },
+          {
+            "path": "serde_core/src/format.rs",
+            "blob_sha": "9053cc0704fc94bf09e68dbbd625f5e4bb7ffd30",
+            "local_git_hash_verified": true
+          },
+          {
+            "path": "serde_core/Cargo.toml",
+            "blob_sha": "fe91c3683ef0a4afcde0c89d71a96f5cae70335f",
+            "local_git_hash_verified": false
+          },
+          {
+            "path": "serde/Cargo.toml",
+            "blob_sha": "d4de885acc746c76dca7e197717389de29acb6ec",
+            "local_git_hash_verified": false
+          }
+        ]
+      },
+      "function_level_evidence": {
+        "targets": 4,
+        "harnesses": 4,
+        "tests_passed": 12,
+        "tests_failed": 0,
+        "scope": "isolated rustc --edition 2021 --test; not repository-level cargo test"
+      }
+    }
+  ],
+  "targets": [
+    {
+      "id": "RS-FD-01",
+      "repo": "sharkdp/fd",
+      "commit": "d5e53849ce96ee1dd8a9a8daa50942bc820d7811",
+      "path": "src/sanitize.rs",
+      "blob_sha": "90a69c7dd4da6271801ba8474c6eaaa904059342",
+      "function": "write_sanitized",
+      "related_symbols": [
+        "needs_escape:8-24",
+        "sanitize_for_term:67-72"
+      ],
+      "line_start": 27,
+      "line_end": 43,
+      "path_classes": [
+        "normal",
+        "boundary",
+        "error"
+      ],
+      "source_quote": "pub fn write_sanitized(f: &mut std::fmt::Formatter<'_>, raw: &str) -> std::fmt::Result {",
+      "supporting_quote": "write!(f, \"\\\\x{v:02X}\")?;",
+      "selection_reason": "终端文件名输出安全边界；覆盖正常 Unicode、HT 保留、C0/C1 控制符、bidi/零宽/Unicode 行分隔符以及终端注入载荷。源码另含 U+E0000..U+E007F 标签字符范围，本轮上游测试未单列该范围。",
+      "test_cases": [
+        {
+          "kind": "normal",
+          "input": "hello.txt / résumé.pdf / 文档.txt / 🦀.rs / a\\tb",
+          "expected": "原样保留"
+        },
+        {
+          "kind": "boundary",
+          "input": "U+009B / U+202E / U+200B / U+FEFF / U+2028",
+          "expected": "分别转义为 \\x9B / \\u{202E} / \\u{200B} / \\u{FEFF} / \\u{2028}"
+        },
+        {
+          "kind": "error",
+          "input": "OSC52/OSC8 ESC 载荷、CR 伪造、NUL/BEL/DEL",
+          "expected": "ESC/CR/控制符被转义，输出不含原始 ESC"
+        }
+      ],
+      "upstream_tests": "src/sanitize.rs 内置 12 个 #[test] 原样运行",
+      "test_evidence": {
+        "harness": "/tmp/p1_05_rust_sampling_20261229/evidence/fd_sanitize.rs",
+        "harness_sha256": "3587beb7af61e7339a8cc463293b3020dfe6ad4d9b300f47e93aa7591c7d07bc",
+        "command": "rustc --edition 2021 --test /tmp/p1_05_rust_sampling_20261229/evidence/fd_sanitize.rs -o /tmp/p1_05_rust_sampling_20261229/bin/fd_sanitize_test && /tmp/p1_05_rust_sampling_20261229/bin/fd_sanitize_test",
+        "tests_passed": 12,
+        "tests_failed": 0,
+        "test_names": [
+          "tests::escape_preserves_information",
+          "tests::keeps_legitimate_unicode_features",
+          "tests::maybe_sanitize_passthrough_when_not_terminal",
+          "tests::preserves_safe_content",
+          "tests::strips_bel_and_null",
+          "tests::strips_bidi_overrides_and_zero_width",
+          "tests::strips_c1_csi_and_osc_initiators",
+          "tests::strips_cr_output_forgery",
+          "tests::strips_del",
+          "tests::strips_osc8_hyperlink_injection",
+          "tests::strips_unicode_line_separators",
+          "tests::strips_osc52_clipboard_payload"
+        ],
+        "scope": "整文件原样 rustc --test；未编译 fd crate 其余模块"
+      }
+    },
+    {
+      "id": "RS-FD-02",
+      "repo": "sharkdp/fd",
+      "commit": "d5e53849ce96ee1dd8a9a8daa50942bc820d7811",
+      "path": "src/fmt/input.rs",
+      "blob_sha": "fcc8b771e0262088c7eab958e80554572e4227e3",
+      "function": "basename",
+      "related_symbols": [],
+      "line_start": 8,
+      "line_end": 10,
+      "path_classes": [
+        "normal",
+        "boundary"
+      ],
+      "source_quote": "pub fn basename(path: &Path) -> &OsStr {",
+      "supporting_quote": "path.file_name().unwrap_or(path.as_os_str())",
+      "selection_reason": "路径组件提取的边界语义，含末尾点号名称、空路径、Unicode 路径和 `..` 回退。",
+      "test_cases": [
+        {
+          "kind": "normal",
+          "input": "foo.txt / dir/foo.txt",
+          "expected": "foo.txt / foo.txt"
+        },
+        {
+          "kind": "boundary",
+          "input": "empty / dir/💖.txt / .. / a/.b.",
+          "expected": "empty / 💖.txt / .. / .b."
+        }
+      ],
+      "upstream_tests": "复用 src/fmt/input.rs::path_tests 的 basename 表；harness 为函数级抽取",
+      "test_evidence": {
+        "harness": "/tmp/p1_05_rust_sampling_20261229/harnesses/fd_basename.rs",
+        "harness_sha256": "d6d03f5a61c76e81f6cdc6994911c37821c0184f928403659d653bd2e7b3d896",
+        "command": "rustc --edition 2021 --test /tmp/p1_05_rust_sampling_20261229/harnesses/fd_basename.rs -o /tmp/p1_05_rust_sampling_20261229/bin/fd_basename_test && /tmp/p1_05_rust_sampling_20261229/bin/fd_basename_test",
+        "tests_passed": 3,
+        "tests_failed": 0,
+        "test_names": [
+          "tests::boundary_unicode_and_empty",
+          "tests::normal_paths",
+          "tests::trailing_dot_name_is_preserved"
+        ],
+        "scope": "未改动函数体；harness 仅拷贝函数并重建测试"
+      }
+    },
+    {
+      "id": "RS-FD-03",
+      "repo": "sharkdp/fd",
+      "commit": "d5e53849ce96ee1dd8a9a8daa50942bc820d7811",
+      "path": "src/exit_codes.rs",
+      "blob_sha": "9ab4b84bf2b9d02d3172791e391dde5a72f1f6fd",
+      "function": "merge_exitcodes",
+      "related_symbols": [
+        "ExitCode:7-12",
+        "From<ExitCode> for i32:14-23",
+        "ExitCode::is_error:26-28"
+      ],
+      "line_start": 46,
+      "line_end": 51,
+      "path_classes": [
+        "normal",
+        "boundary",
+        "error"
+      ],
+      "source_quote": "pub fn merge_exitcodes(results: impl IntoIterator<Item = ExitCode>) -> ExitCode {",
+      "supporting_quote": "if results.into_iter().any(ExitCode::is_error) {",
+      "selection_reason": "错误传播语义；覆盖空结果、成功、KilledBySigint、HasResults 真假和进程退出码映射边界。",
+      "test_cases": [
+        {
+          "kind": "normal",
+          "input": "[] / [Success, Success]",
+          "expected": "Success"
+        },
+        {
+          "kind": "boundary",
+          "input": "HasResults(true) / HasResults(false) / KilledBySigint",
+          "expected": "0 / 1 / 130"
+        },
+        {
+          "kind": "error",
+          "input": "[Success, GeneralError] / [KilledBySigint]",
+          "expected": "GeneralError"
+        }
+      ],
+      "upstream_tests": "复用 src/exit_codes.rs::tests 的 3 个测试并补充 numeric_boundaries",
+      "test_evidence": {
+        "harness": "/tmp/p1_05_rust_sampling_20261229/harnesses/fd_exitcode.rs",
+        "harness_sha256": "e7d5dcdf388a63e09a4df59256e8967082b3886fbd4749785c91b9475f7c58d8",
+        "command": "rustc --edition 2021 --test /tmp/p1_05_rust_sampling_20261229/harnesses/fd_exitcode.rs -o /tmp/p1_05_rust_sampling_20261229/bin/fd_exitcode_test && /tmp/p1_05_rust_sampling_20261229/bin/fd_exitcode_test",
+        "tests_passed": 4,
+        "tests_failed": 0,
+        "test_names": [
+          "tests::numeric_boundaries",
+          "tests::upstream_general_error_if_at_least_one_error",
+          "tests::upstream_success_if_no_error",
+          "tests::upstream_success_when_no_results"
+        ],
+        "scope": "抽取 ExitCode/From/is_error/merge_exitcodes；未包含依赖 nix 的 exit() 进程退出路径"
+      }
+    },
+    {
+      "id": "RS-FD-04",
+      "repo": "sharkdp/fd",
+      "commit": "d5e53849ce96ee1dd8a9a8daa50942bc820d7811",
+      "path": "src/hyperlink.rs",
+      "blob_sha": "0973e4eb0dbdf057798fcd30fbdce94686444a05",
+      "function": "encode",
+      "related_symbols": [
+        "PathUrl::fmt:11-21"
+      ],
+      "line_start": 24,
+      "line_end": 41,
+      "path_classes": [
+        "normal",
+        "boundary",
+        "error"
+      ],
+      "source_quote": "fn encode(f: &mut Formatter, byte: u8) -> fmt::Result {",
+      "supporting_quote": "write!(f, \"%{byte:02X}\")",
+      "selection_reason": "URL 百分号编码字节边界；覆盖源码允许直写的路径安全 ASCII、控制字节、非 UTF-8 字节与 Unicode UTF-8 展开。",
+      "test_cases": [
+        {
+          "kind": "normal",
+          "input": "AZaz09-._~/:",
+          "expected": "AZaz09-._~/:"
+        },
+        {
+          "kind": "boundary",
+          "input": "@ / 空格 / $*\\x1bßé/∫😃\\x07",
+          "expected": "%40 / %20 / 上游 test_unicode_encoding 期望串"
+        },
+        {
+          "kind": "error",
+          "input": "[0x00, 0x7f, 0x80, 0xff]",
+          "expected": "%00%7F%80%FF"
+        }
+      ],
+      "upstream_tests": "复用 src/hyperlink.rs::test::test_unicode_encoding 并补充字节边界测试",
+      "test_evidence": {
+        "harness": "/tmp/p1_05_rust_sampling_20261229/harnesses/fd_encode.rs",
+        "harness_sha256": "ec85e2b23bb218f3f07286de0c8107281605de79893049cd631f9b90f6b3b24a",
+        "command": "rustc --edition 2021 --test /tmp/p1_05_rust_sampling_20261229/harnesses/fd_encode.rs -o /tmp/p1_05_rust_sampling_20261229/bin/fd_encode_test && /tmp/p1_05_rust_sampling_20261229/bin/fd_encode_test",
+        "tests_passed": 3,
+        "tests_failed": 0,
+        "test_names": [
+          "tests::unreserved_bytes_pass_through",
+          "tests::non_utf8_and_low_control_bytes_are_percent_encoded",
+          "tests::upstream_unicode_encoding"
+        ],
+        "scope": "抽取 encode + 测试包装；未包含依赖 nix/文件系统的 host()/PathUrl 构造"
+      }
+    },
+    {
+      "id": "RS-RG-01",
+      "repo": "BurntSushi/ripgrep",
+      "commit": "496a9db8afade4e21334133af92fabff15f7cf4e",
+      "path": "crates/globset/src/fnv.rs",
+      "blob_sha": "91174e20b734ba1a44f116173e91be33baa4bc88",
+      "function": "Hasher::write",
+      "related_symbols": [
+        "Hasher::finish:20-22",
+        "Default for Hasher:13-17"
+      ],
+      "line_start": 24,
+      "line_end": 29,
+      "path_classes": [
+        "normal",
+        "boundary"
+      ],
+      "source_quote": "fn write(&mut self, bytes: &[u8]) {",
+      "supporting_quote": "self.0 = self.0.wrapping_mul(Hasher::PRIME);",
+      "selection_reason": "确定性哈希路径；覆盖空输入、已知 FNV-1a 向量、分段写入一致性和全 0xff 防溢出。",
+      "test_cases": [
+        {
+          "kind": "normal",
+          "input": "b\"hello\"",
+          "expected": "0xa430d84680aabd0b"
+        },
+        {
+          "kind": "boundary",
+          "input": "empty / incremental writes",
+          "expected": "offset basis 0xcbf29ce484222325 / 与单次写入一致"
+        },
+        {
+          "kind": "boundary",
+          "input": "[0xff; 64]",
+          "expected": "debug 模式不 panic（wrapping_mul）"
+        }
+      ],
+      "upstream_tests": "源文件无内置测试；harness 新增 4 个测试",
+      "test_evidence": {
+        "harness": "/tmp/p1_05_rust_sampling_20261229/harnesses/rg_fnv.rs",
+        "harness_sha256": "ded4bd7cf7732677cd1b909b5ad848f226c4e7decbdbea73044998860d8d7c48",
+        "command": "rustc --edition 2021 --test /tmp/p1_05_rust_sampling_20261229/harnesses/rg_fnv.rs -o /tmp/p1_05_rust_sampling_20261229/bin/rg_fnv_test && /tmp/p1_05_rust_sampling_20261229/bin/rg_fnv_test",
+        "tests_passed": 4,
+        "tests_failed": 0,
+        "test_names": [
+          "tests::all_ff_bytes_wrap_without_panic",
+          "tests::empty_input_returns_offset_basis",
+          "tests::incremental_writes_match_single_write",
+          "tests::known_fnv1a_vector_hello"
+        ],
+        "scope": "完整 fnv.rs 函数体抽取，无外部依赖"
+      }
+    },
+    {
+      "id": "RS-RG-02",
+      "repo": "BurntSushi/ripgrep",
+      "commit": "496a9db8afade4e21334133af92fabff15f7cf4e",
+      "path": "crates/ignore/src/pathutil.rs",
+      "blob_sha": "716001198a2a5c5dad0fa30445a5af884afc068f",
+      "function": "strip_prefix",
+      "related_symbols": [],
+      "line_start": 96,
+      "line_end": 122,
+      "path_classes": [
+        "normal",
+        "boundary",
+        "error"
+      ],
+      "source_quote": "pub(crate) fn strip_prefix<'a, P: AsRef<Path> + ?Sized>(",
+      "supporting_quote": "if prefix.last().is_some_and(|&b| b != b'/')",
+      "selection_reason": "组件边界而非字节前缀；错误路径返回 None，覆盖 `/home/foo` 与 `/home/foobar` 的误剥离反例。",
+      "test_cases": [
+        {
+          "kind": "normal",
+          "input": "prefix=/home/foo, path=/home/foo/bar",
+          "expected": "Some(\"/bar\")"
+        },
+        {
+          "kind": "boundary",
+          "input": "prefix=/, empty prefix, trailing slash, equal path",
+          "expected": "Some(\"home/foo\") / Some(\"foo/bar\") / Some(\"bar\") / Some(\"\")"
+        },
+        {
+          "kind": "error",
+          "input": "prefix=/home/foo, path=/home/foobar",
+          "expected": "None"
+        }
+      ],
+      "upstream_tests": "复用 crates/ignore/src/pathutil.rs::tests::strip_prefix_component_boundary 的表格；harness 为函数级抽取",
+      "test_evidence": {
+        "harness": "/tmp/p1_05_rust_sampling_20261229/harnesses/rg_strip_prefix.rs",
+        "harness_sha256": "b862a48f94fa1428162e98f698d911e38e9a49aed392f49a617b9eed351bba3e",
+        "command": "rustc --edition 2021 --test /tmp/p1_05_rust_sampling_20261229/harnesses/rg_strip_prefix.rs -o /tmp/p1_05_rust_sampling_20261229/bin/rg_strip_prefix_test && /tmp/p1_05_rust_sampling_20261229/bin/rg_strip_prefix_test",
+        "tests_passed": 3,
+        "tests_failed": 0,
+        "test_names": [
+          "tests::mismatched_prefix_is_none",
+          "tests::trailing_slash_is_component_boundary",
+          "tests::upstream_component_boundary_table"
+        ],
+        "scope": "抽取 Unix/非 Unix strip_prefix；未包含同文件的 memchr/DirEntry 函数"
+      }
+    },
+    {
+      "id": "RS-RG-03",
+      "repo": "BurntSushi/ripgrep",
+      "commit": "496a9db8afade4e21334133af92fabff15f7cf4e",
+      "path": "crates/printer/src/util.rs",
+      "blob_sha": "16c0e2b1de86810924c12c2c8aba714c6edc1b30",
+      "function": "DecimalFormatter::new",
+      "related_symbols": [
+        "DecimalFormatter:452-455",
+        "DecimalFormatter::as_bytes:479-481"
+      ],
+      "line_start": 462,
+      "line_end": 476,
+      "path_classes": [
+        "normal",
+        "boundary"
+      ],
+      "source_quote": "pub(crate) fn new(mut n: u64) -> DecimalFormatter {",
+      "supporting_quote": "const MAX_U64_LEN: usize = 20;",
+      "selection_reason": "无分配十进制格式化边界；覆盖 0、典型正整数、u64::MAX 20 位满缓冲。",
+      "test_cases": [
+        {
+          "kind": "normal",
+          "input": "0,1,2,3,4,5,6,7,8,9,10,20,100,123",
+          "expected": "与 n.to_string() 完全一致"
+        },
+        {
+          "kind": "boundary",
+          "input": "u64::MAX",
+          "expected": "18446744073709551615（20 字节）"
+        }
+      ],
+      "upstream_tests": "复用 crates/printer/src/util.rs::tests::custom_decimal_format",
+      "test_evidence": {
+        "harness": "/tmp/p1_05_rust_sampling_20261229/harnesses/rg_decimal.rs",
+        "harness_sha256": "66aa25a7ceb825a5e928e292f06218cc74b8e453c7d9f5261b0ec60affb64815",
+        "command": "rustc --edition 2021 --test /tmp/p1_05_rust_sampling_20261229/harnesses/rg_decimal.rs -o /tmp/p1_05_rust_sampling_20261229/bin/rg_decimal_test && /tmp/p1_05_rust_sampling_20261229/bin/rg_decimal_test",
+        "tests_passed": 2,
+        "tests_failed": 0,
+        "test_names": [
+          "tests::max_u64_uses_all_20_digits",
+          "tests::upstream_custom_decimal_format"
+        ],
+        "scope": "抽取 DecimalFormatter 结构体与 impl；未编译 util.rs 其余依赖 bstr/grep 模块"
+      }
+    },
+    {
+      "id": "RS-RG-04",
+      "repo": "BurntSushi/ripgrep",
+      "commit": "496a9db8afade4e21334133af92fabff15f7cf4e",
+      "path": "crates/printer/src/counter.rs",
+      "blob_sha": "3f74d935008dc321bc222a35800fc6614102469b",
+      "function": "CounterWriter::write",
+      "related_symbols": [
+        "CounterWriter::total_count:30-32",
+        "CounterWriter::reset_count:36-39"
+      ],
+      "line_start": 55,
+      "line_end": 59,
+      "path_classes": [
+        "normal",
+        "boundary",
+        "error"
+      ],
+      "source_quote": "fn write(&mut self, buf: &[u8]) -> Result<usize, io::Error> {",
+      "supporting_quote": "let n = self.wtr.write(buf)?;",
+      "selection_reason": "成功写入才计数；覆盖正常写入、分段 partial write、底层 I/O 失败不计入和 reset/total 累计。",
+      "test_cases": [
+        {
+          "kind": "normal",
+          "input": "write_all(b\"abc\") then reset then write_all(b\"de\")",
+          "expected": "count/total: (3,3) -> (0,3) -> (2,5)"
+        },
+        {
+          "kind": "boundary",
+          "input": "ShortWriter(max=2), write(b\"abcdef\") / write(b\"\")",
+          "expected": "返回 2、count=2 / 返回 0、count=0"
+        },
+        {
+          "kind": "error",
+          "input": "FailWriter -> Other",
+          "expected": "返回 Err 且 count/total 保持 (0,0)"
+        }
+      ],
+      "upstream_tests": "源文件无内置测试；harness 新增 4 个测试",
+      "test_evidence": {
+        "harness": "/tmp/p1_05_rust_sampling_20261229/harnesses/rg_counter.rs",
+        "harness_sha256": "3fb754dd77880265d9a98ddcf63afda359ff166bbda9e1b72780b7e3aebd0de7",
+        "command": "rustc --edition 2021 --test /tmp/p1_05_rust_sampling_20261229/harnesses/rg_counter.rs -o /tmp/p1_05_rust_sampling_20261229/bin/rg_counter_test && /tmp/p1_05_rust_sampling_20261229/bin/rg_counter_test",
+        "tests_passed": 4,
+        "tests_failed": 0,
+        "test_names": [
+          "tests::empty_write_is_zero",
+          "tests::failed_write_does_not_increment_count",
+          "tests::normal_writes_and_reset_totals",
+          "tests::partial_write_counts_only_accepted_bytes"
+        ],
+        "scope": "抽取 CounterWriter 与 std::io::Write 实现；省略依赖 termcolor 的 WriteColor impl（源文件 74-103 行）"
+      }
+    },
+    {
+      "id": "RS-SERDE-01",
+      "repo": "serde-rs/serde",
+      "commit": "8efca92505350244fc238dedb719d9d28b00bb21",
+      "path": "serde_core/src/private/size_hint.rs",
+      "blob_sha": "783281b46c4e0a84b4cb562971b42ab921508d51",
+      "function": "from_bounds",
+      "related_symbols": [
+        "helper:25-30"
+      ],
+      "line_start": 4,
+      "line_end": 9,
+      "path_classes": [
+        "normal",
+        "boundary"
+      ],
+      "source_quote": "pub fn from_bounds<I>(iter: &I) -> Option<usize>",
+      "supporting_quote": "(lower, Some(upper)) if lower == upper => Some(upper),",
+      "selection_reason": "迭代器上下界收敛判定；覆盖精确边界、空迭代器、上下界不等的否定分支和缺失上界。",
+      "test_cases": [
+        {
+          "kind": "normal",
+          "input": "[1,2,3].iter() / (7, Some(7))",
+          "expected": "Some(3) / Some(7)"
+        },
+        {
+          "kind": "boundary",
+          "input": "empty slice / (0, Some(0))",
+          "expected": "Some(0) / Some(0)"
+        },
+        {
+          "kind": "error",
+          "input": "(1, Some(3)) / (5, None)",
+          "expected": "None / None"
+        }
+      ],
+      "upstream_tests": "源文件无内置测试；harness 新增 3 个测试",
+      "test_evidence": {
+        "harness": "/tmp/p1_05_rust_sampling_20261229/harnesses/serde_from_bounds.rs",
+        "harness_sha256": "42d623ba75301782b8568ab1810e17be8a063f6c0fde60f84228007e6b63f694",
+        "command": "rustc --edition 2021 --test /tmp/p1_05_rust_sampling_20261229/harnesses/serde_from_bounds.rs -o /tmp/p1_05_rust_sampling_20261229/bin/serde_from_bounds_test && /tmp/p1_05_rust_sampling_20261229/bin/serde_from_bounds_test",
+        "tests_passed": 3,
+        "tests_failed": 0,
+        "test_names": [
+          "tests::empty_slice_exact_zero",
+          "tests::exact_bounds_return_some",
+          "tests::inexact_or_absent_upper_bounds_return_none"
+        ],
+        "scope": "抽取 from_bounds/helper；未编译 serde_core 其它模块"
+      }
+    },
+    {
+      "id": "RS-SERDE-02",
+      "repo": "serde-rs/serde",
+      "commit": "8efca92505350244fc238dedb719d9d28b00bb21",
+      "path": "serde_core/src/private/size_hint.rs",
+      "blob_sha": "783281b46c4e0a84b4cb562971b42ab921508d51",
+      "function": "cautious",
+      "related_symbols": [],
+      "line_start": 12,
+      "line_end": 23,
+      "path_classes": [
+        "normal",
+        "boundary"
+      ],
+      "source_quote": "pub fn cautious<Element>(hint: Option<usize>) -> usize {",
+      "supporting_quote": "const MAX_PREALLOC_BYTES: usize = 1024 * 1024;",
+      "selection_reason": "预分配上限与 ZST 防溢出；覆盖 usize::MAX 提示、1 MiB 字节门槛、8 字节元素和零尺寸类型。",
+      "test_cases": [
+        {
+          "kind": "normal",
+          "input": "cautious::<u8>(Some(123)) / None",
+          "expected": "123 / 0"
+        },
+        {
+          "kind": "boundary",
+          "input": "u8 Some(usize::MAX); [u64;1] Some(usize::MAX); ZST Some(usize::MAX)",
+          "expected": "1048576; 131072; 0"
+        }
+      ],
+      "upstream_tests": "源文件无内置测试；harness 新增 3 个测试",
+      "test_evidence": {
+        "harness": "/tmp/p1_05_rust_sampling_20261229/harnesses/serde_cautious.rs",
+        "harness_sha256": "652363bb84ea096ec3f06ebdb7693f1926da1f121eb9b2ae7ccbf4d95efe3e3a",
+        "command": "rustc --edition 2021 --test /tmp/p1_05_rust_sampling_20261229/harnesses/serde_cautious.rs -o /tmp/p1_05_rust_sampling_20261229/bin/serde_cautious_test && /tmp/p1_05_rust_sampling_20261229/bin/serde_cautious_test",
+        "tests_passed": 3,
+        "tests_failed": 0,
+        "test_names": [
+          "tests::cap_is_one_mebibyte_in_bytes",
+          "tests::missing_or_small_hints",
+          "tests::zero_sized_element_never_preallocates"
+        ],
+        "scope": "抽取 cautious；std mem/cmp 映射自 crate::lib"
+      }
+    },
+    {
+      "id": "RS-SERDE-03",
+      "repo": "serde-rs/serde",
+      "commit": "8efca92505350244fc238dedb719d9d28b00bb21",
+      "path": "serde_core/src/private/string.rs",
+      "blob_sha": "c8121a0da718908f5ce1011926a7c363ad77c7cc",
+      "function": "from_utf8_lossy",
+      "related_symbols": [],
+      "line_start": 18,
+      "line_end": 23,
+      "path_classes": [
+        "normal",
+        "error"
+      ],
+      "source_quote": "pub fn from_utf8_lossy(bytes: &[u8]) -> &str {",
+      "supporting_quote": "str::from_utf8(bytes).unwrap_or(\"\\u{fffd}\\u{fffd}\\u{fffd}\")",
+      "selection_reason": "无 std/alloc 分支的错误路径；非法或不完整 UTF-8 固定返回三个 U+FFFD，合法 UTF-8 原样借用。",
+      "test_cases": [
+        {
+          "kind": "normal",
+          "input": "b\"hello\" / \"é/🦀\".as_bytes() / b\"\"",
+          "expected": "原样返回"
+        },
+        {
+          "kind": "error",
+          "input": "[0xff] / [b'a',0xff,b'b'] / [0xe2,0x82]",
+          "expected": "\\u{fffd}\\u{fffd}\\u{fffd}"
+        }
+      ],
+      "upstream_tests": "源文件无内置测试；harness 针对 no_std 分支新增 3 个测试",
+      "test_evidence": {
+        "harness": "/tmp/p1_05_rust_sampling_20261229/harnesses/serde_utf8_lossy.rs",
+        "harness_sha256": "e8c7c6bf1364ff4bfa2d3bbb4e970c076225c6632a8069a97b970390e72610ad",
+        "command": "rustc --edition 2021 --test /tmp/p1_05_rust_sampling_20261229/harnesses/serde_utf8_lossy.rs -o /tmp/p1_05_rust_sampling_20261229/bin/serde_utf8_lossy_test && /tmp/p1_05_rust_sampling_20261229/bin/serde_utf8_lossy_test",
+        "tests_passed": 3,
+        "tests_failed": 0,
+        "test_names": [
+          "tests::incomplete_utf8_sequence_is_error_path",
+          "tests::invalid_utf8_uses_three_replacement_chars",
+          "tests::valid_utf8_is_borrowed_unchanged"
+        ],
+        "scope": "只测试 cfg(not(any(feature=std, feature=alloc))) 分支；未测 std String::from_utf8_lossy 分支"
+      }
+    },
+    {
+      "id": "RS-SERDE-04",
+      "repo": "serde-rs/serde",
+      "commit": "8efca92505350244fc238dedb719d9d28b00bb21",
+      "path": "serde_core/src/format.rs",
+      "blob_sha": "9053cc0704fc94bf09e68dbbd625f5e4bb7ffd30",
+      "function": "Buf::write_str",
+      "related_symbols": [
+        "Buf:4-7",
+        "Buf::as_str:14-17"
+      ],
+      "line_start": 21,
+      "line_end": 29,
+      "path_classes": [
+        "normal",
+        "boundary",
+        "error"
+      ],
+      "source_quote": "fn write_str(&mut self, s: &str) -> fmt::Result {",
+      "supporting_quote": "if self.offset + s.len() > self.bytes.len() {",
+      "selection_reason": "固定缓冲区的边界与溢出；覆盖精确填满、再写报错且保留前缀、多字节字符溢出。",
+      "test_cases": [
+        {
+          "kind": "normal",
+          "input": "buffer 8 bytes: write_str(\"abc\") then write_str(\"de\")",
+          "expected": "as_str == \"abcde\""
+        },
+        {
+          "kind": "boundary",
+          "input": "buffer 3 bytes: \"abc\" exact fit then \"x\"",
+          "expected": "Ok / Err，as_str 仍为 \"abc\""
+        },
+        {
+          "kind": "error",
+          "input": "buffer 2 bytes: \"a\" then \"é\" (2 bytes)",
+          "expected": "Err，offset 不变，as_str 仍为 \"a\""
+        }
+      ],
+      "upstream_tests": "源文件无内置测试；harness 新增 3 个测试",
+      "test_evidence": {
+        "harness": "/tmp/p1_05_rust_sampling_20261229/harnesses/serde_buf.rs",
+        "harness_sha256": "e39da89425e9361361c56a0beded3c7f1b7dd4253bd7df837037c82073a8d7a2",
+        "command": "rustc --edition 2021 --test /tmp/p1_05_rust_sampling_20261229/harnesses/serde_buf.rs -o /tmp/p1_05_rust_sampling_20261229/bin/serde_buf_test && /tmp/p1_05_rust_sampling_20261229/bin/serde_buf_test",
+        "tests_passed": 3,
+        "tests_failed": 0,
+        "test_names": [
+          "format::tests::exact_fit_then_overflow_error_preserves_prefix",
+          "format::tests::multibyte_write_overflow_leaves_offset_unchanged",
+          "format::tests::normal_append"
+        ],
+        "scope": "抽取 Buf 到 format 模块以保留 pub(super)；crate::lib 路径映射为 std"
+      }
+    }
+  ],
+  "duplicate_fragment_index": {
+    "scope": {
+      "complete_repo_scan": false,
+      "reason": "git clone failed; only selected exact-blob files were materialized/read",
+      "file_count": 11,
+      "files": [
+        {
+          "repo": "sharkdp/fd",
+          "path": "src/sanitize.rs"
+        },
+        {
+          "repo": "sharkdp/fd",
+          "path": "src/fmt/input.rs"
+        },
+        {
+          "repo": "sharkdp/fd",
+          "path": "src/exit_codes.rs"
+        },
+        {
+          "repo": "sharkdp/fd",
+          "path": "src/hyperlink.rs"
+        },
+        {
+          "repo": "BurntSushi/ripgrep",
+          "path": "crates/globset/src/fnv.rs"
+        },
+        {
+          "repo": "BurntSushi/ripgrep",
+          "path": "crates/globset/src/pathutil.rs"
+        },
+        {
+          "repo": "BurntSushi/ripgrep",
+          "path": "crates/ignore/src/pathutil.rs"
+        },
+        {
+          "repo": "BurntSushi/ripgrep",
+          "path": "crates/printer/src/counter.rs"
+        },
+        {
+          "repo": "serde-rs/serde",
+          "path": "serde_core/src/private/size_hint.rs"
+        },
+        {
+          "repo": "serde-rs/serde",
+          "path": "serde_core/src/private/string.rs"
+        },
+        {
+          "repo": "serde-rs/serde",
+          "path": "serde_core/src/format.rs"
+        }
+      ],
+      "note": "Preliminary index over 11 exact-blob source files; not a repo-wide duplicate-rate conclusion."
+    },
+    "method": "strip-line-comments + collapse-whitespace exact shingles; lines with normalized length < 6 skipped",
+    "exact_3line_matches": [
+      {
+        "digest": "977ffee887ba",
+        "occurrences": [
+          {
+            "repo": "sharkdp/fd",
+            "path": "src/sanitize.rs",
+            "start_line": 74,
+            "end_line": 76,
+            "normalized": "#[cfg(test)]\nmodtests{\nusesuper::*;"
+          },
+          {
+            "repo": "sharkdp/fd",
+            "path": "src/exit_codes.rs",
+            "start_line": 53,
+            "end_line": 55,
+            "normalized": "#[cfg(test)]\nmodtests{\nusesuper::*;"
+          }
+        ]
+      },
+      {
+        "digest": "37cb1063a6a3",
+        "occurrences": [
+          {
+            "repo": "BurntSushi/ripgrep",
+            "path": "crates/globset/src/pathutil.rs",
+            "start_line": 88,
+            "end_line": 90,
+            "normalized": "($name:ident,$path:expr,$expected:expr)=>{\n#[test]\nfn$name(){"
+          },
+          {
+            "repo": "BurntSushi/ripgrep",
+            "path": "crates/globset/src/pathutil.rs",
+            "start_line": 121,
+            "end_line": 123,
+            "normalized": "($name:ident,$path:expr,$expected:expr)=>{\n#[test]\nfn$name(){"
+          }
+        ]
+      }
+    ],
+    "exact_2line_matches": [
+      {
+        "digest": "777518314be4",
+        "occurrences": [
+          {
+            "repo": "sharkdp/fd",
+            "path": "src/sanitize.rs",
+            "start_line": 74,
+            "end_line": 75,
+            "normalized": "#[cfg(test)]\nmodtests{"
+          },
+          {
+            "repo": "sharkdp/fd",
+            "path": "src/exit_codes.rs",
+            "start_line": 53,
+            "end_line": 54,
+            "normalized": "#[cfg(test)]\nmodtests{"
+          },
+          {
+            "repo": "BurntSushi/ripgrep",
+            "path": "crates/globset/src/pathutil.rs",
+            "start_line": 79,
+            "end_line": 80,
+            "normalized": "#[cfg(test)]\nmodtests{"
+          },
+          {
+            "repo": "BurntSushi/ripgrep",
+            "path": "crates/ignore/src/pathutil.rs",
+            "start_line": 176,
+            "end_line": 177,
+            "normalized": "#[cfg(test)]\nmodtests{"
+          }
+        ]
+      },
+      {
+        "digest": "c8842461bbfa",
+        "occurrences": [
+          {
+            "repo": "sharkdp/fd",
+            "path": "src/sanitize.rs",
+            "start_line": 75,
+            "end_line": 76,
+            "normalized": "modtests{\nusesuper::*;"
+          },
+          {
+            "repo": "sharkdp/fd",
+            "path": "src/exit_codes.rs",
+            "start_line": 54,
+            "end_line": 55,
+            "normalized": "modtests{\nusesuper::*;"
+          }
+        ]
+      },
+      {
+        "digest": "9417717ea66d",
+        "occurrences": [
+          {
+            "repo": "sharkdp/fd",
+            "path": "src/fmt/input.rs",
+            "start_line": 55,
+            "end_line": 56,
+            "normalized": "#[test]\nfn$name(){"
+          },
+          {
+            "repo": "BurntSushi/ripgrep",
+            "path": "crates/globset/src/pathutil.rs",
+            "start_line": 89,
+            "end_line": 90,
+            "normalized": "#[test]\nfn$name(){"
+          },
+          {
+            "repo": "BurntSushi/ripgrep",
+            "path": "crates/globset/src/pathutil.rs",
+            "start_line": 105,
+            "end_line": 106,
+            "normalized": "#[test]\nfn$name(){"
+          },
+          {
+            "repo": "BurntSushi/ripgrep",
+            "path": "crates/globset/src/pathutil.rs",
+            "start_line": 122,
+            "end_line": 123,
+            "normalized": "#[test]\nfn$name(){"
+          }
+        ]
+      },
+      {
+        "digest": "d14db3487bdc",
+        "occurrences": [
+          {
+            "repo": "BurntSushi/ripgrep",
+            "path": "crates/globset/src/pathutil.rs",
+            "start_line": 10,
+            "end_line": 11,
+            "normalized": "ifpath.is_empty(){\nreturnNone;"
+          },
+          {
+            "repo": "BurntSushi/ripgrep",
+            "path": "crates/ignore/src/pathutil.rs",
+            "start_line": 155,
+            "end_line": 156,
+            "normalized": "ifpath.is_empty(){\nreturnNone;"
+          }
+        ]
+      },
+      {
+        "digest": "6fb713a4a168",
+        "occurrences": [
+          {
+            "repo": "BurntSushi/ripgrep",
+            "path": "crates/globset/src/pathutil.rs",
+            "start_line": 88,
+            "end_line": 89,
+            "normalized": "($name:ident,$path:expr,$expected:expr)=>{\n#[test]"
+          },
+          {
+            "repo": "BurntSushi/ripgrep",
+            "path": "crates/globset/src/pathutil.rs",
+            "start_line": 121,
+            "end_line": 122,
+            "normalized": "($name:ident,$path:expr,$expected:expr)=>{\n#[test]"
+          }
+        ]
+      },
+      {
+        "digest": "1009ff6dba39",
+        "occurrences": [
+          {
+            "repo": "BurntSushi/ripgrep",
+            "path": "crates/ignore/src/pathutil.rs",
+            "start_line": 27,
+            "end_line": 28,
+            "normalized": "usestd::os::windows::fs::MetadataExt;\nusewinapi_util::file;"
+          },
+          {
+            "repo": "BurntSushi/ripgrep",
+            "path": "crates/ignore/src/pathutil.rs",
+            "start_line": 64,
+            "end_line": 65,
+            "normalized": "usestd::os::windows::fs::MetadataExt;\nusewinapi_util::file;"
+          }
+        ]
+      },
+      {
+        "digest": "4dcf8dcc1414",
+        "occurrences": [
+          {
+            "repo": "BurntSushi/ripgrep",
+            "path": "crates/ignore/src/pathutil.rs",
+            "start_line": 31,
+            "end_line": 32,
+            "normalized": "iffile::is_hidden(md.file_attributes()asu64){\nreturntrue;"
+          },
+          {
+            "repo": "BurntSushi/ripgrep",
+            "path": "crates/ignore/src/pathutil.rs",
+            "start_line": 71,
+            "end_line": 72,
+            "normalized": "iffile::is_hidden(md.file_attributes()asu64){\nreturntrue;"
+          }
+        ]
+      },
+      {
+        "digest": "a2e19476f41d",
+        "occurrences": [
+          {
+            "repo": "BurntSushi/ripgrep",
+            "path": "crates/ignore/src/pathutil.rs",
+            "start_line": 183,
+            "end_line": 184,
+            "normalized": "#[cfg(unix)]\n#[test]"
+          },
+          {
+            "repo": "BurntSushi/ripgrep",
+            "path": "crates/ignore/src/pathutil.rs",
+            "start_line": 211,
+            "end_line": 212,
+            "normalized": "#[cfg(unix)]\n#[test]"
+          }
+        ]
+      }
+    ],
+    "near_duplicate_watchlist": [
+      {
+        "kind": "same_function_name_different_api",
+        "repo": "BurntSushi/ripgrep",
+        "locations": [
+          {
+            "path": "crates/globset/src/pathutil.rs",
+            "function": "file_name",
+            "line_start": 9
+          },
+          {
+            "path": "crates/ignore/src/pathutil.rs",
+            "function": "file_name",
+            "line_start": 145
+          }
+        ],
+        "note": "同名辅助函数；前者基于 Cow<[u8]> + bstr，后者基于 Path/OsStr + memchr，非字面重复，需按调用域分组而非直接去重。"
+      },
+      {
+        "kind": "similar_escape_classification_loop",
+        "repo": "sharkdp/fd",
+        "locations": [
+          {
+            "path": "src/sanitize.rs",
+            "function": "write_sanitized",
+            "line_start": 27
+          },
+          {
+            "path": "src/hyperlink.rs",
+            "function": "encode",
+            "line_start": 24
+          }
+        ],
+        "note": "都以“安全字符直写 / 非安全字符按进制转义”分类；输出协议分别是终端转义与 URL 百分号编码，非等价实现。"
+      }
+    ]
+  },
+  "permissions": {
+    "training_eligible": false,
+    "production_enabled": false,
+    "formal_export_enabled": false,
+    "paid_teacher_api_used": false,
+    "env_or_secret_read": false,
+    "frozen_untouched": true,
+    "repo_changes_allowed": [
+      "reports/data_factory/P1_05_RS_SAMPLING_20261229.md",
+      "reports/data_factory/P1_05_RS_TARGETS_20261229.json"
+    ],
+    "git_add_commit_push_performed": false
+  },
+  "next_steps": [
+    "Provide network access or pre-materialized checkouts at the three pinned commits, with Rust >=1.90 for fd and Rust >=1.96 for ripgrep; run cargo metadata --locked --offline, cargo check, and cargo test with explicit features/targets.",
+    "For serde, materialize a full checkout and dependency cache (Rust 1.75 satisfies edition 2021 / rust-version 1.71); run package-level cargo test and record exact output.",
+    "Re-run duplicate-fragment indexing on full source trees only after checkout; current index is limited to 11 exact-blob files.",
+    "Keep all 12 targets at candidate-only status for human review; do not open training or formal export."
+  ]
+}
