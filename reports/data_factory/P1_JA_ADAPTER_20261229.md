@@ -160,3 +160,129 @@ OK (skipped=1)
   JA1–JA6 独立单模块/JUnit 行为夹具属于后续 P1-03（Java 单模块）工作；本单落地
   的是 P1 备料层的显式规则表、选择/绑定边界、静态拒绝与真实工具链探测/调用入口，
   未声称已完成 JA1–JA6 的行为级验收。
+
+
+---
+
+## 更正记录（2026-12-29：P1-03b Java 真实工具链校验切换）
+
+### 结论
+
+- 本单完成 P1-03b：`data_factory/language_adapters/java.py::detect_java_toolchain`
+  现可识别本机真实 JDK 21，并在工具链 `AVAILABLE` 时由
+  `verify_java_unit` 走真实 `javac` 编译/类型检查与真实 `java` 运行/JUnit
+  ConsoleLauncher 调用；工具链缺失或不兼容时继续显式降级 `UNKNOWN` /
+  `VERSION_MISMATCH`，不伪造编译或测试通过。
+- 对上一节（P1-03a 报告）的更正：当时本机确实没有 `javac`/`java`，因此记录为
+  “本机无 JDK、真实 JDK 测试跳过”；现在（2026-12-29 复测）本机已安装 OpenJDK 21，
+  该历史结论仅代表 P1-03a 当时状态，现由本节实测结果取代。历史正文按规则保留未改。
+- 本单只改了三份文件：`data_factory/language_adapters/java.py`、
+  `tests/test_p1_java_adapter.py`、本报告；未改其他既有代码/测试/TODO/配置。
+  （工作区中同时存在其他并行任务的未提交改动，如 Go/TS 适配器，本单未触碰。）
+- `training_eligible=false` 仍然恒置；正式导出保持关闭；冻结的 BIR v0.2 /
+  BCS v0.1 / lw 0.1 未动；未调用教师 API；未读取 `.env` 或密钥；未执行
+  `git add` / `commit` / `push`。
+
+### 真实工具链版本与探测实测
+
+本机实测（2026-12-29，非交互 shell 同样可解析）：
+
+- `javac -version`：`javac 21.0.13.1`
+- `java -version`：`openjdk version "21.0.13.1" 2026-11-17`
+  （`OpenJDK Runtime Environment (build 21.0.13.1+2-1-24.04.1-Ubuntu)`）
+- 解析路径：`/usr/bin/javac`、`/usr/bin/java`
+  （真实目标位于 `/usr/lib/jvm/java-21-openjdk-amd64/bin/`）。
+- `detect_java_toolchain(required_major=21)` 实测返回：
+  `status="AVAILABLE"`、`available=True`、`compatible=True`、
+  `required_major=21`、`javac_major=21`、`java_major=21`、
+  `javac_version="javac 21.0.13.1"`、
+  `java_version='openjdk version "21.0.13.1" 2026-11-17'`、
+  `toolchain_version="javac 21.0.13.1"`、`compile_capable=True`、
+  `run_capable=True`、`junit_capable=False`、`training_eligible=False`，
+  `reason="javac and java major 21 matched"`。
+- `JAVA_HOME` 未设置也可通过 PATH 命中；非交互空 PATH 实测由默认 JDK 目录回退
+  命中 `/usr/lib/jvm/java-1.21.0-openjdk-amd64/bin/{javac,java}`，同样
+  `status="AVAILABLE"`（`javac 21.0.13.1`）。
+- 关于 PATH（含题注中的 node 路径）：Java 适配器不调用 node/tsc；本单按
+  “稳健定位或显式记录”处理 `javac`/`java`：解析顺序为显式参数 →
+  显式 `env_path`（仅该路径，供缺失降级测试隔离）→ 进程 PATH →
+  `JAVA_HOME`/`JDK_HOME` → `JAVA_TOOLCHAIN_PATH` → 常见 JDK 目录
+  （`/usr/lib/jvm/*/bin`、`/usr/local/openjdk*/bin`、`/opt/java/*/bin`、
+  `~/.sdkman/...`、`~/.asdf/...`、`~/.jdks/...`），并在报告中记录实际解析到的
+  `javac_path`/`java_path`；缺失时在 `reason` 中记录搜索范围。
+- 官方 JUnit Console Launcher jar 本机未安装（`junit_capable=False`）；真实
+  JUnit 分支的测试仅用本机 `javac` 编译的本地 fixture jar 验证 `java` 子进程
+  调用与退出码分支，明确不是正式 JUnit，不作为生产认证证据。
+
+### 改动清单（P1-03b）
+
+| 文件 | 改动 |
+|---|---|
+| `data_factory/language_adapters/java.py` | `detect_java_toolchain` 增加 PATH / `JAVA_HOME` / `JDK_HOME` / `JAVA_TOOLCHAIN_PATH` / 常见 JDK 目录的稳健解析与候选对逐个探测（优先命中 required_major=21）；`javac_path`/`java_path` 与搜索范围写入报告；缺失、探测失败、无法解析、版本不符分别显式返回 `UNKNOWN`/`VERSION_MISMATCH` 与原因。`verify_java_unit` 真实调用路径未改语义。 |
+| `tests/test_p1_java_adapter.py` | 删除真实 JDK 测试的 `skipUnless`/`skipTest`：有 JDK 时实测真实编译与运行，无 JDK 或版本不符时断言显式降级；新增 4 项（PATH/JAVA_HOME 解析、真实类型检查失败与版本不符、真实 JUnit ConsoleLauncher 路径 fixture、真实工具链证据字段）。 |
+| `reports/data_factory/P1_JA_ADAPTER_20261229.md` | 追加本“更正记录”节，注明真实工具链版本、探测/降级/实测结果与测试改动。 |
+
+### 真实编译 / 类型检查 / 运行 / 测试路径实测
+
+工具链 `AVAILABLE` 时实测结果：
+
+| 场景 | 实测结果（javac 21.0.13.1 / java 21.0.13.1） |
+|---|---|
+| 真实编译+运行 `Hello` | `verify_java_unit(... main_class="Hello")` 返回 `status="PASSED"`；`compile.status="PASSED"`、`returncode=0`；`run.status="PASSED"`、`returncode=0`；stdout 为 `REAL_OK\n`；实际 argv 含 `-proc:none --release 21 -encoding UTF-8`。 |
+| 真实类型检查失败 | `int x = "not-an-int"` 交真实 `javac`：`status="FAILED"`、`compile.status="FAILED"`、`returncode=1`、`run.status="NOT_RUN"`；stderr 含 `error: incompatible types: String cannot be converted to int`。未伪造通过。 |
+| 真实版本不符降级 | 以本机 javac/java 显式路径、`required_major=22` 探测：`status="VERSION_MISMATCH"`、`compatible=False`、`compile_capable=False`；传入 `verify_java_unit` 返回 `status="UNKNOWN"`、`compile.status="UNKNOWN"`，`reason` 含 `version mismatch`。 |
+| 真实 JUnit 路径（缺 jar） | `test_class="MainTest"` 但未传 `junit_jar`：`compile.status="PASSED"`、`tests.status="UNKNOWN"`、整体 `status="UNKNOWN"`，`reason="JUnit launcher jar is unavailable; compile passed but tests were not run"`；绝不声称测试通过。 |
+| 真实 JUnit ConsoleLauncher 分支（fixture jar） | 用本机 `javac` 把本地 `ConsoleLauncher` fixture 编译为 jar 后，真实 `java -cp ... org.junit.platform.console.ConsoleLauncher --select-class ...` 退出 0 → `tests.status="PASSED"`（stdout 含 `FIXTURE_CONSOLE_OK`）；退出 1 → `tests.status="FAILED"`、整体 `status="FAILED"`。**这是本地 fixture，不是官方 JUnit，不作正式生产证据。** |
+| 真实工具链 → 证据绑定 | `verify_java_unit` 的 `PASSED` 回执绑定到行后 `java_evidence.toolchain_status="AVAILABLE"`、`verification_status="PASSED"`、`degraded=False`、`training_eligible=False`；`validate_java_row_binding` 通过。 |
+
+工具链缺失 / 注入降级覆盖（仍保留）：
+
+| 场景 | 断言 |
+|---|---|
+| 显式空 `env_path` | `detect_java_toolchain(env_path=tmp)` 返回 `status="UNKNOWN"`，`reason` 含 `missing toolchain` 与搜索范围；`verify_java_unit` 返回 `UNKNOWN`，`compile.status="UNKNOWN"`、`run.status="NOT_RUN"`。 |
+| PATH 为空、`JAVA_HOME` 指向假 JDK | 测试中清空 PATH 并临时设置 `JAVA_HOME`，probe 仍从 `JAVA_HOME/bin` 找到并返回 `AVAILABLE`；同一测试再传空 `env_path` 仍隔离为 `UNKNOWN`。 |
+| 假 javac 非零退出 / 退出 0 但无 class | 现有假脚本测试保留：分别得到 `FAILED` 与 `UNKNOWN`（`produced no class files`），不伪造通过。 |
+| 伪造 `AVAILABLE` 报告 | 缺 `javac_path`/`java_path`/`toolchain_version` 或 `compatible=False` 仍报 `INVALID_TOOLCHAIN_EVIDENCE`；`java_evidence` 仍拒绝无可用工具链时声称 `COMPILED/PASSED/FAILED`。 |
+| 版本不符注入报告 | 现有 `test_version_mismatch_degrades_and_forged_report_rejected` 保留：`VERSION_MISMATCH` 降级 `UNKNOWN`，伪造被拒。 |
+
+### 测试改动清单
+
+- 修改 `tests/test_p1_java_adapter.py::JavaToolchainTests.test_real_jdk_compile_and_run_when_available`：
+  移除 `@unittest.skipUnless(...)` 与 `self.skipTest(...)`；有 JDK 21 时实测真实编译/运行并断言
+  `PASSED`、返回码与 stdout；无 JDK 或版本不符时断言 `UNKNOWN`/`VERSION_MISMATCH`
+  与显式降级，不再 skip。
+- 新增 4 项测试（同一测试文件）：
+  - `test_probe_resolves_java_home_and_keeps_env_path_isolated`
+  - `test_real_toolchain_evidence_records_available_version`
+  - `test_real_toolchain_type_check_and_version_mismatch`
+  - `test_real_toolchain_junit_console_path_with_fixture_jar`
+- 未跳过、未放宽任何断言；原有 28 项测试全部保留（新增后本文件 32 项）。
+  测试代码不使用裸 `assert`，`-O` 下同样执行全部检查。
+
+### 验收数据（定向，不跑全量）
+
+```text
+$ .venv-df/bin/python -B -m unittest tests.test_p1_java_adapter tests.test_p0_02b_python_adapter_binding tests.test_p0_02c_four_rejections
+Ran 59 tests in 4.562s
+OK
+
+$ .venv-df/bin/python -O -B -m unittest tests.test_p1_java_adapter tests.test_p0_02b_python_adapter_binding tests.test_p0_02c_four_rejections
+Ran 59 tests in 5.031s
+OK
+```
+
+分文件计数：`tests.test_p1_java_adapter` 32 项、`tests.test_p0_02b_python_adapter_binding`
+12 项、`tests.test_p0_02c_four_rejections` 15 项，合计 59 项；常模与 `-O` 均
+`OK`（0 skipped，真实 JDK 项在本机实际执行）。
+
+### 未运行项与边界（如实披露）
+
+- 按本单口径只跑“本单 + 02b/02c”定向双模，未跑全量 460 常模/`-O`、D1/D2、
+  冻结全量审计；不将定向通过表述为全量通过。
+- 本机没有官方 JUnit Console Launcher jar（`junit_capable=False`），真实 JUnit
+  正式库测试未执行；仅用本地编译 fixture jar 验证了 `java` 子进程调用与退出码
+  分支，正式 JUnit 行为留待具备 jar 的环境复验。
+- 未改 BIR/BCS/lw 冻结格式与校验器，未改 coverage 口径，未批准任何新 Primitive，
+  正式导出保持关闭；`training_eligible=false` 始终写入。
+- 自查：对 `data_factory/language_adapters/java.py` 与 `tests/test_p1_java_adapter.py`
+  执行 `grep -n -w -E "flatten|chain|from_iterable"` 无命中（`exit=1`）。

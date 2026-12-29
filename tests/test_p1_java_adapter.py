@@ -9,11 +9,12 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
-import shutil
+import os
 import subprocess
 import sys
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 
 from data_factory.common.schema import digest
@@ -749,17 +750,200 @@ exit 0
             self.assertEqual(receipt["status"], "UNKNOWN")
             self.assertIn("produced no class files", receipt["reason"])
 
-    @unittest.skipUnless(shutil.which("javac") and shutil.which("java"),
-                         "JDK 21 not installed on this host")
     def test_real_jdk_compile_and_run_when_available(self):
         report = detect_java_toolchain(required_major=21)
-        if report["status"] != "AVAILABLE":
-            self.skipTest("installed JDK differs from required 21: " + report["reason"])
         source = ('public class Hello { public static void main(String[] a) '
                   '{ System.out.println("REAL_OK"); } }')
+        if report["status"] != "AVAILABLE":
+            self.assertIn(report["status"], ("UNKNOWN", "VERSION_MISMATCH"))
+            self.assertIs(report["available"], False)
+            self.assertIs(report["compatible"], False)
+            self.assertTrue(report["reason"].strip())
+            receipt = verify_java_unit(source, main_class="Hello", toolchain=report)
+            self.assertEqual(receipt["status"], "UNKNOWN")
+            self.assertEqual(receipt["compile"]["status"], "UNKNOWN")
+            self.assertEqual(receipt["run"]["status"], "NOT_RUN")
+            self.assertIs(receipt["training_eligible"], False)
+            bound = bind_java_row({"id": "real-hello"}, self.selection,
+                                  toolchain=report,
+                                  verification_status=receipt["status"],
+                                  source_digest=receipt["source_digest"])
+            self.assertIs(bound["training_eligible"], False)
+            self.assertIsNone(validate_java_row_binding(bound, self.selection))
+            return
+        self.assertIs(report["available"], True)
+        self.assertIs(report["compatible"], True)
+        self.assertEqual(report["required_major"], 21)
+        self.assertEqual(report["javac_major"], 21)
+        self.assertEqual(report["java_major"], 21)
+        self.assertTrue(report["javac_version"].startswith("javac 21."))
+        self.assertTrue(report["java_version"].startswith(("openjdk", "java")))
+        self.assertTrue(os.path.isfile(report["javac_path"]))
+        self.assertTrue(os.path.isfile(report["java_path"]))
         receipt = verify_java_unit(source, main_class="Hello", toolchain=report)
         self.assertEqual(receipt["status"], "PASSED")
+        self.assertEqual(receipt["compile"]["status"], "PASSED")
+        self.assertEqual(receipt["compile"]["returncode"], 0)
+        self.assertEqual(receipt["run"]["status"], "PASSED")
+        self.assertEqual(receipt["run"]["returncode"], 0)
         self.assertIn("REAL_OK", receipt["run"]["stdout"])
+        self.assertIs(receipt["training_eligible"], False)
+        bound = bind_java_row({"id": "real-hello"}, self.selection,
+                              toolchain=report,
+                              verification_status=receipt["status"],
+                              source_digest=receipt["source_digest"])
+        self.assertEqual(bound[JAVA_EVIDENCE_FIELD]["toolchain_status"],
+                         "AVAILABLE")
+        self.assertEqual(bound[JAVA_EVIDENCE_FIELD]["verification_status"],
+                         "PASSED")
+        self.assertIs(bound["training_eligible"], False)
+        self.assertIsNone(validate_java_row_binding(bound, self.selection))
+
+    def test_probe_resolves_java_home_and_keeps_env_path_isolated(self):
+        javac_body = ('if [ "$1" = "-version" ]; then echo "javac 21.0.1"; '
+                      'exit 0; fi\nexit 0\n')
+        java_body = ('if [ "$1" = "-version" ]; then\n'
+                     '  echo \'openjdk version "21.0.1" 2023-10-17\'\n'
+                     '  exit 0\nfi\nexit 0\n')
+        saved = {key: os.environ.get(key)
+                 for key in ("PATH", "JAVA_HOME", "JDK_HOME", "JAVA_TOOLCHAIN_PATH")}
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                jdk_bin = Path(tmp) / "jdk" / "bin"
+                jdk_bin.mkdir(parents=True)
+                javac, java, _ = self._write_fake_toolchain(
+                    jdk_bin, javac_body, java_body)
+                empty = Path(tmp) / "empty"
+                empty.mkdir()
+                os.environ["PATH"] = ""
+                os.environ["JAVA_HOME"] = str(Path(tmp) / "jdk")
+                os.environ.pop("JDK_HOME", None)
+                os.environ.pop("JAVA_TOOLCHAIN_PATH", None)
+                report = detect_java_toolchain(required_major=21)
+                self.assertEqual(report["status"], "AVAILABLE")
+                self.assertEqual(report["javac_path"], str(javac))
+                self.assertEqual(report["java_path"], str(java))
+                isolated = detect_java_toolchain(
+                    required_major=21, env_path=str(empty))
+                self.assertEqual(isolated["status"], "UNKNOWN")
+                self.assertIn("missing toolchain", isolated["reason"])
+        finally:
+            for key, value in saved.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
+
+    def test_real_toolchain_evidence_records_available_version(self):
+        report = detect_java_toolchain(required_major=21)
+        evidence = java_evidence(self.selection, toolchain=report)
+        self.assertEqual(evidence["toolchain_status"], report["status"])
+        self.assertEqual(evidence["toolchain_compatible"], report["compatible"])
+        self.assertEqual(evidence["toolchain_version"], report["toolchain_version"])
+        self.assertEqual(evidence["toolchain_reason"], report["reason"])
+        self.assertEqual(evidence["degraded"], report["status"] != "AVAILABLE")
+        if report["status"] == "AVAILABLE":
+            self.assertEqual(evidence["verification_status"], "NOT_RUN")
+            self.assertIs(evidence["degraded"], False)
+            self.assertTrue(evidence["toolchain_version"].startswith("javac 21."))
+        else:
+            self.assertEqual(evidence["verification_status"], "UNKNOWN")
+            self.assertIs(evidence["degraded"], True)
+        self.assertIs(evidence["training_eligible"], False)
+
+    def test_real_toolchain_type_check_and_version_mismatch(self):
+        report = detect_java_toolchain(required_major=21)
+        broken = ('public class Broken { public static void main(String[] a) '
+                  '{ int x = "not-an-int"; } }')
+        if report["status"] != "AVAILABLE":
+            self.assertIn(report["status"], ("UNKNOWN", "VERSION_MISMATCH"))
+            receipt = verify_java_unit(broken, main_class="Broken",
+                                       toolchain=report)
+            self.assertEqual(receipt["status"], "UNKNOWN")
+            self.assertEqual(receipt["compile"]["status"], "UNKNOWN")
+            self.assertNotEqual(receipt["status"], "PASSED")
+            return
+        wrong = detect_java_toolchain(
+            required_major=report["javac_major"] + 1,
+            javac_path=report["javac_path"], java_path=report["java_path"])
+        self.assertEqual(wrong["status"], "VERSION_MISMATCH")
+        self.assertIs(wrong["compatible"], False)
+        self.assertIs(wrong["compile_capable"], False)
+        degraded = verify_java_unit(self.CLEAN, main_class="Main",
+                                    toolchain=wrong)
+        self.assertEqual(degraded["status"], "UNKNOWN")
+        self.assertEqual(degraded["compile"]["status"], "UNKNOWN")
+        self.assertIn("version mismatch", degraded["reason"])
+        self.assertNotEqual(degraded["status"], "PASSED")
+        failed = verify_java_unit(broken, main_class="Broken", toolchain=report)
+        self.assertEqual(failed["status"], "FAILED")
+        self.assertEqual(failed["compile"]["status"], "FAILED")
+        self.assertNotEqual(failed["compile"]["returncode"], 0)
+        self.assertTrue(failed["compile"]["stderr"].strip())
+        self.assertEqual(failed["run"]["status"], "NOT_RUN")
+        self.assertIs(failed["training_eligible"], False)
+
+    def test_real_toolchain_junit_console_path_with_fixture_jar(self):
+        report = detect_java_toolchain(required_major=21)
+        source = "public class MainTest {}"
+        if report["status"] != "AVAILABLE":
+            receipt = verify_java_unit(source, test_class="MainTest",
+                                       toolchain=report)
+            self.assertEqual(receipt["status"], "UNKNOWN")
+            self.assertEqual(receipt["tests"]["status"], "UNKNOWN")
+            self.assertNotEqual(receipt["tests"]["status"], "PASSED")
+            return
+        missing = verify_java_unit(source, test_class="MainTest", toolchain=report)
+        self.assertEqual(missing["status"], "UNKNOWN")
+        self.assertEqual(missing["compile"]["status"], "PASSED")
+        self.assertEqual(missing["tests"]["status"], "UNKNOWN")
+        self.assertIn("JUnit launcher jar", missing["reason"])
+        launcher = (
+            "package org.junit.platform.console;\n"
+            "public class ConsoleLauncher {\n"
+            "  public static void main(String[] args) {\n"
+            "    boolean fail = false;\n"
+            "    for (String arg : args) {\n"
+            "      if (arg.contains(\"Fail\")) { fail = true; }\n"
+            "    }\n"
+            "    System.out.println(\"FIXTURE_CONSOLE_OK\");\n"
+            "    if (fail) { System.exit(1); }\n"
+            "  }\n"
+            "}\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src_dir = root / "src" / "org" / "junit" / "platform" / "console"
+            src_dir.mkdir(parents=True)
+            launcher_src = src_dir / "ConsoleLauncher.java"
+            launcher_src.write_text(launcher, encoding="utf-8")
+            fixture_classes = root / "fixture-classes"
+            fixture_classes.mkdir()
+            compiled = subprocess.run(
+                [report["javac_path"], "-proc:none", "--release", "21",
+                 "-encoding", "UTF-8", "-d", str(fixture_classes),
+                 str(launcher_src)],
+                capture_output=True, text=True, check=False)
+            self.assertEqual(compiled.returncode, 0, compiled.stderr)
+            fixture_jar = root / "junit-console-fixture.jar"
+            with zipfile.ZipFile(fixture_jar, "w") as archive:
+                for class_file in fixture_classes.rglob("*.class"):
+                    archive.write(class_file,
+                                  class_file.relative_to(fixture_classes).as_posix())
+            passed = verify_java_unit(source, test_class="MainTest",
+                                      junit_jar=str(fixture_jar), toolchain=report)
+            self.assertEqual(passed["status"], "PASSED")
+            self.assertEqual(passed["compile"]["status"], "PASSED")
+            self.assertEqual(passed["tests"]["status"], "PASSED")
+            self.assertIn("FIXTURE_CONSOLE_OK", passed["tests"]["stdout"])
+            failed = verify_java_unit("public class FailTest {}",
+                                      test_class="FailTest",
+                                      junit_jar=str(fixture_jar), toolchain=report)
+            self.assertEqual(failed["status"], "FAILED")
+            self.assertEqual(failed["compile"]["status"], "PASSED")
+            self.assertEqual(failed["tests"]["status"], "FAILED")
+            self.assertEqual(failed["tests"]["returncode"], 1)
+            self.assertIs(failed["training_eligible"], False)
 
 
 class JavaBindingTests(JavaTestBase):

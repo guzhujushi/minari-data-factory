@@ -7,19 +7,21 @@ adapter or Python rules. Java primitives and wrappers, overloads, generics,
 throws, null contracts and resource owners are checked explicitly; any missing
 table entry or unresolved match is rejected rather than guessed.
 
-Toolchain probing is local and read-only. When javac/java is missing or its
-major version differs from the profile, verification degrades explicitly to
-UNKNOWN with a recorded reason and never fabricates compile or test success.
+Toolchain probing is local and read-only. It resolves explicit paths, PATH,
+JAVA_HOME/JDK_HOME and common JDK locations, recording the resolved paths.
+When javac/java is missing or its major version differs from the profile,
+verification degrades explicitly to UNKNOWN with a recorded reason and never
+fabricates compile or test success.
 Every bound row carries training_eligible=False; no frozen BIR/BCS/lw wire
 format is changed.
 """
 from __future__ import annotations
 
+import glob
 import hashlib
 import json
 import os
 import re
-import shutil
 import subprocess
 import tempfile
 from collections.abc import Mapping
@@ -834,73 +836,185 @@ def _run_version(path, timeout_seconds):
     return output, None
 
 
-def _resolve_executable(explicit, name, env_path):
-    if explicit is None:
-        return shutil.which(name, path=env_path)
-    if not isinstance(explicit, str) or not explicit.strip():
+_DEFAULT_JAVA_SEARCH_PATTERNS = (
+    "/usr/lib/jvm/*/bin",
+    "/usr/local/openjdk*/bin",
+    "/usr/local/opt/openjdk*/bin",
+    "/opt/java/*/bin",
+    "~/.sdkman/candidates/java/current/bin",
+    "~/.asdf/installs/java/*/bin",
+    "~/.jdks/*/bin",
+)
+
+
+def _executable_file(path):
+    if not isinstance(path, str) or not path.strip():
         return None
-    if not os.path.isfile(explicit) or not os.access(explicit, os.X_OK):
+    if not os.path.isfile(path) or not os.access(path, os.X_OK):
         return None
-    return explicit
+    return path
+
+
+def _java_search_dirs(env_path=None):
+    if env_path is not None:
+        raw_dirs = [part for part in str(env_path).split(os.pathsep) if part]
+    else:
+        raw_dirs = [part for part in os.environ.get("PATH", "").split(os.pathsep)
+                    if part]
+        for key in ("JAVA_HOME", "JDK_HOME"):
+            home = os.environ.get(key)
+            if home:
+                raw_dirs.append(os.path.join(os.path.expanduser(home), "bin"))
+        extra = os.environ.get("JAVA_TOOLCHAIN_PATH")
+        if extra:
+            for entry in extra.split(os.pathsep):
+                if not entry:
+                    continue
+                home = os.path.expanduser(entry)
+                bin_dir = os.path.join(home, "bin")
+                if (os.path.isfile(os.path.join(bin_dir, "javac"))
+                        or os.path.isfile(os.path.join(bin_dir, "java"))):
+                    raw_dirs.append(bin_dir)
+                else:
+                    raw_dirs.append(home)
+        for pattern in _DEFAULT_JAVA_SEARCH_PATTERNS:
+            raw_dirs.extend(sorted(glob.glob(os.path.expanduser(pattern))))
+    dirs, seen = [], set()
+    for directory in raw_dirs:
+        if not directory or not os.path.isdir(directory):
+            continue
+        marker = os.path.realpath(directory)
+        if marker in seen:
+            continue
+        seen.add(marker)
+        dirs.append(directory)
+    return dirs
+
+
+def _resolve_executable(explicit, name, search_dirs):
+    if explicit is not None:
+        return _executable_file(explicit)
+    for directory in search_dirs:
+        resolved = _executable_file(os.path.join(directory, name))
+        if resolved is not None:
+            return resolved
+    return None
+
+
+def _java_toolchain_candidates(javac_path, java_path, search_dirs):
+    if javac_path is not None or java_path is not None:
+        return [(_resolve_executable(javac_path, "javac", search_dirs),
+                 _resolve_executable(java_path, "java", search_dirs))]
+    candidates, seen = [], set()
+    for directory in search_dirs:
+        javac = _executable_file(os.path.join(directory, "javac"))
+        java = _executable_file(os.path.join(directory, "java"))
+        if javac is None and java is None:
+            continue
+        pair = (javac, java)
+        if pair not in seen:
+            seen.add(pair)
+            candidates.append(pair)
+    return candidates
+
+
+def _toolchain_probe_values(javac, java, javac_output, java_output):
+    javac_lines = (javac_output or "").strip().splitlines()
+    java_lines = (java_output or "").strip().splitlines()
+    javac_version = javac_lines[0] if javac_lines else None
+    return {
+        "javac_path": javac, "java_path": java,
+        "javac_version": javac_version,
+        "java_version": java_lines[0] if java_lines else None,
+        "javac_major": _parse_javac_major(javac_output or ""),
+        "java_major": _parse_java_major(java_output or ""),
+        "toolchain_version": javac_version,
+    }
 
 
 def detect_java_toolchain(*, javac_path=None, java_path=None,
                           required_major=None, env_path=None,
                           timeout_seconds=10):
-    """Probe local javac/java; never claims available when missing or mismatched."""
+    """Probe local javac/java via explicit paths, PATH, JAVA_HOME and JDK dirs.
+
+    Never claims available when missing, unrunnable or version-mismatched; the
+    resolved paths and the search scope are always recorded in the report.
+    """
     if required_major is None:
         required_major = JAVA_RULES["toolchain"]["required_major"]
     if type(required_major) is not int or required_major <= 0:
         _reject("INVALID_FIELD", "required_major must be a positive integer",
                 field="required_major")
-    resolved_javac = _resolve_executable(javac_path, "javac", env_path)
-    resolved_java = _resolve_executable(java_path, "java", env_path)
+    search_dirs = _java_search_dirs(env_path)
+    candidates = _java_toolchain_candidates(javac_path, java_path, search_dirs)
     result = {
         "status": "UNKNOWN", "available": False, "compatible": False,
         "required_major": required_major, "javac_major": None, "java_major": None,
         "javac_version": None, "java_version": None, "toolchain_version": None,
-        "javac_path": resolved_javac, "java_path": resolved_java, "reason": "",
+        "javac_path": None, "java_path": None, "reason": "",
         "compile_capable": False, "run_capable": False, "junit_capable": False,
         "training_eligible": False,
     }
-    missing = [name for name, path in (("javac", resolved_javac), ("java", resolved_java))
-               if path is None]
-    if missing:
-        result["reason"] = "missing toolchain executable(s): " + ", ".join(missing)
+    javac_found = next((j for j, _ in candidates if j is not None), None)
+    java_found = next((v for _, v in candidates if v is not None), None)
+    result["javac_path"] = javac_found
+    result["java_path"] = java_found
+    complete = [(j, v) for j, v in candidates if j and v]
+    if not complete:
+        missing = [name for name, found in (("javac", javac_found),
+                                             ("java", java_found))
+                   if found is None]
+        where = ("the explicit env_path" if env_path is not None
+                 else "PATH, JAVA_HOME and default JDK locations")
+        result["reason"] = ("missing toolchain executable(s): " + ", ".join(missing)
+                            + "; searched " + where
+                            + "; no compile or test was run")
         return result
-    javac_output, javac_error = _run_version(resolved_javac, timeout_seconds)
-    java_output, java_error = _run_version(resolved_java, timeout_seconds)
-    if javac_error or java_error:
-        parts = []
-        if javac_error:
-            parts.append("javac: " + javac_error)
-        if java_error:
-            parts.append("java: " + java_error)
-        result["reason"] = "toolchain version probe failed: " + "; ".join(parts)
+    first_mismatch = None
+    first_probe_error = None
+    first_parse_error = None
+    for javac, java in complete:
+        javac_output, javac_error = _run_version(javac, timeout_seconds)
+        java_output, java_error = _run_version(java, timeout_seconds)
+        if javac_error or java_error:
+            parts = []
+            if javac_error:
+                parts.append("javac: " + javac_error)
+            if java_error:
+                parts.append("java: " + java_error)
+            if first_probe_error is None:
+                first_probe_error = "; ".join(parts)
+            continue
+        values = _toolchain_probe_values(javac, java, javac_output, java_output)
+        if values["javac_major"] is None or values["java_major"] is None:
+            if first_parse_error is None:
+                first_parse_error = values
+            continue
+        if (values["javac_major"] != required_major
+                or values["java_major"] != required_major):
+            if first_mismatch is None:
+                first_mismatch = values
+            continue
+        result.update(values)
+        result.update({
+            "status": "AVAILABLE", "available": True, "compatible": True,
+            "compile_capable": True, "run_capable": True,
+            "reason": "javac and java major %s matched" % required_major,
+        })
         return result
-    javac_major = _parse_javac_major(javac_output or "")
-    java_major = _parse_java_major(java_output or "")
-    javac_lines = (javac_output or "").strip().splitlines()
-    java_lines = (java_output or "").strip().splitlines()
-    result["javac_version"] = javac_lines[0] if javac_lines else None
-    result["java_version"] = java_lines[0] if java_lines else None
-    result["javac_major"] = javac_major
-    result["java_major"] = java_major
-    result["toolchain_version"] = result["javac_version"]
-    if javac_major is None or java_major is None:
-        result["reason"] = "could not parse javac/java version output"
-        return result
-    if javac_major != required_major or java_major != required_major:
+    if first_mismatch is not None:
+        result.update(first_mismatch)
         result["status"] = "VERSION_MISMATCH"
         result["reason"] = ("toolchain version mismatch: javac major %s, "
                             "java major %s, required %s" % (
-                                javac_major, java_major, required_major))
+                                first_mismatch["javac_major"],
+                                first_mismatch["java_major"], required_major))
         return result
-    result.update({
-        "status": "AVAILABLE", "available": True, "compatible": True,
-        "compile_capable": True, "run_capable": True,
-        "reason": "javac and java major %s matched" % required_major,
-    })
+    if first_probe_error is not None:
+        result["reason"] = "toolchain version probe failed: " + first_probe_error
+        return result
+    result.update(first_parse_error or {})
+    result["reason"] = "could not parse javac/java version output"
     return result
 
 
