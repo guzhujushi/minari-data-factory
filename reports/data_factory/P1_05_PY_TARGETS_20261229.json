@@ -1,0 +1,904 @@
+{
+  "schema_version": "p1-05-python-targets/1",
+  "task": "P1-05e",
+  "language": "Python",
+  "generated_date": "2026-12-29",
+  "timezone": "Asia/Shanghai",
+  "approved_sources_file": "docs/REAL_REPO_APPROVED_SOURCES.md",
+  "approved_python_sources": [
+    {
+      "full_name": "pallets/flask",
+      "license": "BSD-3-Clause"
+    },
+    {
+      "full_name": "pallets/click",
+      "license": "BSD-3-Clause"
+    },
+    {
+      "full_name": "psf/requests",
+      "license": "Apache-2.0"
+    }
+  ],
+  "policy": {
+    "training_eligible": false,
+    "production_permissions": "closed",
+    "formal_export": "closed",
+    "freeze_untouched": true,
+    "teacher_api_called": false,
+    "env_or_secrets_read": false,
+    "git_add_commit_push_performed": false,
+    "existing_code_tests_todo_modified": false,
+    "unapproved_sources_used": false,
+    "only_new_repo_files": [
+      "reports/data_factory/P1_05_PY_SAMPLING_20261229.md",
+      "reports/data_factory/P1_05_PY_TARGETS_20261229.json"
+    ],
+    "full_project_unittest_suite_run": false,
+    "full_project_unittest_suite_note": "本任务只新增报告与 JSON，未改既有代码/测试/TODO；不宣称项目全量 unittest 双模或 D1/D2 通过。"
+  },
+  "toolchain": {
+    "git_version": "git version 2.43.0",
+    "python_version": "Python 3.12.3",
+    "system_python": "/usr/bin/python3",
+    "pytest_version": "pytest 9.1.1",
+    "pytest_python": "/home/guzhujushi/trimum/.venv/bin/python",
+    "pip_version_system": "pip 24.0",
+    "system_build_tools": {
+      "setuptools": "68.1.2",
+      "wheel": "0.42.0"
+    },
+    "flit_core_available": false,
+    "pytest_httpbin_available": false,
+    "network_clone_available": false
+  },
+  "source_fetch": {
+    "online_clone_attempts": [
+      {
+        "repo": "pallets/flask",
+        "command": "git clone --depth 1 https://github.com/pallets/flask.git flask",
+        "cwd": "/tmp/p1_05_py_sampling_20261229",
+        "status": "FAILED",
+        "exit_code": 128,
+        "stderr": "fatal: unable to access 'https://github.com/pallets/flask.git/': Could not resolve host: github.com"
+      },
+      {
+        "repo": "pallets/click",
+        "command": "git clone --depth 1 https://github.com/pallets/click.git click",
+        "cwd": "/tmp/p1_05_py_sampling_20261229",
+        "status": "FAILED",
+        "exit_code": 128,
+        "stderr": "fatal: unable to access 'https://github.com/pallets/click.git/': Could not resolve host: github.com"
+      },
+      {
+        "repo": "psf/requests",
+        "command": "git clone --depth 1 https://github.com/psf/requests.git requests",
+        "cwd": "/tmp/p1_05_py_sampling_20261229",
+        "status": "FAILED",
+        "exit_code": 128,
+        "stderr": "fatal: unable to access 'https://github.com/psf/requests.git/': Could not resolve host: github.com"
+      }
+    ],
+    "escalation_retry": "approval request failed",
+    "unapproved_sources_used": false,
+    "offline_fallback": [
+      {
+        "repo": "pallets/click",
+        "existing_same_origin_snapshot": "~/Minari/bundles/click-decorator/repo",
+        "verified_origin": "https://github.com/pallets/click.git",
+        "clone_command": "git clone --depth 1 file:///home/guzhujushi/Minari/bundles/click-decorator/repo /tmp/p1_05_py_sampling_20261229/click",
+        "status": "SUCCESS",
+        "shallow": true
+      },
+      {
+        "repo": "psf/requests",
+        "existing_same_origin_snapshot": "~/Minari/bundles/requests-api/repo",
+        "verified_origin": "https://github.com/psf/requests.git",
+        "clone_command": "git clone --depth 1 file:///home/guzhujushi/Minari/bundles/requests-api/repo /tmp/p1_05_py_sampling_20261229/requests",
+        "status": "SUCCESS",
+        "shallow": true
+      }
+    ],
+    "github_read_only_connector_note": "在线 clone 被沙箱 DNS 阻断且提权失败后，仅用 GitHub 只读连接器核对当前上游 HEAD、Flask pyproject/LICENSE、click/requests compare 状态；未将连接器内容冒充本地 clone 或测试执行结果。"
+  },
+  "repositories": [
+    {
+      "id": "flask",
+      "full_name": "pallets/flask",
+      "license": "BSD-3-Clause",
+      "clone_url": "https://github.com/pallets/flask.git",
+      "current_upstream_head": "49943b5a94413a530761350f04e896f76e8d620e",
+      "current_upstream_head_date": "2026-10-30T15:05:20Z",
+      "current_upstream_head_subject": "add `versionchanged` for ctx signature change (#6176)",
+      "pyproject_version": "3.2.0.dev",
+      "pyproject_requires_python": ">=3.11",
+      "build_system": "flit_core>=3.11,<4; backend flit_core.buildapi",
+      "license_file": "LICENSE.txt",
+      "license_blob_sha": "9d227a0cc43c3268d15722b763bd94ad298645a1",
+      "clone": {
+        "status": "FAILED_NETWORK",
+        "checkout_path": null,
+        "local_same_origin_snapshot": null
+      },
+      "build": {
+        "status": "NOT_EXECUTED",
+        "reason": "在线 clone DNS 失败、提权失败，且无本机同源快照；另 flit_core 未安装且离线不可下载"
+      },
+      "tests": {
+        "status": "NOT_EXECUTED",
+        "reason": "无本地 checkout，不能运行原仓 pytest；未使用其他版本 wheel 冒充仓库测试"
+      },
+      "target_count": 0,
+      "conclusion": "BLOCKED（无本地源码与测试执行；仅只读连接器确认当前 HEAD/元数据）"
+    },
+    {
+      "id": "click",
+      "full_name": "pallets/click",
+      "license": "BSD-3-Clause",
+      "clone_url": "https://github.com/pallets/click.git",
+      "tested_commit": "08b803cf32ceb2ae6a772c62d5da42757a897d44",
+      "tested_commit_date": "2026-11-16T09:03:40-08:00",
+      "tested_commit_subject": "Python 3.11 cleanups (#3921)",
+      "current_upstream_head": "fb0a8e1a6283e5267478120a6cc0a01909fff3b0",
+      "current_upstream_head_date": "2026-12-26T08:45:46Z",
+      "current_upstream_head_subject": "Organize tests 1 (#3942)",
+      "commits_behind_current_head": 44,
+      "snapshot_provenance": "~/Minari/bundles/click-decorator/repo (origin verified https://github.com/pallets/click.git)",
+      "checkout_path": "/tmp/p1_05_py_sampling_20261229/click",
+      "shallow": true,
+      "pyproject_version": "8.6.0.dev",
+      "pyproject_requires_python": ">=3.11",
+      "build_system": "flit_core>=3.11,<4; backend flit_core.buildapi",
+      "license_file": "LICENSE.txt",
+      "license_blob_sha": "d12a849186982399c537c5b9a8fd77bf2edd8eab",
+      "source_counts": {
+        "py_files": 17,
+        "lines": 12823
+      },
+      "build": {
+        "status": "BLOCKED_MISSING_BUILD_BACKEND",
+        "command": "PYTHONPATH=src /home/guzhujushi/trimum/.venv/bin/python -m pip wheel --no-build-isolation --no-deps --no-index . -w /tmp/p1_05_py_sampling_20261229/wheelhouse_click",
+        "exit_code": 2,
+        "error": "BackendUnavailable: Cannot import 'flit_core.buildapi'",
+        "reason": "flit_core>=3.11,<4 未安装且环境离线，不能进行隔离构建"
+      },
+      "tests": {
+        "status": "FULL_DEFAULT_SUITE_PASSED",
+        "command": "PYTHONPATH=src /home/guzhujushi/trimum/.venv/bin/python -m pytest -q",
+        "exit_code": 0,
+        "result": "2628 passed, 24 skipped, 31000 deselected, 1 xfailed in 4.70s",
+        "notes": "pyproject addopts 为 -m 'not stress'，31000 项为未运行的 stress 测试；另执行 6 个目标测试组，29 passed in 0.07s",
+        "targeted_command": "PYTHONPATH=src /home/guzhujushi/trimum/.venv/bin/python -m pytest -q tests/test_utils/test_echo.py::test_echo tests/test_formatting.py::test_wrap_text_visible_width tests/test_formatting.py::test_wrap_text_keeps_words_whole tests/test_parser.py::test_split_arg_string tests/test_types/test_IntRange.py tests/test_basic.py::test_choice_option tests/test_utils/test_confirm.py::test_confirm_repeat",
+        "targeted_result": "29 passed in 0.07s"
+      },
+      "target_count": 6,
+      "conclusion": "构建受 flit_core 缺失阻塞；默认非 stress 测试全绿（2628 passed）；目标测试已实测通过。"
+    },
+    {
+      "id": "requests",
+      "full_name": "psf/requests",
+      "license": "Apache-2.0",
+      "clone_url": "https://github.com/psf/requests.git",
+      "tested_commit": "3c7baaa05ab4aa49cc819ce3a819d260de19c157",
+      "tested_commit_date": "2026-10-26T11:14:41-06:00",
+      "tested_commit_subject": "Bump the actions group with 4 updates (#7636)",
+      "current_upstream_head": "c184a0aa7339f34552864ca8adcd1b9b5191e9ea",
+      "current_upstream_head_date": "2026-12-28T18:52:25Z",
+      "current_upstream_head_subject": "Bump https://github.com/astral-sh/ruff-pre-commit from v0.16.4 to 0.17.8 in the pre-commit group across 1 directory (#7619)",
+      "commits_behind_current_head": 5,
+      "snapshot_provenance": "~/Minari/bundles/requests-api/repo (origin verified https://github.com/psf/requests.git)",
+      "checkout_path": "/tmp/p1_05_py_sampling_20261229/requests",
+      "shallow": true,
+      "pyproject_version": "2.34.2",
+      "pyproject_requires_python": ">=3.10",
+      "build_system": "setuptools>=61.0; backend setuptools.build_meta",
+      "license_file": "LICENSE",
+      "license_blob_sha": "67db8588217f266eb561f75fae738656325deac9",
+      "source_counts": {
+        "py_files": 19,
+        "lines": 6394
+      },
+      "build": {
+        "status": "PASSED",
+        "command": "/usr/bin/python3 -m pip wheel --no-build-isolation --no-deps --no-index . -w /tmp/p1_05_py_sampling_20261229/wheelhouse_requests",
+        "exit_code": 0,
+        "artifact": "requests-2.34.2-py3-none-any.whl",
+        "artifact_path": "/tmp/p1_05_py_sampling_20261229/wheelhouse_requests/requests-2.34.2-py3-none-any.whl",
+        "artifact_size_bytes": 72640,
+        "artifact_sha256": "3c9834ce61a66a50a4ad2716fadd999d8b55353a1892a0201974046ef3d5c107"
+      },
+      "tests": {
+        "status": "PARTIAL_ENV_BLOCKED",
+        "command": "PYTHONPATH=src:/usr/lib/python3/dist-packages /home/guzhujushi/trimum/.venv/bin/python -m pytest -q",
+        "exit_code": 1,
+        "result": "29 failed, 385 passed, 15 skipped, 1 xfailed, 32 warnings, 205 errors in 5.95s",
+        "failure_triage": {
+          "failed_29": "全部由沙箱禁止 socket 创建导致 PermissionError: [Errno 1] Operation not permitted：25 项 testserver 因而 AttributeError server_sock，4 项 outbound connection timeout 直接报 Operation not permitted",
+          "errors_205": "缺少 pytest-httpbin 插件，tests/conftest.py::httpbin 覆盖形成 recursive dependency involving fixture 'httpbin'",
+          "not_a_repo_regression_claim": "未获全量绿灯；不把这 29+205 项写成通过"
+        },
+        "targeted_commands": [
+          {
+            "command": "PYTHONPATH=src:/usr/lib/python3/dist-packages /home/guzhujushi/trimum/.venv/bin/python -m pytest -q tests/test_requests.py::TestPreparingURLs::test_preparing_bad_url tests/test_requests.py::TestRequests::test_invalid_url tests/test_requests.py::TestPreparingURLs::test_preparing_url",
+            "result": "23 passed in 0.09s"
+          },
+          {
+            "command": "PYTHONPATH=src:/usr/lib/python3/dist-packages /home/guzhujushi/trimum/.venv/bin/python -m pytest -q tests/test_utils.py::TestSuperLen tests/test_utils.py::TestToKeyValList tests/test_utils.py::test_parse_header_links tests/test_utils.py::test_get_encoding_from_headers tests/test_structures.py",
+            "result": "54 passed, 1 skipped in 0.10s"
+          }
+        ],
+        "supplemental": {
+          "tests/test_utils.py": "216 passed, 13 skipped in 0.25s",
+          "tests/test_structures.py": "24 passed in 0.04s"
+        }
+      },
+      "target_count": 6,
+      "conclusion": "wheel 构建通过（sha256 3c9834ce...）；完整测试受沙箱 socket 与缺失 pytest-httpbin 阻塞（29 failed/205 errors），目标纯逻辑测试 54+23 项通过。"
+    }
+  ],
+  "target_summary": {
+    "total": 12,
+    "by_repo": {
+      "pallets/click": 6,
+      "psf/requests": 6,
+      "pallets/flask": 0
+    },
+    "by_path_type": {
+      "normal": 4,
+      "boundary": 4,
+      "error": 4
+    },
+    "executed_test_targets": 12,
+    "distinct_target_token_sha256": 12,
+    "flask_quota_note": "Flask 在线克隆失败且无本机同源 checkout；未用未执行/缓存 wheel 硬凑 4+4+4，12 个名额全部给已实测通过的目标。"
+  },
+  "targets": [
+    {
+      "id": "PY-01",
+      "repo": "pallets/click",
+      "commit": "08b803cf32ceb2ae6a772c62d5da42757a897d44",
+      "file": "src/click/utils.py",
+      "file_blob_sha": "6021c96c9d66b115b118f080e3cf96b73856258a",
+      "symbol": "click.utils.echo",
+      "qualified_symbol": "echo",
+      "lines": [
+        236,
+        330
+      ],
+      "path_type": "normal",
+      "behavior_summary": "输出 Unicode/bytes/自定义对象到文本或二进制流，处理 nl、err、颜色剥离与 flush；覆盖正常输出主路径。",
+      "source_quote": "Print a message and newline to stdout or a file. This should be used instead of print because it provides better support for different data, files, and environments.",
+      "test_evidence": [
+        {
+          "node": "tests/test_utils/test_echo.py::test_echo",
+          "kind": "existing_upstream_test",
+          "command": "PYTHONPATH=src /home/guzhujushi/trimum/.venv/bin/python -m pytest -q tests/test_utils/test_echo.py::test_echo tests/test_formatting.py::test_wrap_text_visible_width tests/test_formatting.py::test_wrap_text_keeps_words_whole tests/test_parser.py::test_split_arg_string tests/test_types/test_IntRange.py tests/test_basic.py::test_choice_option tests/test_utils/test_confirm.py::test_confirm_repeat",
+          "result": "passed in combined 29-test batch (0.07s)",
+          "test_quote": "assert bytes == b\"\\xe2\\x98\\x83\\nDD\\n42ax\""
+        }
+      ],
+      "target_token_count": 242,
+      "target_token_sha256": "936068f93fc78c844b610d84492d41f88bffaa3054705104dab59342cba66831",
+      "repeated_12_token_windows": 26,
+      "cross_file_repeated_windows": 26,
+      "cross_repo_repeated_windows": 0
+    },
+    {
+      "id": "PY-02",
+      "repo": "pallets/click",
+      "commit": "08b803cf32ceb2ae6a772c62d5da42757a897d44",
+      "file": "src/click/formatting.py",
+      "file_blob_sha": "b9f86b798eeaf92a50175695b23d58b8f37a28a6",
+      "symbol": "click.formatting.wrap_text",
+      "qualified_symbol": "wrap_text",
+      "lines": [
+        31,
+        116
+      ],
+      "path_type": "normal",
+      "behavior_summary": "按可见宽度换行，支持初始/后续缩进与保留段落；不切断连字符词或超长词，ANSI 转义不计入宽度。",
+      "source_quote": "Lines no longer break within a hyphenated word or a long word. A word wider than width goes on a line of its own.",
+      "test_evidence": [
+        {
+          "node": "tests/test_formatting.py::test_wrap_text_visible_width",
+          "kind": "existing_upstream_test",
+          "command": "PYTHONPATH=src /home/guzhujushi/trimum/.venv/bin/python -m pytest -q tests/test_utils/test_echo.py::test_echo tests/test_formatting.py::test_wrap_text_visible_width tests/test_formatting.py::test_wrap_text_keeps_words_whole tests/test_parser.py::test_split_arg_string tests/test_types/test_IntRange.py tests/test_basic.py::test_choice_option tests/test_utils/test_confirm.py::test_confirm_repeat",
+          "result": "passed in combined 29-test batch (0.07s)",
+          "test_quote": "assert styled_visible == plain.splitlines()"
+        },
+        {
+          "node": "tests/test_formatting.py::test_wrap_text_keeps_words_whole",
+          "kind": "existing_upstream_test",
+          "command": "PYTHONPATH=src /home/guzhujushi/trimum/.venv/bin/python -m pytest -q tests/test_utils/test_echo.py::test_echo tests/test_formatting.py::test_wrap_text_visible_width tests/test_formatting.py::test_wrap_text_keeps_words_whole tests/test_parser.py::test_split_arg_string tests/test_types/test_IntRange.py tests/test_basic.py::test_choice_option tests/test_utils/test_confirm.py::test_confirm_repeat",
+          "result": "passed in combined 29-test batch (0.07s)",
+          "test_quote": "assert click.formatting.wrap_text(text, width).splitlines() == expected"
+        }
+      ],
+      "target_token_count": 337,
+      "target_token_sha256": "b2862b17ecac2f76e90eb63b1443ce20d04767a35a5dac351a097ced6e4adbb5",
+      "repeated_12_token_windows": 0,
+      "cross_file_repeated_windows": 0,
+      "cross_repo_repeated_windows": 0
+    },
+    {
+      "id": "PY-03",
+      "repo": "pallets/click",
+      "commit": "08b803cf32ceb2ae6a772c62d5da42757a897d44",
+      "file": "src/click/shell_completion.py",
+      "file_blob_sha": "9cf231499c6fb94993ad4c6ad31922f286983918",
+      "symbol": "click.shell_completion.split_arg_string",
+      "qualified_symbol": "split_arg_string",
+      "lines": [
+        598,
+        631
+      ],
+      "path_type": "boundary",
+      "behavior_summary": "按 shell 规则拆分补全参数串；在未闭合引号或尾部反斜杠等不完整输入上回退为 partial token，不抛错。",
+      "source_quote": "Ignores a missing closing quote or incomplete escape sequence and uses the partial token as-is.",
+      "test_evidence": [
+        {
+          "node": "tests/test_parser.py::test_split_arg_string",
+          "kind": "existing_upstream_test",
+          "command": "PYTHONPATH=src /home/guzhujushi/trimum/.venv/bin/python -m pytest -q tests/test_utils/test_echo.py::test_echo tests/test_formatting.py::test_wrap_text_visible_width tests/test_formatting.py::test_wrap_text_keeps_words_whole tests/test_parser.py::test_split_arg_string tests/test_types/test_IntRange.py tests/test_basic.py::test_choice_option tests/test_utils/test_confirm.py::test_confirm_repeat",
+          "result": "passed (5 parametrized cases) in combined 29-test batch (0.07s)",
+          "test_quote": "assert split_arg_string(value) == expect"
+        }
+      ],
+      "target_token_count": 80,
+      "target_token_sha256": "934345eeae2839061fda93c26faa0f2fc4942409bae3b011f9e72c4ffbf894ed",
+      "repeated_12_token_windows": 0,
+      "cross_file_repeated_windows": 0,
+      "cross_repo_repeated_windows": 0
+    },
+    {
+      "id": "PY-04",
+      "repo": "pallets/click",
+      "commit": "08b803cf32ceb2ae6a772c62d5da42757a897d44",
+      "file": "src/click/types.py",
+      "file_blob_sha": "5d11e9f5b313f4cde1b893e07b201acc3f11d423",
+      "symbol": "click.types._NumberRangeBase.convert",
+      "qualified_symbol": "_NumberRangeBase.convert",
+      "lines": [
+        637,
+        668
+      ],
+      "path_type": "boundary",
+      "behavior_summary": "处理数值范围边界：闭/开区间比较、clamp 模式下钳位到边界，以及越界时抛出 BadParameter。",
+      "source_quote": "if self.clamp: ... return self._clamp(min, 1, self.min_open) ... if lt_min or gt_max: self.fail(...)",
+      "test_evidence": [
+        {
+          "node": "tests/test_types/test_IntRange.py::test_range",
+          "kind": "existing_upstream_test",
+          "command": "PYTHONPATH=src /home/guzhujushi/trimum/.venv/bin/python -m pytest -q tests/test_utils/test_echo.py::test_echo tests/test_formatting.py::test_wrap_text_visible_width tests/test_formatting.py::test_wrap_text_keeps_words_whole tests/test_parser.py::test_split_arg_string tests/test_types/test_IntRange.py tests/test_basic.py::test_choice_option tests/test_utils/test_confirm.py::test_confirm_repeat",
+          "result": "passed (whole test_IntRange.py file run) in combined 29-test batch (0.07s)",
+          "test_quote": "assert type.convert(value, None, None) == expect"
+        },
+        {
+          "node": "tests/test_types/test_IntRange.py::test_range_fail",
+          "kind": "existing_upstream_test",
+          "command": "PYTHONPATH=src /home/guzhujushi/trimum/.venv/bin/python -m pytest -q tests/test_utils/test_echo.py::test_echo tests/test_formatting.py::test_wrap_text_visible_width tests/test_formatting.py::test_wrap_text_keeps_words_whole tests/test_parser.py::test_split_arg_string tests/test_types/test_IntRange.py tests/test_basic.py::test_choice_option tests/test_utils/test_confirm.py::test_confirm_repeat",
+          "result": "passed in same file run",
+          "test_quote": "with pytest.raises(click.BadParameter) as exc_info:"
+        }
+      ],
+      "target_token_count": 203,
+      "target_token_sha256": "db715a4bcdaf900c066cd4f37b96d279a49a63586737ca85ff15a974caf4a6f9",
+      "repeated_12_token_windows": 11,
+      "cross_file_repeated_windows": 0,
+      "cross_repo_repeated_windows": 0
+    },
+    {
+      "id": "PY-05",
+      "repo": "pallets/click",
+      "commit": "08b803cf32ceb2ae6a772c62d5da42757a897d44",
+      "file": "src/click/types.py",
+      "file_blob_sha": "5d11e9f5b313f4cde1b893e07b201acc3f11d423",
+      "symbol": "click.types.Choice.convert",
+      "qualified_symbol": "Choice.convert",
+      "lines": [
+        436,
+        458
+      ],
+      "path_type": "error",
+      "behavior_summary": "按规范化选择匹配并返回原始选项；查不到时调用 self.fail 抛出 BadParameter 并给出无效选择消息。",
+      "source_quote": "except StopIteration: self.fail(self.get_invalid_choice_message(value=value, ctx=ctx), param=param, ctx=ctx)",
+      "test_evidence": [
+        {
+          "node": "tests/test_basic.py::test_choice_option",
+          "kind": "existing_upstream_test",
+          "command": "PYTHONPATH=src /home/guzhujushi/trimum/.venv/bin/python -m pytest -q tests/test_utils/test_echo.py::test_echo tests/test_formatting.py::test_wrap_text_visible_width tests/test_formatting.py::test_wrap_text_keeps_words_whole tests/test_parser.py::test_split_arg_string tests/test_types/test_IntRange.py tests/test_basic.py::test_choice_option tests/test_utils/test_confirm.py::test_confirm_repeat",
+          "result": "passed in combined 29-test batch (0.07s)",
+          "test_quote": "assert result.exit_code == 2; assert \"Invalid value for '--method': 'meh' is not one of 'foo', 'bar', 'baz'.\" in result.output"
+        }
+      ],
+      "target_token_count": 109,
+      "target_token_sha256": "f03451ef7d5125cbf6820af01c2d2f845522ae993a9fd96f9164ab9a2f88a437",
+      "repeated_12_token_windows": 17,
+      "cross_file_repeated_windows": 0,
+      "cross_repo_repeated_windows": 0
+    },
+    {
+      "id": "PY-06",
+      "repo": "pallets/click",
+      "commit": "08b803cf32ceb2ae6a772c62d5da42757a897d44",
+      "file": "src/click/termui.py",
+      "file_blob_sha": "8fe0085273f875d22a598377da76a522ef5076aa",
+      "symbol": "click.termui.confirm",
+      "qualified_symbol": "confirm",
+      "lines": [
+        289,
+        345
+      ],
+      "path_type": "error",
+      "behavior_summary": "读取 y/n 确认；默认值允许默认接受或空输入重问，非法输入打印 Error: invalid input 后继续循环。",
+      "source_quote": "else: echo(_(\"Error: invalid input\"), err=err); continue",
+      "test_evidence": [
+        {
+          "node": "tests/test_utils/test_confirm.py::test_confirm_repeat",
+          "kind": "existing_upstream_test",
+          "command": "PYTHONPATH=src /home/guzhujushi/trimum/.venv/bin/python -m pytest -q tests/test_utils/test_echo.py::test_echo tests/test_formatting.py::test_wrap_text_visible_width tests/test_formatting.py::test_wrap_text_keeps_words_whole tests/test_parser.py::test_split_arg_string tests/test_types/test_IntRange.py tests/test_basic.py::test_choice_option tests/test_utils/test_confirm.py::test_confirm_repeat",
+          "result": "passed in combined 29-test batch (0.07s)",
+          "test_quote": "assert result.output == \"A [y/n]: \\nError: invalid input\\nA [y/n]: y\\n\""
+        }
+      ],
+      "target_token_count": 190,
+      "target_token_sha256": "8c5febc9264dd555c4c837bbe35e683d5fdff607720778f3ba2f40b910d66786",
+      "repeated_12_token_windows": 0,
+      "cross_file_repeated_windows": 0,
+      "cross_repo_repeated_windows": 0
+    },
+    {
+      "id": "PY-07",
+      "repo": "psf/requests",
+      "commit": "3c7baaa05ab4aa49cc819ce3a819d260de19c157",
+      "file": "src/requests/structures.py",
+      "file_blob_sha": "7675eaf15a181dada66c02bb0468dc00d6f523b3",
+      "symbol": "requests.structures.CaseInsensitiveDict",
+      "qualified_symbol": "CaseInsensitiveDict",
+      "lines": [
+        20,
+        93
+      ],
+      "path_type": "normal",
+      "behavior_summary": "大小写不敏感的 dict-like 结构，保存最近一次设置的键大小写，同时小写化查找/删除/比较。",
+      "source_quote": "self._store[key.lower()] = (key, value) ... return self._store[key.lower()][1]",
+      "test_evidence": [
+        {
+          "node": "tests/test_structures.py::TestCaseInsensitiveDict",
+          "kind": "existing_upstream_test",
+          "command": "PYTHONPATH=src:/usr/lib/python3/dist-packages /home/guzhujushi/trimum/.venv/bin/python -m pytest -q tests/test_utils.py::TestSuperLen tests/test_utils.py::TestToKeyValList tests/test_utils.py::test_parse_header_links tests/test_utils.py::test_get_encoding_from_headers tests/test_structures.py",
+          "result": "passed (whole tests/test_structures.py) in combined 54 passed, 1 skipped batch (0.10s)",
+          "test_quote": "assert self.case_insensitive_dict[key] == \"application/json\""
+        }
+      ],
+      "target_token_count": 383,
+      "target_token_sha256": "9a337558fa1c321025c75d27deffcc73420e4d613ede179cf4468644248a3855",
+      "repeated_12_token_windows": 8,
+      "cross_file_repeated_windows": 6,
+      "cross_repo_repeated_windows": 3
+    },
+    {
+      "id": "PY-08",
+      "repo": "psf/requests",
+      "commit": "3c7baaa05ab4aa49cc819ce3a819d260de19c157",
+      "file": "src/requests/utils.py",
+      "file_blob_sha": "fff6edf4bee7cdac3e26e41c5888d1bcebcae0db",
+      "symbol": "requests.utils.parse_header_links",
+      "qualified_symbol": "parse_header_links",
+      "lines": [
+        965,
+        999
+      ],
+      "path_type": "normal",
+      "behavior_summary": "解析 RFC Link 头：拆分逗号分隔链接、提取 <url> 尖括号与可选 key=value 参数，空串返回空列表。",
+      "source_quote": "link: dict[str, str] = {\"url\": url.strip(\"<> '\\\"\")}",
+      "test_evidence": [
+        {
+          "node": "tests/test_utils.py::test_parse_header_links",
+          "kind": "existing_upstream_test",
+          "command": "PYTHONPATH=src:/usr/lib/python3/dist-packages /home/guzhujushi/trimum/.venv/bin/python -m pytest -q tests/test_utils.py::TestSuperLen tests/test_utils.py::TestToKeyValList tests/test_utils.py::test_parse_header_links tests/test_utils.py::test_get_encoding_from_headers tests/test_structures.py",
+          "result": "passed (5 parametrized cases) in combined 54 passed, 1 skipped batch (0.10s)",
+          "test_quote": "assert parse_header_links(value) == expected"
+        }
+      ],
+      "target_token_count": 176,
+      "target_token_sha256": "2fc1cb90d3b7c63ac0f3d3e69b921f6742cd3dda4419c48d05b8fd8a0ffe695c",
+      "repeated_12_token_windows": 0,
+      "cross_file_repeated_windows": 0,
+      "cross_repo_repeated_windows": 0
+    },
+    {
+      "id": "PY-09",
+      "repo": "psf/requests",
+      "commit": "3c7baaa05ab4aa49cc819ce3a819d260de19c157",
+      "file": "src/requests/utils.py",
+      "file_blob_sha": "fff6edf4bee7cdac3e26e41c5888d1bcebcae0db",
+      "symbol": "requests.utils.super_len",
+      "qualified_symbol": "super_len",
+      "lines": [
+        160,
+        228
+      ],
+      "path_type": "boundary",
+      "behavior_summary": "估算流长度：依次检查 __len__/len/fileno/tell/seek，处理部分读取、tell 抛 OSError、非二进制文本流警告并下限钳到 0。",
+      "source_quote": "if total_length is None: total_length = 0 ... return max(0, total_length - current_position)",
+      "test_evidence": [
+        {
+          "node": "tests/test_utils.py::TestSuperLen",
+          "kind": "existing_upstream_test",
+          "command": "PYTHONPATH=src:/usr/lib/python3/dist-packages /home/guzhujushi/trimum/.venv/bin/python -m pytest -q tests/test_utils.py::TestSuperLen tests/test_utils.py::TestToKeyValList tests/test_utils.py::test_parse_header_links tests/test_utils.py::test_get_encoding_from_headers tests/test_structures.py",
+          "result": "passed in combined 54 passed, 1 skipped batch (0.10s)",
+          "test_quote": "assert super_len(stream()) == 0; assert super_len(stream(value)) == 4"
+        }
+      ],
+      "target_token_count": 251,
+      "target_token_sha256": "b4eef7e85f12fb5690519e606f3d85cef6e3da6c3e60f1510950d2196269c846",
+      "repeated_12_token_windows": 0,
+      "cross_file_repeated_windows": 0,
+      "cross_repo_repeated_windows": 0
+    },
+    {
+      "id": "PY-10",
+      "repo": "psf/requests",
+      "commit": "3c7baaa05ab4aa49cc819ce3a819d260de19c157",
+      "file": "src/requests/utils.py",
+      "file_blob_sha": "fff6edf4bee7cdac3e26e41c5888d1bcebcae0db",
+      "symbol": "requests.utils.get_encoding_from_headers",
+      "qualified_symbol": "get_encoding_from_headers",
+      "lines": [
+        569,
+        591
+      ],
+      "path_type": "boundary",
+      "behavior_summary": "从 Content-Type 头提取编码：缺头返回 None，优先 charset（去引号），text 回退 ISO-8859-1，application/json 回退 utf-8。",
+      "source_quote": "if \"charset\" in params: return params[\"charset\"].strip(\"'\\\"\") ... if \"text\" in content_type: return \"ISO-8859-1\" ... if \"application/json\" in content_type: return \"utf-8\"",
+      "test_evidence": [
+        {
+          "node": "tests/test_utils.py::test_get_encoding_from_headers",
+          "kind": "existing_upstream_test",
+          "command": "PYTHONPATH=src:/usr/lib/python3/dist-packages /home/guzhujushi/trimum/.venv/bin/python -m pytest -q tests/test_utils.py::TestSuperLen tests/test_utils.py::TestToKeyValList tests/test_utils.py::test_parse_header_links tests/test_utils.py::test_get_encoding_from_headers tests/test_structures.py",
+          "result": "passed (4 parametrized cases) in combined 54 passed, 1 skipped batch (0.10s)",
+          "test_quote": "assert get_encoding_from_headers(value) == expected"
+        }
+      ],
+      "target_token_count": 79,
+      "target_token_sha256": "25576dc55ab27564cda41a742cbbd191ad99c854d0f3d80853d7d354d1e600b3",
+      "repeated_12_token_windows": 0,
+      "cross_file_repeated_windows": 0,
+      "cross_repo_repeated_windows": 0
+    },
+    {
+      "id": "PY-11",
+      "repo": "psf/requests",
+      "commit": "3c7baaa05ab4aa49cc819ce3a819d260de19c157",
+      "file": "src/requests/utils.py",
+      "file_blob_sha": "fff6edf4bee7cdac3e26e41c5888d1bcebcae0db",
+      "symbol": "requests.utils.to_key_val_list",
+      "qualified_symbol": "to_key_val_list",
+      "lines": [
+        376,
+        404
+      ],
+      "overload_lines": [
+        371,
+        375
+      ],
+      "path_type": "error",
+      "behavior_summary": "将 mapping 或二元组序列规范化为 key-value list；None 返回 None，但 str/bytes/bool/int 等不可编码对象抛出 ValueError。",
+      "source_quote": "if isinstance(value, (str, bytes, bool, int)): raise ValueError(\"cannot encode objects that are not 2-tuples\")",
+      "test_evidence": [
+        {
+          "node": "tests/test_utils.py::TestToKeyValList",
+          "kind": "existing_upstream_test",
+          "command": "PYTHONPATH=src:/usr/lib/python3/dist-packages /home/guzhujushi/trimum/.venv/bin/python -m pytest -q tests/test_utils.py::TestSuperLen tests/test_utils.py::TestToKeyValList tests/test_utils.py::test_parse_header_links tests/test_utils.py::test_get_encoding_from_headers tests/test_structures.py",
+          "result": "passed in combined 54 passed, 1 skipped batch (0.10s)",
+          "test_quote": "with pytest.raises(ValueError): to_key_val_list(\"string\")"
+        }
+      ],
+      "target_token_count": 100,
+      "target_token_sha256": "efb9bdf0af14ce52cab5c4410f3862b185c4d5ac3882b1f0f360f41d7e591e55",
+      "repeated_12_token_windows": 35,
+      "cross_file_repeated_windows": 0,
+      "cross_repo_repeated_windows": 0
+    },
+    {
+      "id": "PY-12",
+      "repo": "psf/requests",
+      "commit": "3c7baaa05ab4aa49cc819ce3a819d260de19c157",
+      "file": "src/requests/models.py",
+      "file_blob_sha": "17b39cd1b3e132a05ca9f1b28e53a28e3fd6779e",
+      "symbol": "requests.models.PreparedRequest.prepare_url",
+      "qualified_symbol": "PreparedRequest.prepare_url",
+      "lines": [
+        483,
+        563
+      ],
+      "path_type": "error",
+      "behavior_summary": "规范化 URL（去前导空白、IDNA、重组 netloc、参数编码、重编码）；缺失 scheme 抛 MissingSchema，缺失 host/非法标签/IPv6 解析失败抛 InvalidURL。",
+      "source_quote": "if not scheme: raise MissingSchema(...) ... if not host: raise InvalidURL(...) ... elif host.startswith((\"*\", \".\")): raise InvalidURL(\"URL has an invalid label.\")",
+      "test_evidence": [
+        {
+          "node": "tests/test_requests.py::TestPreparingURLs::test_preparing_bad_url",
+          "kind": "existing_upstream_test",
+          "command": "PYTHONPATH=src:/usr/lib/python3/dist-packages /home/guzhujushi/trimum/.venv/bin/python -m pytest -q tests/test_requests.py::TestPreparingURLs::test_preparing_bad_url tests/test_requests.py::TestRequests::test_invalid_url tests/test_requests.py::TestPreparingURLs::test_preparing_url",
+          "result": "passed in combined 23-test batch (0.09s)",
+          "test_quote": "with pytest.raises(requests.exceptions.InvalidURL): r.prepare()"
+        },
+        {
+          "node": "tests/test_requests.py::TestRequests::test_invalid_url",
+          "kind": "existing_upstream_test",
+          "command": "PYTHONPATH=src:/usr/lib/python3/dist-packages /home/guzhujushi/trimum/.venv/bin/python -m pytest -q tests/test_requests.py::TestPreparingURLs::test_preparing_bad_url tests/test_requests.py::TestRequests::test_invalid_url tests/test_requests.py::TestPreparingURLs::test_preparing_url",
+          "result": "passed in combined 23-test batch (0.09s)",
+          "test_quote": "with pytest.raises(exception): requests.get(url)"
+        },
+        {
+          "node": "tests/test_requests.py::TestPreparingURLs::test_preparing_url",
+          "kind": "existing_upstream_test",
+          "command": "PYTHONPATH=src:/usr/lib/python3/dist-packages /home/guzhujushi/trimum/.venv/bin/python -m pytest -q tests/test_requests.py::TestPreparingURLs::test_preparing_bad_url tests/test_requests.py::TestRequests::test_invalid_url tests/test_requests.py::TestPreparingURLs::test_preparing_url",
+          "result": "passed (11 parametrized cases) in combined 23-test batch (0.09s)",
+          "test_quote": "assert normalize_percent_encode(p.url) == expected"
+        }
+      ],
+      "target_token_count": 355,
+      "target_token_sha256": "90c909a84457a9223b7dae14cc59b69ebb036bb18c6fbec5e84ba297cb594861",
+      "repeated_12_token_windows": 13,
+      "cross_file_repeated_windows": 13,
+      "cross_repo_repeated_windows": 0
+    }
+  ],
+  "duplicate_fragment_index": {
+    "scope": {
+      "repositories": [
+        "pallets/click@08b803c",
+        "psf/requests@3c7baaa"
+      ],
+      "excluded": [
+        "pallets/flask (无本地 checkout)"
+      ],
+      "py_files": 36,
+      "click_files": 17,
+      "requests_files": 19,
+      "source_lines": 19217,
+      "tokens_with_logical_newlines": 79529
+    },
+    "methodology": {
+      "window_tokens": 12,
+      "token_normalization": "保留 NAME/NUMBER/STRING/OP 与逻辑 NEWLINE；去除 COMMENT、INDENT/DEDENT、NL、ENCODING、ENDMARKER；token 以 \\x1f 连接后 SHA-256",
+      "function_normalization": "AST dump 去除 docstring、decorators、returns、type_comment、type_params，保留签名参数与函数体；SHA-256",
+      "window_caveat": "窗口重叠未合并，repeated_windows 是原始窗口计数，不是独立克隆数；需人工复审后才可作为分组结论"
+    },
+    "summary": {
+      "unique_12_token_windows": 73084,
+      "repeated_12_token_windows": 3863,
+      "cross_file_repeated_12_token_windows": 917,
+      "cross_repo_repeated_12_token_windows": 11,
+      "exact_normalized_duplicate_function_groups": 3,
+      "target_12_token_windows": 2373,
+      "target_repeated_windows": 110,
+      "target_cross_file_repeated_windows": 45,
+      "target_cross_repo_repeated_windows": 3
+    },
+    "duplicate_function_groups": [
+      {
+        "normalized_ast_sha256": "4a6a1a0894e9a2dae519dd4ddb430dc30a4703a5ac7e707502596c3b83df46ed",
+        "kind": "exact_normalized_function_body",
+        "members": [
+          {
+            "repo": "pallets/click",
+            "file": "src/click/shell_completion.py",
+            "symbol": "BashComplete.get_completion_args",
+            "lines": [
+              431,
+              441
+            ]
+          },
+          {
+            "repo": "pallets/click",
+            "file": "src/click/shell_completion.py",
+            "symbol": "ZshComplete.get_completion_args",
+            "lines": [
+              453,
+              463
+            ]
+          },
+          {
+            "repo": "pallets/click",
+            "file": "src/click/shell_completion.py",
+            "symbol": "PowerShellComplete.get_completion_args",
+            "lines": [
+              525,
+              535
+            ]
+          }
+        ],
+        "assessment": "高置信度仓内同模板重复；三处函数体逐 AST 等价（均为从 COMP_WORDS/COMP_CWORD 解析 args/incomplete）。"
+      },
+      {
+        "normalized_ast_sha256": "6f7e067abde5e36d7030e0cf9a15119d2db100cba7e18a355210353d665e27c5",
+        "kind": "exact_normalized_function_body",
+        "members": [
+          {
+            "repo": "pallets/click",
+            "file": "src/click/decorators.py",
+            "symbol": "argument.decorator",
+            "lines": [
+              341,
+              343
+            ]
+          },
+          {
+            "repo": "pallets/click",
+            "file": "src/click/decorators.py",
+            "symbol": "option.decorator",
+            "lines": [
+              369,
+              371
+            ]
+          }
+        ],
+        "assessment": "嵌套装饰器同模板重复（_param_memo + return f）。"
+      },
+      {
+        "normalized_ast_sha256": "ebc3e42c2e6e4df827cce98d695bf75480ca9c00cca0a6845fb8cdb70ef456c7",
+        "kind": "exact_normalized_function_body",
+        "members": [
+          {
+            "repo": "pallets/click",
+            "file": "src/click/exceptions.py",
+            "symbol": "NoSuchOption.format_message",
+            "lines": [
+              262,
+              265
+            ]
+          },
+          {
+            "repo": "pallets/click",
+            "file": "src/click/exceptions.py",
+            "symbol": "NoSuchCommand.format_message",
+            "lines": [
+              298,
+              301
+            ]
+          }
+        ],
+        "assessment": "高置信度仓内同模板重复（拼接 possibilities 提示）。"
+      }
+    ],
+    "cross_repo_observation": {
+      "repeated_window_count": 11,
+      "assessment": "11 个原始跨仓 12-token 窗口均为通用 dunder/注解/初始化样板（__repr__、__init__、super().__init__、tuple[str,str] 返回注解等）；未发现跨仓实质性业务拷贝。",
+      "representative_window_sha256": "94a5b924de9174e286f58fed97944d2431a71999ba72b14c6a1cc195a47b984e",
+      "representative_tokens": ") \\n def __repr__ ( self ) -> str : \\n return"
+    },
+    "target_overlap_check": {
+      "distinct_target_token_hashes": 12,
+      "targets_with_repeated_windows": [
+        "PY-01",
+        "PY-04",
+        "PY-05",
+        "PY-07",
+        "PY-11",
+        "PY-12"
+      ],
+      "targets_with_cross_file_windows": [
+        "PY-01",
+        "PY-07",
+        "PY-12"
+      ],
+      "targets_with_cross_repo_windows": [
+        "PY-07"
+      ],
+      "per_target": [
+        {
+          "id": "PY-01",
+          "windows": 231,
+          "repeated_windows": 26,
+          "cross_file_repeated_windows": 26,
+          "cross_repo_repeated_windows": 0
+        },
+        {
+          "id": "PY-02",
+          "windows": 326,
+          "repeated_windows": 0,
+          "cross_file_repeated_windows": 0,
+          "cross_repo_repeated_windows": 0
+        },
+        {
+          "id": "PY-03",
+          "windows": 69,
+          "repeated_windows": 0,
+          "cross_file_repeated_windows": 0,
+          "cross_repo_repeated_windows": 0
+        },
+        {
+          "id": "PY-04",
+          "windows": 192,
+          "repeated_windows": 11,
+          "cross_file_repeated_windows": 0,
+          "cross_repo_repeated_windows": 0
+        },
+        {
+          "id": "PY-05",
+          "windows": 98,
+          "repeated_windows": 17,
+          "cross_file_repeated_windows": 0,
+          "cross_repo_repeated_windows": 0
+        },
+        {
+          "id": "PY-06",
+          "windows": 179,
+          "repeated_windows": 0,
+          "cross_file_repeated_windows": 0,
+          "cross_repo_repeated_windows": 0
+        },
+        {
+          "id": "PY-07",
+          "windows": 372,
+          "repeated_windows": 8,
+          "cross_file_repeated_windows": 6,
+          "cross_repo_repeated_windows": 3
+        },
+        {
+          "id": "PY-08",
+          "windows": 165,
+          "repeated_windows": 0,
+          "cross_file_repeated_windows": 0,
+          "cross_repo_repeated_windows": 0
+        },
+        {
+          "id": "PY-09",
+          "windows": 240,
+          "repeated_windows": 0,
+          "cross_file_repeated_windows": 0,
+          "cross_repo_repeated_windows": 0
+        },
+        {
+          "id": "PY-10",
+          "windows": 68,
+          "repeated_windows": 0,
+          "cross_file_repeated_windows": 0,
+          "cross_repo_repeated_windows": 0
+        },
+        {
+          "id": "PY-11",
+          "windows": 89,
+          "repeated_windows": 35,
+          "cross_file_repeated_windows": 0,
+          "cross_repo_repeated_windows": 0
+        },
+        {
+          "id": "PY-12",
+          "windows": 344,
+          "repeated_windows": 13,
+          "cross_file_repeated_windows": 13,
+          "cross_repo_repeated_windows": 0
+        }
+      ],
+      "assessment": "12 个目标整段 token 哈希互不相同；目标区间内 110/2373 个 12-token 窗口在源码语料其他位置重复（45 跨文件、3 跨仓，均属通用样板/重复边界逻辑），分组前需人工复审。"
+    },
+    "limitations": [
+      "仅覆盖 click/requests 两个 src 树；Flask 因克隆失败未纳入，索引为 2/3 源的部分结果",
+      "只做精确 token 窗口与精确 AST 函数体；未做标识符重命名归一化近重复/语义克隆检测",
+      "原始窗口重叠未合并，跨文件重复数不是最终同源分组数量"
+    ]
+  },
+  "limitations": [
+    "三仓在线 git clone 均因 DNS 失败；提权重试返回 approval request failed。未换未批准源。",
+    "click/requests 使用本机既有同 origin 浅克隆快照（click 08b803c 落后当前 HEAD 44 commits；requests 3c7baaa 落后 5 commits），不是 2026-12-29 的上游 HEAD。",
+    "Flask 当前 HEAD 49943b5 已由只读连接器核对，但无本地 checkout，原仓构建/测试未执行，0 个目标。",
+    "click 构建因 flit_core 未安装且离线被阻塞；默认 pytest（非 stress）全绿。",
+    "requests 完整 pytest 因沙箱禁止 socket 与缺少 pytest-httpbin 未全绿；目标纯逻辑测试通过。",
+    "请求中未读取 .env 或密钥；未调用真实教师 API；未改冻结/正式导出/生产权限。"
+  ],
+  "compliance": {
+    "training_eligible": false,
+    "production_permissions": "closed",
+    "formal_export": "closed",
+    "freeze_untouched": true,
+    "teacher_api_called": false,
+    "env_or_secrets_read": false,
+    "git_add_commit_push_performed": false,
+    "existing_code_tests_todo_modified": false,
+    "unapproved_sources_used": false,
+    "only_two_repo_files_added": true
+  }
+}
