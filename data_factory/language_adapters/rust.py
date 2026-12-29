@@ -17,11 +17,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
 import subprocess
 import tempfile
+import tomllib
 from collections.abc import Mapping
 from pathlib import Path
 
@@ -69,6 +71,7 @@ _PROHIBITED_SOURCE = (
      "ffi_attribute_forbidden"),
     (re.compile(r"\b(?:include|include_str|include_bytes)\s*!"),
      "include_macro_forbidden"),
+    (re.compile(r"\bmacro_rules\s*!"), "complex_macro_forbidden"),
 )
 
 
@@ -138,7 +141,10 @@ def _decode_rules_bytes(raw):
 def _detach_rules_mapping(rules, location="rust_rules"):
     if not isinstance(rules, Mapping):
         _reject("INVALID_FIELD", "rust rules must be a mapping", field=location)
-    _no_executable_config(rules, location)
+    try:
+        _no_executable_config(rules, location)
+    except RecursionError:
+        _reject("INVALID_FIELD", "rust rules nesting is too deep", field=location)
     try:
         return json.loads(json.dumps(rules, allow_nan=False))
     except (TypeError, ValueError, RecursionError):
@@ -369,6 +375,14 @@ def validate_rust_source(source):
     if not isinstance(source, str) or not source.strip():
         _reject("INVALID_FIELD", "Rust source must be nonempty text",
                 field="source")
+    try:
+        source.encode("utf-8")
+    except UnicodeEncodeError:
+        _reject("INVALID_FIELD", "Rust source must be valid UTF-8 text",
+                field="source")
+    if "\x00" in source:
+        _reject("INVALID_FIELD", "Rust source must not contain NUL bytes",
+                field="source")
     for pattern, reason in _PROHIBITED_SOURCE:
         found = pattern.search(source)
         if found is not None:
@@ -420,11 +434,27 @@ def validate_rust_build_evidence(row):
                                    or not cargo_lock.strip()):
         _reject("INVALID_FIELD", "cargo_lock must be nonempty text",
                 field="cargo_lock")
+    target = row.get("target")
+    if target is not None:
+        if (not isinstance(target, str) or not target.strip()
+                or target != target.strip()):
+            _reject("INVALID_FIELD", "target must be nonempty, unpadded text",
+                    field="target")
+        if (target.lower() in {"*", "all", "any", "auto", "host", "native"}
+                or "," in target):
+            _reject("PROFILE_MISMATCH",
+                    "Rust build target must be an explicit locked platform",
+                    field="target", actual=target, status=STATUS_UNKNOWN)
     for flag, reason in (("unsafe", "unsafe_forbidden"),
                          ("ffi", "ffi_forbidden"),
                          ("proc_macro", "proc_macro_forbidden"),
                          ("build_script", "build_script_forbidden")):
-        if row.get(flag) is True:
+        value = row.get(flag)
+        if value is not None and type(value) is not bool:
+            _reject("INVALID_FIELD",
+                    "Rust capability flag must be a boolean",
+                    field=flag, actual=value)
+        if value is True:
             _reject("UNSUPPORTED_RUST_CONSTRUCT",
                     "Rust build target requests a forbidden capability",
                     field=flag, reason=reason, status=STATUS_REJECTED)
@@ -496,7 +526,11 @@ def build_rust_snapshot(trusted_snapshot):
     if not isinstance(trusted_snapshot, Mapping):
         _reject("INVALID_FIELD", "trusted snapshot must be a mapping",
                 field="trusted_snapshot")
-    _no_executable_config(trusted_snapshot, "trusted_snapshot")
+    try:
+        _no_executable_config(trusted_snapshot, "trusted_snapshot")
+    except RecursionError:
+        _reject("INVALID_FIELD", "trusted snapshot nesting is too deep",
+                field="trusted_snapshot")
     missing = [field for field in _SNAPSHOT_FIELDS
                if field not in trusted_snapshot
                or trusted_snapshot[field] is None
@@ -614,6 +648,17 @@ def _clip_output(value, limit=2000):
     return value[:limit] + "...[truncated]"
 
 
+def _decode_argv_output(value):
+    if value is None:
+        return "", False
+    if isinstance(value, bytes):
+        try:
+            return value.decode("utf-8"), False
+        except UnicodeDecodeError:
+            return value.decode("utf-8", errors="replace"), True
+    return str(value), False
+
+
 def _run_argv(argv, *, cwd=None, timeout=30, env=None):
     """Run one fixed argv list without a shell; never hide failures."""
     argv = [str(item) for item in argv]
@@ -622,21 +667,25 @@ def _run_argv(argv, *, cwd=None, timeout=30, env=None):
             argv,
             cwd=None if cwd is None else str(cwd),
             capture_output=True,
-            text=True,
+            text=False,
             timeout=timeout,
             check=False,
             env=env,
         )
     except subprocess.TimeoutExpired as exc:
+        stdout, stdout_decode_error = _decode_argv_output(exc.stdout)
+        stderr, stderr_decode_error = _decode_argv_output(exc.stderr)
         return {
             "argv": argv,
             "returncode": None,
-            "stdout": _clip_output(exc.stdout),
-            "stderr": _clip_output(exc.stderr),
+            "stdout": _clip_output(stdout),
+            "stderr": _clip_output(stderr),
             "error": "timeout",
             "timed_out": True,
+            "stdout_decode_error": stdout_decode_error,
+            "stderr_decode_error": stderr_decode_error,
         }
-    except OSError as exc:
+    except (OSError, ValueError, OverflowError) as exc:
         return {
             "argv": argv,
             "returncode": None,
@@ -644,14 +693,20 @@ def _run_argv(argv, *, cwd=None, timeout=30, env=None):
             "stderr": "",
             "error": type(exc).__name__,
             "timed_out": False,
+            "stdout_decode_error": False,
+            "stderr_decode_error": False,
         }
+    stdout, stdout_decode_error = _decode_argv_output(completed.stdout)
+    stderr, stderr_decode_error = _decode_argv_output(completed.stderr)
     return {
         "argv": argv,
         "returncode": completed.returncode,
-        "stdout": _clip_output(completed.stdout),
-        "stderr": _clip_output(completed.stderr),
+        "stdout": _clip_output(stdout),
+        "stderr": _clip_output(stderr),
         "error": None,
         "timed_out": False,
+        "stdout_decode_error": stdout_decode_error,
+        "stderr_decode_error": stderr_decode_error,
     }
 
 
@@ -710,6 +765,20 @@ def _probe_component(component, explicit_path, version_re, timeout):
         }
     lines = (run["stdout"] or "").strip().splitlines()
     first_line = lines[0].strip() if lines else ""
+    if run.get("stdout_decode_error"):
+        return {
+            "component": component,
+            "status": STATUS_UNKNOWN,
+            "reason": "TOOLCHAIN_UNPARSEABLE",
+            "path": executable,
+            "version": None,
+            "numeric_version": None,
+            "returncode": run["returncode"],
+            "output": first_line,
+            "commands": commands,
+            "details": {"path": executable, "output": first_line,
+                        "decode_error": "stdout"},
+        }
     match = version_re.match(first_line)
     if match is None:
         return {
@@ -741,9 +810,13 @@ def _probe_component(component, explicit_path, version_re, timeout):
 def probe_rust_tooling(*, rustc_path=None, cargo_path=None,
                        require_cargo=False, timeout=30):
     """Probe rustc/cargo versions; missing or broken tooling is UNKNOWN."""
-    if type(timeout) not in (int, float) or timeout <= 0:
+    if (type(timeout) not in (int, float) or timeout <= 0
+            or (type(timeout) is float and not math.isfinite(timeout))):
         _reject("INVALID_FIELD", "timeout must be a positive number",
                 field="timeout")
+    if type(require_cargo) is not bool:
+        _reject("INVALID_FIELD", "require_cargo must be a boolean",
+                field="require_cargo")
     rustc = _probe_component("rustc", rustc_path, _RUSTC_VERSION, timeout)
     cargo = None
     if require_cargo or cargo_path is not None:
@@ -773,15 +846,29 @@ def probe_rust_tooling(*, rustc_path=None, cargo_path=None,
 def check_rust_version(expected_version, *, probe=None, rustc_path=None,
                        cargo_path=None, require_cargo=False, timeout=30):
     """Match the probed compiler against an explicit lock; else UNKNOWN."""
-    result = probe or probe_rust_tooling(
+    result = (probe if probe is not None else probe_rust_tooling(
         rustc_path=rustc_path, cargo_path=cargo_path,
-        require_cargo=require_cargo, timeout=timeout)
+        require_cargo=require_cargo, timeout=timeout))
+    if not isinstance(result, Mapping):
+        _reject("INVALID_FIELD", "tooling probe must be a mapping",
+                field="probe")
+    rustc_info = result.get("rustc")
+    if result.get("status") == STATUS_OK:
+        if not isinstance(rustc_info, Mapping):
+            _reject("INVALID_FIELD", "OK probe must include rustc details",
+                    field="probe.rustc")
+        if (not isinstance(rustc_info.get("version"), str)
+                or not isinstance(rustc_info.get("numeric_version"), str)):
+            _reject("INVALID_FIELD",
+                    "OK probe rustc version details are incomplete",
+                    field="probe.rustc")
+    rustc_summary = rustc_info if isinstance(rustc_info, Mapping) else {}
     base = {
         "status": STATUS_UNKNOWN,
         "reason": None,
         "expected": expected_version,
-        "actual": (result.get("rustc") or {}).get("version"),
-        "numeric_version": (result.get("rustc") or {}).get("numeric_version"),
+        "actual": rustc_summary.get("version"),
+        "numeric_version": rustc_summary.get("numeric_version"),
         "tooling": result,
         "training_eligible": False,
     }
@@ -792,8 +879,8 @@ def check_rust_version(expected_version, *, probe=None, rustc_path=None,
             or not expected_version.strip()):
         base["reason"] = "TOOLCHAIN_VERSION_UNSPECIFIED"
         return base
-    actual_full = result["rustc"]["version"]
-    actual_numeric = result["rustc"]["numeric_version"]
+    actual_full = rustc_summary["version"]
+    actual_numeric = rustc_summary["numeric_version"]
     expected = expected_version.strip()
     match = _VERSION_TEXT.search(expected)
     if match is None:
@@ -832,6 +919,9 @@ def validate_rust_receipt(receipt, *, selection=None):
             _reject("INVALID_RECEIPT", "UNKNOWN receipt must record a reason",
                     field="reason")
         return None
+    if "run_tests" in receipt and type(receipt["run_tests"]) is not bool:
+        _reject("INVALID_RECEIPT", "run_tests must be a boolean",
+                field="run_tests", actual=receipt["run_tests"])
     tooling = receipt.get("tooling")
     if not isinstance(tooling, Mapping) or tooling.get("status") != STATUS_OK:
         _reject("INVALID_RECEIPT",
@@ -861,11 +951,18 @@ def validate_rust_receipt(receipt, *, selection=None):
                     field="results")
         stages = set()
         for index, item in enumerate(results):
-            if not isinstance(item, Mapping) or item.get("returncode") != 0:
+            if (not isinstance(item, Mapping)
+                    or type(item.get("returncode")) is not int
+                    or item.get("returncode") != 0):
                 _reject("INVALID_RECEIPT",
                         "crate PASS receipt contains a failed command",
                         field="results", index=index)
-            stages.add(item.get("stage"))
+            stage = item.get("stage")
+            if not isinstance(stage, str) or not stage.strip():
+                _reject("INVALID_RECEIPT",
+                        "crate PASS receipt stage must be nonempty text",
+                        field="results", index=index)
+            stages.add(stage)
         missing = sorted({"metadata", "check", "test"} - stages)
         if missing:
             _reject("INVALID_RECEIPT",
@@ -878,6 +975,10 @@ def validate_rust_receipt(receipt, *, selection=None):
                     field="test_passed", actual=test_passed)
         return None
     if kind == "rust_source_verification":
+        if type(receipt.get("run_tests")) is not bool:
+            _reject("INVALID_RECEIPT",
+                    "source PASS receipt must declare boolean run_tests",
+                    field="run_tests")
         configs = receipt.get("configs")
         if not isinstance(configs, (list, tuple)) or not configs:
             _reject("INVALID_RECEIPT",
@@ -889,13 +990,16 @@ def validate_rust_receipt(receipt, *, selection=None):
                         "source PASS receipt contains a non-PASS config",
                         field="configs", config_index=index)
             compiled = cfg.get("compile")
-            if not isinstance(compiled, Mapping) or compiled.get("returncode") != 0:
+            if (not isinstance(compiled, Mapping)
+                    or type(compiled.get("returncode")) is not int
+                    or compiled.get("returncode") != 0):
                 _reject("INVALID_RECEIPT",
                         "source PASS receipt requires successful compile",
                         field="configs", config_index=index)
             if receipt.get("run_tests") is True:
                 test_run = cfg.get("test_run")
                 if (not isinstance(test_run, Mapping)
+                        or type(test_run.get("returncode")) is not int
                         or test_run.get("returncode") != 0):
                     _reject("INVALID_RECEIPT",
                             "source PASS receipt requires successful test run",
@@ -928,6 +1032,13 @@ def _normalize_overflow_configs(overflow_checks):
     _reject("INVALID_FIELD",
             "overflow_checks must be a boolean or nonempty boolean sequence",
             field="overflow_checks")
+
+
+def _nonempty_file(path):
+    try:
+        return path.is_file() and path.stat().st_size > 0
+    except OSError:
+        return False
 
 
 def verify_rust_source(source, *, expected_version=None, crate_name="rust_probe",
@@ -985,15 +1096,18 @@ def verify_rust_source(source, *, expected_version=None, crate_name="rust_probe"
                 str(source_path), "-o", str(metadata),
             ], timeout=timeout)
             commands.append(compile_run)
+            compile_ok = (compile_run["returncode"] == 0
+                          and _nonempty_file(metadata))
             config_result = {
                 "overflow_checks": flag,
                 "compile": compile_run,
                 "test_compile": None,
                 "test_run": None,
                 "test_passed": None,
-                "status": (STATUS_PASS if compile_run["returncode"] == 0
-                           else STATUS_FAIL),
+                "status": STATUS_PASS if compile_ok else STATUS_FAIL,
             }
+            if compile_run["returncode"] == 0 and not compile_ok:
+                config_result["artifact_error"] = "missing_metadata"
             if config_result["status"] == STATUS_PASS and run_tests:
                 binary = Path(tmp) / (crate_name + "_" + flag_text + "_test")
                 test_compile = _run_argv([
@@ -1003,7 +1117,11 @@ def verify_rust_source(source, *, expected_version=None, crate_name="rust_probe"
                 ], timeout=timeout)
                 commands.append(test_compile)
                 config_result["test_compile"] = test_compile
-                if test_compile["returncode"] != 0:
+                test_compile_ok = (test_compile["returncode"] == 0
+                                   and _nonempty_file(binary))
+                if test_compile["returncode"] == 0 and not test_compile_ok:
+                    config_result["artifact_error"] = "missing_test_binary"
+                if not test_compile_ok:
                     config_result["status"] = STATUS_FAIL
                 else:
                     test_run = _run_argv([binary, "--test-threads=1"],
@@ -1056,6 +1174,11 @@ def _cargo_selectors(package, features, target):
                 or target != target.strip()):
             _reject("INVALID_FIELD", "target must be nonempty, unpadded text",
                     field="target")
+        if (target.lower() in {"*", "all", "any", "auto", "host", "native"}
+                or "," in target):
+            _reject("PROFILE_MISMATCH",
+                    "Rust build target must be an explicit locked platform",
+                    field="target", actual=target, status=STATUS_UNKNOWN)
     selectors = []
     if package:
         selectors += ["--package", package]
@@ -1082,6 +1205,38 @@ def _validate_crate_tree(crate_dir):
                 "proc-macro crates are forbidden in the batch-one profile",
                 reason="proc_macro_forbidden", path="Cargo.toml",
                 status=STATUS_REJECTED)
+    try:
+        manifest_doc = tomllib.loads(manifest)
+    except tomllib.TOMLDecodeError as exc:
+        _reject("INVALID_FIELD", "Cargo.toml is not valid TOML",
+                field="Cargo.toml", error=type(exc).__name__)
+    lib = manifest_doc.get("lib")
+    if isinstance(lib, Mapping):
+        for key in ("proc-macro", "proc_macro"):
+            if key not in lib:
+                continue
+            value = lib[key]
+            if type(value) is not bool:
+                _reject("INVALID_FIELD",
+                        "Cargo.toml proc-macro flag must be boolean",
+                        field="Cargo.toml.lib." + key, actual=value)
+            if value:
+                _reject("UNSUPPORTED_RUST_CONSTRUCT",
+                        "proc-macro crates are forbidden in the batch-one profile",
+                        reason="proc_macro_forbidden", path="Cargo.toml",
+                        status=STATUS_REJECTED)
+    package = manifest_doc.get("package")
+    if isinstance(package, Mapping) and "build" in package:
+        value = package["build"]
+        if not isinstance(value, (bool, str)):
+            _reject("INVALID_FIELD",
+                    "Cargo.toml build entry must be boolean or path",
+                    field="Cargo.toml.package.build", actual=value)
+        if value is not False:
+            _reject("UNSUPPORTED_RUST_CONSTRUCT",
+                    "build scripts are forbidden in the batch-one profile",
+                    reason="build_script_forbidden", path="Cargo.toml",
+                    status=STATUS_REJECTED)
     for root_name in ("src", "tests"):
         root = crate_dir / root_name
         if not root.is_dir():
@@ -1153,7 +1308,9 @@ def verify_rust_crate(crate_dir, *, expected_version=None, package=None,
     metadata_run["stage"] = "metadata"
     receipt["results"].append(metadata_run)
     receipt["commands"].append(metadata_run)
-    if metadata_run["returncode"] != 0:
+    metadata_text = metadata_run.get("stdout") or ""
+    if (metadata_run["returncode"] != 0
+            or not metadata_text.lstrip().startswith("{")):
         receipt["status"] = STATUS_FAIL
         receipt["reason"] = "CARGO_METADATA_FAILED"
         return receipt
@@ -1189,12 +1346,12 @@ def verify_rust_crate(crate_dir, *, expected_version=None, package=None,
             receipt["status"] = STATUS_FAIL
             receipt["reason"] = "CARGO_TEST_FAILED"
             return receipt
+        if passed < 1:
+            receipt["status"] = STATUS_FAIL
+            receipt["reason"] = "NO_TESTS_EXECUTED"
+            return receipt
         total_passed += passed
     receipt["test_passed"] = total_passed
-    if total_passed < 1:
-        receipt["status"] = STATUS_FAIL
-        receipt["reason"] = "NO_TESTS_EXECUTED"
-        return receipt
     receipt["status"] = STATUS_PASS
     receipt["reason"] = None
     return receipt
