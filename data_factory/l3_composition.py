@@ -353,6 +353,60 @@ def _flow_dict(row):
     return value
 
 
+def read_l2_failure(db, store, graph, node, round_item, ref):
+    """Resolve a Store artifact through the immediately preceding RD-06 failure."""
+    task_id, node_id = graph.task_id, node.node_id
+    revision, version = graph.revision, graph.node_version(node_id)
+    if (round_item["graph_revision"], round_item["node_version"]) != (revision, version):
+        raise L3FlowbackRejected("L3 failure feedback requires the current graph and node version")
+    tables = db.execute(
+        "SELECT count(*) FROM sqlite_master WHERE type='table' "
+        "AND name IN ('l3_comp_work', 'l3_comp_flows')"
+    ).fetchone()[0]
+    if tables != 2:
+        raise L3FlowbackRejected("missing RD-06 failure source")
+    row = db.execute(
+        "SELECT work.work_item_id, work.flowback_id, work.invocation_id, "
+        "work.input_refs, work.output_refs, work.validator_refs, flow.evidence_refs "
+        "FROM l3_comp_work AS work JOIN l3_comp_flows AS flow "
+        "ON flow.run_id=work.run_id AND flow.flowback_id=work.flowback_id "
+        "AND flow.work_item_id=work.work_item_id AND flow.task_id=work.task_id "
+        "AND flow.node_id=work.node_id AND flow.responsible_node_id=work.node_id "
+        "AND flow.graph_revision=work.graph_revision AND flow.node_version=work.node_version "
+        "AND flow.failure_class=work.failure_class "
+        "WHERE work.run_id=? AND work.round_work_item_id=? AND work.task_id=? "
+        "AND work.node_id=? AND work.graph_revision=? AND work.node_version=? "
+        "AND work.node_contract_hash=? AND work.status='FAILED' "
+        "AND work.local_verification='FAIL' AND work.failure_class='behavior' "
+        "AND flow.status='OPEN' AND flow.target_role='L2' AND flow.order_id IS NULL",
+        (round_item["run_id"], round_item["work_item_id"], task_id, node_id,
+         revision, version, _node_contract_hash(node)),
+    ).fetchone()
+    if row is None:
+        raise L3FlowbackRejected("missing RD-06 failure source for the preceding round")
+    work_id, flow_id, invocation_id, inputs, outputs, validators, evidence = row
+    if (round_item["invocation_id"] != f"l3-round:{invocation_id}"
+            or round_item["state_ref"] != f"l3:{work_id}:FAIL"
+            or _json_refs(inputs) != round_item["input_refs"]
+            or _json_refs(outputs) != round_item["output_refs"]
+            or _json_refs(validators) != round_item["validator_refs"]
+            or ref not in _json_refs(evidence)):
+        raise L3FlowbackRejected("reference is not bound to the preceding RD-06 failure")
+    try:
+        facts = store.read(ref)
+    except (ValueError, OSError) as error:
+        raise L3FlowbackRejected("unreadable RD-06 failure evidence") from error
+    if _find_forbidden_key(facts, WHOLE_TASK_REWRITE_FIELDS):
+        raise L3FlowbackRejected("whole-task content is outside L2 failure feedback")
+    return {
+        "ref": ref,
+        "independent_failure": {
+            "verdict": "FAIL", "work_item_id": work_id, "flowback_id": flow_id,
+            "round_work_item_id": round_item["work_item_id"], "facts": facts,
+        },
+    }
+
+
 def _order_dict(row):
     value = dict(zip(ORDER_COLUMNS, row))
     payload = json.loads(value.pop("payload"))

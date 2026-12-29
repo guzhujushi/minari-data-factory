@@ -1,5 +1,7 @@
 """Synthetic invoice scenarios for the offline RD-08 acceptance suite."""
 
+from operator import add
+
 from data_factory.common.storage import Store
 from data_factory.l0_recovery import L0NodeQueue, L0Recovery
 from data_factory.l1_decomposer import L1Decomposer
@@ -13,6 +15,7 @@ CONSTRAINT = "Read only the synthetic invoice records"
 DUTY = "Reconcile the invoice in integer cents"
 QUESTION = "What is the service charge in integer cents?"
 QUANTITY, UNIT_CENTS, CHARGE_CENTS = 3, 400, 125
+TOTAL_PLAN_STEP = "Add the verified base and fee in integer cents"
 
 
 def check_id(node_id):
@@ -150,6 +153,10 @@ class InvoiceScenario:
             expected = {"line": QUANTITY * UNIT_CENTS, "charge": CHARGE_CENTS}[node_id]
         actual = (output["payload"]["outputs"]["cents"]["value"]
                   if output["kind"] == "binding" else None)
+        if node_id == "total" and output["kind"] == "local_plan":
+            if output["payload"]["steps"] == [{"action": TOTAL_PLAN_STEP, "check": check_id(node_id)}]:
+                base, fee = (self.amount(visible["dependencies"][port]) for port in ("base", "fee"))
+                actual = add(base, fee)
         verdict = "UNKNOWN" if actual is None else "PASS" if actual == expected else "FAIL"
         return {check_id(node_id): {"verdict": verdict,
                                   "observation": f"observed {actual}, expected {expected}",
@@ -210,7 +217,7 @@ class InvoiceScenario:
         receipt = self.l2.submit(TASK, "total", **args)
         return work, receipt
 
-    def implement_total(self, receipt, operation, invocation):
+    def implement_total(self, receipt, operation, invocation, *, extra_checks=None):
         item = receipt["round"]
         behavior_ref, = item["output_refs"]
         feedback, = item["validator_refs"]
@@ -227,8 +234,14 @@ class InvoiceScenario:
         )
         bindings = work["dependency_bindings"]
         base, fee = self.amount(bindings["base"]), self.amount(bindings["fee"])
+        if operation is None:
+            plan = self.l2.read_artifact(behavior_ref)
+            if (plan["kind"] != "local_plan" or plan["payload"]["steps"]
+                    != [{"action": TOTAL_PLAN_STEP, "check": check_id("total")}]):
+                raise ValueError("unsupported invoice lowering plan")
+            operation = add
         actual = operation(base, fee)
-        expected = self.amount(behavior_ref)
+        expected = base + fee
         patch = self.store.artifact({"region": "invoice-total", "operation": operation.__name__})
         result = self.store.artifact({"cents": actual})
         check = self.store.artifact({
@@ -237,7 +250,8 @@ class InvoiceScenario:
         })
         payload = {
             "writes": ("invoice-total",), "patch_refs": (patch,), "artifact_refs": (result,),
-            "local_checks": {check_id("total"): check}, "local_passed": actual == expected,
+            "local_checks": {**(extra_checks or {}), check_id("total"): check},
+            "local_passed": actual == expected,
         }
         if actual != expected:
             payload.update(failure_class="behavior", failure_evidence_refs=(check,),

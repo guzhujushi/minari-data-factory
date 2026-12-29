@@ -318,13 +318,13 @@ Codex 在已批准工程范围内可自主连续开发/测试/诊断/修复，�
 - [x] P1-05d TS 真实源取样盘点 — ds
 - [x] P1-05e Python 真实源取样盘点 — ds
 ## 递归分解改造（v0.2 P0，2026-12-29 用户批准）
-- [ ] RD-01 节点图模型 — sol6.2 medium
-- [ ] RD-02 节点级队列（依赖就绪/STALE/精确唤醒） — ds
-- [ ] RD-03 多轮轮次机制 — ds
-- [ ] RD-04 L1 分解器 — sol6.2 medium
-- [ ] RD-05 L2 节点推理 — sol6.2 medium
-- [ ] RD-06 L3 节点实现+组合工单 — ds
-- [ ] RD-07 L0 精确恢复适配 — ds
-- [ ] RD-08 硬指标验收集 — sol6.2 medium
+- [x] RD-01 节点图模型 — sol6.2 medium
+- [x] RD-02 节点级队列（依赖就绪/STALE/精确唤醒） — ds
+- [x] RD-03 多轮轮次机制 — ds
+- [x] RD-04 L1 分解器 — sol6.2 medium
+- [x] RD-05 L2 节点推理 — sol6.2 medium
+- [x] RD-06 L3 节点实现+组合工单 — ds
+- [x] RD-07 L0 精确恢复适配 — ds
+- [x] RD-08 硬指标验收集 — sol6.2 medium
 - [ ] RD-09 小批真实试生产（等用户批预算） — ds
 - [ ] RD-10 训练视图按节点导出 — ds

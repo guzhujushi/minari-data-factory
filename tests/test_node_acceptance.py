@@ -1,6 +1,7 @@
 """RD-08 hard-metric probes. A reproduced integration gap is recorded in RD-08."""
 
 from operator import add, sub
+from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
@@ -9,7 +10,7 @@ from data_factory.l1_decomposer import DecompositionRejected
 from data_factory.l2_reasoner import L2Rejected
 from data_factory.l3_composition import CompositionConflict, CompositionRewriteRejected
 from data_factory.node_acceptance import (
-    CHARGE_CENTS, DUTY, QUANTITY, QUESTION, TASK, UNIT_CENTS,
+    CHARGE_CENTS, DUTY, QUANTITY, QUESTION, TASK, TOTAL_PLAN_STEP, UNIT_CENTS,
     InvoiceScenario, binding, check_id, child, root, root_proposal,
 )
 from data_factory.node_rounds import RoundBudgetExceeded
@@ -315,8 +316,11 @@ class NodeAcceptanceTests(unittest.TestCase):
     def test_local_l3_failure_probe_and_separate_composition_verification(self):
         failed_path = self.scenario()
         failed_path.build()
-        _, behavior = failed_path.prepare_total()
-        failed = failed_path.implement_total(behavior, sub, "subtract-fee")
+        total_work, behavior = failed_path.prepare_total()
+        unrelated = failed_path.store.artifact({"observation": "Not the routed failure"})
+        failed = failed_path.implement_total(
+            behavior, sub, "subtract-fee", extra_checks={"other-check": unrelated},
+        )
         self.assertEqual((failed["status"], failed["local_verification"]), ("FAILED", "FAIL"))
         flow = failed_path.l3.get_flowback(failed["flowback_id"])
         failure_ref, = flow["evidence_refs"]
@@ -325,17 +329,84 @@ class NodeAcceptanceTests(unittest.TestCase):
         self.assertEqual(flow["target_role"], "L2")
         self.assertEqual(flow["responsible_node_id"], "total")
         self.assertEqual(flow["work_item_id"], failed["work_item_id"])
-        self.assertIn(failure_ref, failed_path.rounds.get(
-            failed["round_work_item_id"])["validator_refs"])
+        failed_round = failed_path.rounds.get(failed["round_work_item_id"])
+        self.assertIn(failure_ref, failed_round["validator_refs"])
+        self.assertIn(unrelated, failed_round["validator_refs"])
         self.assertIsNone(failed_path.graph().evidence_for("total"))
-        with self.assertRaisesRegex(L2Rejected, "unknown L2 artifact reference"):
-            failed_path.project("total", change_kind="independent_failure", feedback_ref=failure_ref)
+        cause = {"change_kind": "independent_failure", "feedback_ref": failure_ref}
+        forged = failed_path.store.artifact({**evidence, "observed": 999})
+        for ref, error in ((forged, "preceding round"), (unrelated, "bound to the preceding RD-06")):
+            with self.subTest(ref=ref), self.assertRaisesRegex(L2Rejected, error):
+                failed_path.project("total", change_kind="independent_failure", feedback_ref=ref)
         self.assertEqual([row["role"] for row in failed_path.rounds.rounds(TASK, "total")],
                          ["L2", "L3"])
         with self.assertRaises(CompositionConflict) as failed_order:
             failed_path.order("after-failed-local", failed_path.artifacts())
         self.assertEqual((failed_order.exception.conflict_type,
                           failed_order.exception.responsible_node_id), ("not_terminal", "total"))
+
+        failed_path.reopen()
+        self.assertEqual(failed_path.implement_total(
+            behavior, sub, "subtract-fee", extra_checks={"other-check": unrelated},
+        ), failed)
+        projected = failed_path.project("total", **cause)
+        feedback = projected["input"]["feedback"]
+        self.assertEqual(feedback, {
+            "ref": failure_ref,
+            "independent_failure": {
+                "verdict": "FAIL", "work_item_id": failed["work_item_id"],
+                "flowback_id": flow["flowback_id"], "round_work_item_id": failed_round["work_item_id"],
+                "facts": evidence,
+            },
+        })
+        facts = feedback["independent_failure"]["facts"]
+        base, fee = (failed_path.amount(facts["bindings"][port]) for port in ("base", "fee"))
+        self.assertEqual((base - fee, base + fee), (facts["observed"], facts["expected"]))
+        plan = {
+            "kind": "local_plan", "target": projected["input"]["target"],
+            "dependencies": projected["input"]["dependencies"],
+            "payload": {"steps": [{"action": TOTAL_PLAN_STEP, "check": facts["check"]}]},
+        }
+        args = failed_path.submission(projected, "revise-total-after-l3", plan)
+        evidence_path = Path(failed_path.directory) / "artifacts" / f"{failure_ref}.json"
+        original = evidence_path.read_bytes()
+        try:
+            evidence_path.write_bytes(b"{}")
+            with self.assertRaisesRegex(L2Rejected, "unreadable RD-06 failure evidence"):
+                failed_path.l2.submit(TASK, "total", **args)
+            self.assertIsNone(failed_path.rounds.get_by_invocation(args["invocation_id"]))
+        finally:
+            evidence_path.write_bytes(original)
+        revised = failed_path.l2.submit(TASK, "total", **args)
+        revised_round = revised["round"]
+        self.assertEqual(revised_round["input_refs"], [projected["projection_ref"]])
+        self.assertEqual(revised_round["feedback_ref"], failure_ref)
+        self.assertEqual(revised_round["change_ref"], failure_ref)
+        self.assertEqual(revised_round["change_kind"], "independent_failure")
+        persisted = failed_path.l2.read_artifact(projected["projection_ref"])
+        self.assertEqual(persisted["previous_work_item_id"], failed_round["work_item_id"])
+        self.assertEqual(persisted["input"], projected["input"])
+        self.assertNotEqual(revised_round["output_refs"], behavior["round"]["output_refs"])
+        repaired = failed_path.implement_total(revised, None, "implement-revised-total")
+        self.assertEqual((repaired["status"], repaired["local_verification"]), ("DONE", "PASS"))
+        repaired_round = failed_path.rounds.get(repaired["round_work_item_id"])
+        self.assertIn(revised_round["output_refs"][0], repaired_round["input_refs"])
+        self.assertEqual(repaired_round["feedback_ref"], revised_round["validator_refs"][0])
+        self.assertEqual(failed_path.amount(repaired["artifact_refs"][0]), 1325)
+        self.assertFalse(repaired["business_pass"])
+        self.assertIsNone(failed_path.graph().evidence_for("total"))
+        for record in (failed, flow, revised, revised_round, repaired, repaired_round):
+            self.assertIs(record["training_eligible"], False)
+            self.assertIs(record["production_enabled"], False)
+        failed_path.finish(total_work, repaired["artifact_refs"][0], repaired["local_checks"])
+        self.assertEqual(failed_path.graph().status("total"), "VERIFIED")
+        history = failed_path.rounds.rounds(TASK, "total")
+        self.assertEqual([row["role"] for row in history], ["L2", "L3", "L2", "L3"])
+        failed_path.reopen()
+        self.assertEqual(failed_path.l2.submit(TASK, "total", **args), revised)
+        self.assertEqual(failed_path.implement_total(revised, None, "implement-revised-total"), repaired)
+        self.assertEqual(failed_path.l2.read_artifact(projected["projection_ref"]), persisted)
+        self.assertEqual(failed_path.rounds.rounds(TASK, "total"), history)
 
         scenario = self.scenario()
         scenario.build()
@@ -391,6 +462,24 @@ class NodeAcceptanceTests(unittest.TestCase):
         self.assertEqual(conflict.detail["expected_artifact_ref"], subtotal["artifact_ref"])
         self.assertEqual(conflict.detail["actual_artifact_ref"], artifact)
         self.assertIsNone(scenario.l3.get_order_by_invocation("substituted-subtotal"))
+
+    def test_l3_failure_feedback_rejects_wrong_node_and_stale_node_version(self):
+        scenario = self.scenario()
+        scenario.build()
+        _, behavior = scenario.prepare_total()
+        failed = scenario.implement_total(behavior, sub, "subtract-fee")
+        failure_ref, = scenario.l3.get_flowback(failed["flowback_id"])["evidence_refs"]
+        cause = {"change_kind": "independent_failure", "feedback_ref": failure_ref}
+        graph = scenario.graph()
+        graphs = scenario.queue.graphs
+        revised = graphs.revise(TASK, graph.nodes, expected_revision=graph.revision,
+                                invalidate=("total",))
+        self.assertNotEqual(revised.node_version("total"), graph.node_version("total"))
+        with self.assertRaisesRegex(L2Rejected, "current graph and node version"):
+            scenario.project("total", **cause)
+        graphs.revise(TASK, revised.nodes, expected_revision=revised.revision, invalidate=("charge",))
+        with self.assertRaisesRegex(L2Rejected, "preceding round"):
+            scenario.project("charge", **cause)
 
     def test_restart_replay_budget_failure_and_local_io(self):
         scenario = self.scenario()

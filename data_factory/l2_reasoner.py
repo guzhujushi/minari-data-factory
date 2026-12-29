@@ -17,6 +17,7 @@ from enum import Enum
 from .common.schema import canonical, digest
 from .common.storage import safe
 from .l0_recovery import L2_GAP_PREFIX, resolved_l2_gap
+from .l3_composition import L3FlowbackRejected, read_l2_failure
 from .node_graph import NodeEvidence
 from .node_rounds import NodeRounds
 
@@ -340,6 +341,11 @@ class L2Reasoner:
             _reject("later L2 rounds require an explicit change_kind and prior check feedback")
         if ref not in prev["validator_refs"]:
             _reject("feedback must reference the immediately preceding round's validator")
+        if prev["role"] == "L3" and kind == "independent_failure":
+            try:
+                return read_l2_failure(db, self.store, graph, node, prev, ref), ref
+            except L3FlowbackRejected as error:
+                _reject(str(error))
         feedback = self._read(db, ref, "validator")
         if feedback["output_ref"] not in prev["output_refs"]:
             _reject("feedback is not bound to the preceding round output")
