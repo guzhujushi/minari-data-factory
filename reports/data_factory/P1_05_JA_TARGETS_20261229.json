@@ -1,0 +1,1070 @@
+{
+  "schema_version": 1,
+  "task": "P1-05 Java 真实源取样盘点",
+  "language": "java",
+  "date": "2026-12-29",
+  "training_eligible": false,
+  "production_permissions": "closed",
+  "formal_export_enabled": false,
+  "freeze_status": "unchanged",
+  "approved_sources_manifest": "docs/REAL_REPO_APPROVED_SOURCES.md",
+  "approved_sources_quote": "- Java: google/gson (Apache-2.0), FasterXML/jackson-core (Apache-2.0), apache/commons-lang (Apache-2.0)",
+  "scope_note": "本任务只允许新增本 JSON 与 P1_05_JA_SAMPLING_20261229.md；未改代码/测试/TODO，未 git add/commit/push，未调用教师 API，未读 .env/密钥，未换未批准源。",
+  "toolchain": {
+    "javac_path": "/usr/bin/javac",
+    "java_path": "/usr/bin/java",
+    "javac_version": "javac 21.0.13.1",
+    "java_version": "openjdk version \"21.0.13.1\" 2026-11-17",
+    "mvn_path": null,
+    "gradle_path": null,
+    "mvn_version_output": "/bin/bash: line 9: mvn: command not found",
+    "gradle_version_output": "/bin/bash: line 10: gradle: command not found",
+    "clone_dirs_verified_in_tmp": 0,
+    "sampled_source_files": 19,
+    "harness_files": 3,
+    "isolated_workspace": "/tmp/p1_05_java_20261229/work",
+    "isolated_harness_assertions_total": 320,
+    "harness_compile_status": "PASSED",
+    "harness_compile_commands": [
+      "javac -proc:none --release 21 -encoding UTF-8 -cp /tmp/p1_05_java_20261229/work/classes_release/gson -d /tmp/p1_05_java_20261229/work/harness_classes_release/gson /tmp/p1_05_java_20261229/work/harness/GsonHarness.java",
+      "javac -proc:none --release 21 -encoding UTF-8 -cp /tmp/p1_05_java_20261229/work/classes_release/jackson -d /tmp/p1_05_java_20261229/work/harness_classes_release/jackson /tmp/p1_05_java_20261229/work/harness/JacksonHarness.java",
+      "javac -proc:none --release 21 -encoding UTF-8 -cp /tmp/p1_05_java_20261229/work/classes_release/commons -d /tmp/p1_05_java_20261229/work/harness_classes_release/commons /tmp/p1_05_java_20261229/work/harness/CommonsHarness.java"
+    ]
+  },
+  "clone_attempts": [
+    {
+      "repo": "google/gson",
+      "command": "git clone --depth 1 https://github.com/google/gson.git /tmp/p1_05_java_20261229/gson",
+      "target": "/tmp/p1_05_java_20261229/gson",
+      "status": "FAILED",
+      "error": "fatal: unable to access 'https://github.com/google/gson.git/': Could not resolve host: github.com",
+      "local_clone_present": false,
+      "escalation_note": "按沙箱规则尝试提权重试，工具返回 approval request failed；未绕过沙箱或改用未批准源。"
+    },
+    {
+      "repo": "FasterXML/jackson-core",
+      "command": "git clone --depth 1 https://github.com/FasterXML/jackson-core.git /tmp/p1_05_java_20261229/jackson-core",
+      "target": "/tmp/p1_05_java_20261229/jackson-core",
+      "status": "FAILED",
+      "error": "fatal: unable to access 'https://github.com/FasterXML/jackson-core.git/': Could not resolve host: github.com",
+      "local_clone_present": false,
+      "escalation_note": "按沙箱规则尝试提权重试，工具返回 approval request failed；未绕过沙箱或改用未批准源。"
+    },
+    {
+      "repo": "apache/commons-lang",
+      "command": "git clone --depth 1 https://github.com/apache/commons-lang.git /tmp/p1_05_java_20261229/commons-lang",
+      "target": "/tmp/p1_05_java_20261229/commons-lang",
+      "status": "FAILED",
+      "error": "fatal: unable to access 'https://github.com/apache/commons-lang.git/': Could not resolve host: github.com",
+      "local_clone_present": false,
+      "escalation_note": "按沙箱规则尝试提权重试，工具返回 approval request failed；未绕过沙箱或改用未批准源。"
+    }
+  ],
+  "source_access_note": "git clone 在沙箱内因 DNS 失败，提权重试未获批准；本盘点不声称完成本地浅克隆。后续只使用 GitHub 连接器只读读取上述三个批准仓库固定提交的文件，用于隔离 javac/java 目标级实测；未访问任何其他源码仓库。仓库级构建/测试仍明确记为 NOT_RUN。",
+  "repositories": [
+    {
+      "repo": "google/gson",
+      "approved_in": "docs/REAL_REPO_APPROVED_SOURCES.md",
+      "license": "Apache-2.0",
+      "clone_url": "https://github.com/google/gson.git",
+      "clone_target": "/tmp/p1_05_java_20261229/gson",
+      "clone_command": "git clone --depth 1 https://github.com/google/gson.git /tmp/p1_05_java_20261229/gson",
+      "clone_attempt": {
+        "status": "FAILED",
+        "error": "fatal: unable to access 'https://github.com/google/gson.git/': Could not resolve host: github.com",
+        "local_clone_present": false,
+        "escalation_note": "按沙箱规则尝试提权重试，工具返回 approval request failed；未绕过沙箱或改用未批准源。"
+      },
+      "default_branch": "main",
+      "snapshot_commit": "e44a74aa314719656369f5f6773fe0d358f8a8cd",
+      "commit_date": "2026-12-15T14:48:42Z",
+      "commit_subject": "Bump templating-maven-plugin to 3.2.0 (#3217)",
+      "source_access_used": "GitHub connector read-only at pinned commit; not a git clone",
+      "build_system": "Maven (multi-module root POM)",
+      "build_descriptors": [
+        "pom.xml"
+      ],
+      "build_config_evidence": [
+        "pom.xml: <maven.compiler.release>8</maven.compiler.release>",
+        "pom.xml: <version>[3.3.1,)</version> (maven-enforcer requireMavenVersion)",
+        "pom.xml: <version>[17,26)</version> (maven-enforcer requireJavaVersion)",
+        "root listing has .mvn and pom.xml, no mvnw/gradlew; .mvn/wrapper/maven-wrapper.properties returned 404"
+      ],
+      "full_build_test": {
+        "status": "NOT_RUN",
+        "commands_attempted": [
+          "command -v mvn",
+          "mvn -version"
+        ],
+        "observed": "mvn path empty; mvn: command not found",
+        "reason": "git clone failed (DNS); no local worktree; Maven executable absent; full Maven build also needs network-fetched JUnit 4.13.2, Truth 1.4.5, Error Prone and plugins"
+      },
+      "isolated_target_compile": {
+        "status": "PASSED",
+        "release": 8,
+        "files_compiled": 6,
+        "command": "find /tmp/p1_05_java_20261229/work/gson/src -name '*.java' -print0 | xargs -0 javac -proc:none --release 8 -encoding UTF-8 -d /tmp/p1_05_java_20261229/work/classes_release/gson",
+        "notes": "javac 21 succeeded; emitted source/target 8 obsolete warnings; isolated subset only, not the Maven module build"
+      },
+      "target_ids": [
+        "JA01",
+        "JA02",
+        "JA03",
+        "JA04"
+      ],
+      "approved": true
+    },
+    {
+      "repo": "FasterXML/jackson-core",
+      "approved_in": "docs/REAL_REPO_APPROVED_SOURCES.md",
+      "license": "Apache-2.0",
+      "clone_url": "https://github.com/FasterXML/jackson-core.git",
+      "clone_target": "/tmp/p1_05_java_20261229/jackson-core",
+      "clone_command": "git clone --depth 1 https://github.com/FasterXML/jackson-core.git /tmp/p1_05_java_20261229/jackson-core",
+      "clone_attempt": {
+        "status": "FAILED",
+        "error": "fatal: unable to access 'https://github.com/FasterXML/jackson-core.git/': Could not resolve host: github.com",
+        "local_clone_present": false,
+        "escalation_note": "按沙箱规则尝试提权重试，工具返回 approval request failed；未绕过沙箱或改用未批准源。"
+      },
+      "default_branch": "3.x",
+      "snapshot_commit": "55f7daf20c7be409079d014f5daa34e0ce9811a6",
+      "commit_date": "2026-12-29T00:14:14Z",
+      "commit_subject": "Merge branch '3.3' into 3.x",
+      "source_access_used": "GitHub connector read-only at pinned commit; not a git clone",
+      "build_system": "Maven (single module)",
+      "build_descriptors": [
+        "pom.xml",
+        ".mvn/wrapper/maven-wrapper.properties",
+        "mvnw",
+        "mvnw.cmd"
+      ],
+      "build_config_evidence": [
+        "pom.xml: <javac.src.version>17</javac.src.version> and <javac.target.version>17</javac.target.version>",
+        "pom.xml: parent tools.jackson:jackson-base:3.4.0-SNAPSHOT",
+        ".mvn/wrapper/maven-wrapper.properties: distributionUrl=https://repo.maven.apache.org/maven2/org/apache/maven/apache-maven/3.9.11/apache-maven-3.9.11-bin.zip",
+        "root listing includes mvnw and mvnw.cmd"
+      ],
+      "full_build_test": {
+        "status": "NOT_RUN",
+        "commands_attempted": [
+          "command -v mvn",
+          "mvn -version"
+        ],
+        "observed": "mvn path empty; mvn: command not found; wrapper not runnable without a local clone and network",
+        "reason": "git clone failed (DNS); no local worktree; Maven executable absent; mvnw distribution and jackson-base 3.4.0-SNAPSHOT parent require network"
+      },
+      "isolated_target_compile": {
+        "status": "PASSED",
+        "release": 17,
+        "files_compiled": 8,
+        "command": "find /tmp/p1_05_java_20261229/work/jackson/src -name '*.java' -print0 | xargs -0 javac -proc:none --release 17 -encoding UTF-8 -d /tmp/p1_05_java_20261229/work/classes_release/jackson",
+        "notes": "isolated subset only, not the Maven module build"
+      },
+      "target_ids": [
+        "JA05",
+        "JA06",
+        "JA07",
+        "JA08"
+      ],
+      "approved": true
+    },
+    {
+      "repo": "apache/commons-lang",
+      "approved_in": "docs/REAL_REPO_APPROVED_SOURCES.md",
+      "license": "Apache-2.0",
+      "clone_url": "https://github.com/apache/commons-lang.git",
+      "clone_target": "/tmp/p1_05_java_20261229/commons-lang",
+      "clone_command": "git clone --depth 1 https://github.com/apache/commons-lang.git /tmp/p1_05_java_20261229/commons-lang",
+      "clone_attempt": {
+        "status": "FAILED",
+        "error": "fatal: unable to access 'https://github.com/apache/commons-lang.git/': Could not resolve host: github.com",
+        "local_clone_present": false,
+        "escalation_note": "按沙箱规则尝试提权重试，工具返回 approval request failed；未绕过沙箱或改用未批准源。"
+      },
+      "default_branch": "master",
+      "snapshot_commit": "a65f71e7c533d831d9c9e45976695e4c3570df3f",
+      "commit_date": "2026-12-28T17:17:19Z",
+      "commit_subject": "Add ExceptionUtils.getThrowableList(Throwable, Function) for custom cause traversal",
+      "source_access_used": "GitHub connector read-only at pinned commit; not a git clone",
+      "build_system": "Maven (single module)",
+      "build_descriptors": [
+        "pom.xml"
+      ],
+      "build_config_evidence": [
+        "pom.xml: parent org.apache.commons:commons-parent:108",
+        "pom.xml: artifactId commons-lang3, version 3.23.0-SNAPSHOT",
+        "pom.xml: <maven.compiler.source>1.8</maven.compiler.source> and <maven.compiler.target>1.8</maven.compiler.target>",
+        "pom.xml test dependencies include org.junit.jupiter:junit-jupiter, org.junit-pioneer:junit-pioneer, org.easymock:easymock:5.7.0, mockito-core, javax.jms-api:2.0.1, commons-text, JMH",
+        "root listing has pom.xml, no mvnw/gradlew"
+      ],
+      "full_build_test": {
+        "status": "NOT_RUN",
+        "commands_attempted": [
+          "command -v mvn",
+          "mvn -version"
+        ],
+        "observed": "mvn path empty; mvn: command not found",
+        "reason": "git clone failed (DNS); no local worktree; Maven executable absent; test dependencies (JUnit 5, junit-pioneer, easymock, mockito, jms, JMH) are not locally available"
+      },
+      "isolated_target_compile": {
+        "status": "PASSED",
+        "release": 8,
+        "files_compiled": 5,
+        "command": "find /tmp/p1_05_java_20261229/work/commons/src -name '*.java' -print0 | xargs -0 javac -proc:none --release 8 -encoding UTF-8 -d /tmp/p1_05_java_20261229/work/classes_release/commons",
+        "notes": "javac 21 succeeded; emitted source/target 8 obsolete warnings; isolated subset only, not the Maven module build"
+      },
+      "target_ids": [
+        "JA09",
+        "JA10",
+        "JA11",
+        "JA12"
+      ],
+      "approved": true
+    }
+  ],
+  "targets": [
+    {
+      "id": "JA01",
+      "harness_id": "G01",
+      "repo": "google/gson",
+      "snapshot_commit": "e44a74aa314719656369f5f6773fe0d358f8a8cd",
+      "file": "gson/src/main/java/com/google/gson/internal/LazilyParsedNumber.java",
+      "github_blob_sha1": "d5239956d90b74fda0e01a322dabc0c7ee8f4f8a",
+      "class_symbol": "com.google.gson.internal.LazilyParsedNumber",
+      "symbols": [
+        "LazilyParsedNumber#LazilyParsedNumber",
+        "LazilyParsedNumber#intValue",
+        "LazilyParsedNumber#longValue",
+        "LazilyParsedNumber#compareTo",
+        "LazilyParsedNumber#equals",
+        "LazilyParsedNumber#writeReplace"
+      ],
+      "supporting_files": [
+        {
+          "path": "gson/src/main/java/com/google/gson/internal/NumberLimits.java",
+          "github_blob_sha1": "24f88b3c90ee2f0e491a6b4ff3db8537c85dceaa",
+          "role": "same-package numeric limit checks"
+        }
+      ],
+      "path_coverage": {
+        "normal": [
+          "\"42\" 的 int/long/double/toString、equals/hashCode",
+          "Java 序列化通过 writeReplace 写为 BigDecimal"
+        ],
+        "boundary": [
+          "\"2147483648\".intValue()==Integer.MIN_VALUE",
+          "\"9223372036854775808\".longValue()==Long.MIN_VALUE",
+          "10,000 位数字与 1e9999 的 BigDecimal 回退",
+          "词法 compareTo 排序 [1,1.0,1e6,2]"
+        ],
+        "error": [
+          "非数字 intValue/longValue 抛 NumberFormatException",
+          "1e10000 抛 unsupported scale",
+          "10,001 位抛 number string too large"
+        ]
+      },
+      "upstream_tests": [
+        {
+          "file": "gson/src/test/java/com/google/gson/internal/LazilyParsedNumberTest.java",
+          "github_blob_sha1": "d25d10b8f9ae2134defe58c01a01245a88ab8645",
+          "symbols": [
+            "testHashCode",
+            "testEquals",
+            "testCompareTo",
+            "testJavaSerialization"
+          ]
+        },
+        {
+          "file": "gson/src/test/java/com/google/gson/functional/NumberLimitsTest.java",
+          "github_blob_sha1": "cb37a0da617f8d38ff89b5a54aa817c46196b62e",
+          "symbols": [
+            "testLazilyParsedNumber"
+          ]
+        }
+      ],
+      "verification": {
+        "kind": "isolated javac/java harness; not upstream JUnit and not a full repo build",
+        "compile_release": 8,
+        "compile_status": "PASSED",
+        "compile_command": "find /tmp/p1_05_java_20261229/work/gson/src -name '*.java' -print0 | xargs -0 javac -proc:none --release 8 -encoding UTF-8 -d /tmp/p1_05_java_20261229/work/classes_release/gson",
+        "run_command": "java -cp /tmp/p1_05_java_20261229/work/classes_release/gson:/tmp/p1_05_java_20261229/work/harness_classes_release/gson com.google.gson.GsonHarness G01",
+        "run_status": "PASSED",
+        "observed_output": "PASS G01 checks=15",
+        "checks": 15
+      }
+    },
+    {
+      "id": "JA02",
+      "harness_id": "G02",
+      "repo": "google/gson",
+      "snapshot_commit": "e44a74aa314719656369f5f6773fe0d358f8a8cd",
+      "file": "gson/src/main/java/com/google/gson/internal/NumberLimits.java",
+      "github_blob_sha1": "24f88b3c90ee2f0e491a6b4ff3db8537c85dceaa",
+      "class_symbol": "com.google.gson.internal.NumberLimits",
+      "symbols": [
+        "NumberLimits#parseBigDecimal",
+        "NumberLimits#parseBigInteger",
+        "NumberLimits#checkNumberStringLength"
+      ],
+      "supporting_files": [],
+      "path_coverage": {
+        "normal": [
+          "parseBigDecimal(\"1.25\")",
+          "parseBigInteger 超 int/long 值"
+        ],
+        "boundary": [
+          "10,000 位数字接受",
+          "1e9999 / 1e-9999 的 scale 边界 9999 接受"
+        ],
+        "error": [
+          "10,001 位抛 Number string too large",
+          "1e10000 / 1e-10000 抛 Number has unsupported scale",
+          "非数字与小数转 BigInteger 抛 NumberFormatException"
+        ]
+      },
+      "upstream_tests": [
+        {
+          "file": "gson/src/test/java/com/google/gson/functional/NumberLimitsTest.java",
+          "github_blob_sha1": "cb37a0da617f8d38ff89b5a54aa817c46196b62e",
+          "symbols": [
+            "testJsonPrimitive",
+            "testToNumberPolicy",
+            "testLazilyParsedNumber",
+            "testBigDecimalAdapter",
+            "testBigIntegerAdapter"
+          ]
+        }
+      ],
+      "verification": {
+        "kind": "isolated javac/java harness; not upstream JUnit and not a full repo build",
+        "compile_release": 8,
+        "compile_status": "PASSED",
+        "compile_command": "find /tmp/p1_05_java_20261229/work/gson/src -name '*.java' -print0 | xargs -0 javac -proc:none --release 8 -encoding UTF-8 -d /tmp/p1_05_java_20261229/work/classes_release/gson",
+        "run_command": "java -cp /tmp/p1_05_java_20261229/work/classes_release/gson:/tmp/p1_05_java_20261229/work/harness_classes_release/gson com.google.gson.GsonHarness G02",
+        "run_status": "PASSED",
+        "observed_output": "PASS G02 checks=15",
+        "checks": 15
+      }
+    },
+    {
+      "id": "JA03",
+      "harness_id": "G03",
+      "repo": "google/gson",
+      "snapshot_commit": "e44a74aa314719656369f5f6773fe0d358f8a8cd",
+      "file": "gson/src/main/java/com/google/gson/FieldNamingPolicy.java",
+      "github_blob_sha1": "3b4e4ec36d2579f9921160740fc219543a9b5223",
+      "class_symbol": "com.google.gson.FieldNamingPolicy",
+      "symbols": [
+        "FieldNamingPolicy#translateName",
+        "FieldNamingPolicy#separateCamelCase",
+        "FieldNamingPolicy#upperCaseFirstLetter"
+      ],
+      "supporting_files": [
+        {
+          "path": "gson/src/main/java/com/google/gson/FieldNamingStrategy.java",
+          "github_blob_sha1": "572ce6eccbabe98e80b39c2118ec036a91dbf9c8",
+          "role": "interface implemented by enum"
+        },
+        {
+          "path": "gson/src/main/java/com/google/gson/annotations/SerializedName.java",
+          "github_blob_sha1": "7e087129284c1edc83d47c1bb148aaf044e6850d",
+          "role": "annotation referenced by FieldNamingStrategy Javadoc import"
+        }
+      ],
+      "path_coverage": {
+        "normal": [
+          "7 种命名策略对 firstSecondThird 的转换"
+        ],
+        "boundary": [
+          "aURL -> a_U_R_L",
+          "__、_123、无字母 _1、非字母标题化 \\u2170a",
+          "土耳其语 Locale 下大小写仍使用 Locale.ENGLISH"
+        ],
+        "error": [
+          "separateCamelCase(null, '_') 与 translateName(null) 抛 NullPointerException"
+        ]
+      },
+      "upstream_tests": [
+        {
+          "file": "gson/src/test/java/com/google/gson/FieldNamingPolicyTest.java",
+          "github_blob_sha1": "160ab656f747a5360ae9c1773637c7d4a32c041a",
+          "symbols": [
+            "testSeparateCamelCase",
+            "testUpperCaseFirstLetter",
+            "testUpperCasingLocaleIndependent",
+            "testLowerCasingLocaleIndependent"
+          ]
+        }
+      ],
+      "verification": {
+        "kind": "isolated javac/java harness; not upstream JUnit and not a full repo build",
+        "compile_release": 8,
+        "compile_status": "PASSED",
+        "compile_command": "find /tmp/p1_05_java_20261229/work/gson/src -name '*.java' -print0 | xargs -0 javac -proc:none --release 8 -encoding UTF-8 -d /tmp/p1_05_java_20261229/work/classes_release/gson",
+        "run_command": "java -cp /tmp/p1_05_java_20261229/work/classes_release/gson:/tmp/p1_05_java_20261229/work/harness_classes_release/gson com.google.gson.GsonHarness G03",
+        "run_status": "PASSED",
+        "observed_output": "PASS G03 checks=16",
+        "checks": 16
+      },
+      "visibility_note": "FieldNamingPolicy#separateCamelCase 与 #upperCaseFirstLetter 为 package-private 静态方法；harness 位于 com.google.gson 包以直接调用。"
+    },
+    {
+      "id": "JA04",
+      "harness_id": "G04",
+      "repo": "google/gson",
+      "snapshot_commit": "e44a74aa314719656369f5f6773fe0d358f8a8cd",
+      "file": "gson/src/main/java/com/google/gson/internal/bind/util/ISO8601Utils.java",
+      "github_blob_sha1": "1245dd05aad49b50e1261dbe620e0f143bbc2fa0",
+      "class_symbol": "com.google.gson.internal.bind.util.ISO8601Utils",
+      "symbols": [
+        "ISO8601Utils#format",
+        "ISO8601Utils#parse",
+        "ISO8601Utils#parseFully"
+      ],
+      "supporting_files": [],
+      "path_coverage": {
+        "normal": [
+          "UTC/millis/Brazil-East 格式",
+          "日期、-03:00、-02:58、+00 时区解析"
+        ],
+        "boundary": [
+          "1 位和 2 位小数毫秒补齐",
+          "无时间日期的本地时区解析"
+        ],
+        "error": [
+          "非法日/月/时间抛 ParseException",
+          "Z 后多余数据、缺时区、非法时区指示符均带具体消息"
+        ]
+      },
+      "upstream_tests": [
+        {
+          "file": "gson/src/test/java/com/google/gson/internal/bind/util/ISO8601UtilsTest.java",
+          "github_blob_sha1": "51e4792e8a5cebaf3cee9640c3bccf208c28edbd",
+          "symbols": [
+            "testDateFormatString",
+            "testDateFormatWithMilliseconds",
+            "testDateFormatWithTimezone",
+            "testDateParseWithDefaultTimezone",
+            "testDateParseInvalidDay",
+            "testDateParseInvalidMonth",
+            "testDateParseWithTimezone",
+            "testDateParseSpecialTimezone",
+            "testDateParseShortZeroTimezone",
+            "testDateParseInvalidTime",
+            "testDateParseInvalidZTimezone",
+            "testDateParseNoTimezoneIndicator",
+            "testDateParseInvalidTimezoneIndicator"
+          ]
+        }
+      ],
+      "verification": {
+        "kind": "isolated javac/java harness; not upstream JUnit and not a full repo build",
+        "compile_release": 8,
+        "compile_status": "PASSED",
+        "compile_command": "find /tmp/p1_05_java_20261229/work/gson/src -name '*.java' -print0 | xargs -0 javac -proc:none --release 8 -encoding UTF-8 -d /tmp/p1_05_java_20261229/work/classes_release/gson",
+        "run_command": "java -cp /tmp/p1_05_java_20261229/work/classes_release/gson:/tmp/p1_05_java_20261229/work/harness_classes_release/gson com.google.gson.GsonHarness G04",
+        "run_status": "PASSED",
+        "observed_output": "PASS G04 checks=18",
+        "checks": 18
+      }
+    },
+    {
+      "id": "JA05",
+      "harness_id": "J01",
+      "repo": "FasterXML/jackson-core",
+      "snapshot_commit": "55f7daf20c7be409079d014f5daa34e0ce9811a6",
+      "file": "src/main/java/tools/jackson/core/util/VersionUtil.java",
+      "github_blob_sha1": "aeb58f4d1b656f8db1334337c111feb670025dc6",
+      "class_symbol": "tools.jackson.core.util.VersionUtil",
+      "symbols": [
+        "VersionUtil#parseVersionPart",
+        "VersionUtil#parseVersion",
+        "VersionUtil#versionFor"
+      ],
+      "supporting_files": [
+        {
+          "path": "src/main/java/tools/jackson/core/Version.java",
+          "github_blob_sha1": "6687799ed85eb8c56f6cb10a7fae8a2ad41d719a",
+          "role": "Version value object"
+        },
+        {
+          "path": "src/main/java/tools/jackson/core/Versioned.java",
+          "github_blob_sha1": "df6db268c183531be040d9c7a8a7abd014db64e1",
+          "role": "version lookup interface"
+        }
+      ],
+      "path_coverage": {
+        "normal": [
+          "parseVersionPart 13/27.8",
+          "parseVersion 1.2.15-foo 与 1.2.3-SNAPSHOT"
+        ],
+        "boundary": [
+          "-3 -> 0、66R -> 66",
+          "非数字版本 -> 0.0.0 但非 unknownVersion",
+          "空串/null -> unknownVersion",
+          "无 PackageVersion 类 -> unknownVersion"
+        ],
+        "error": [
+          "parseVersionPart(null) 抛 NullPointerException"
+        ]
+      },
+      "upstream_tests": [
+        {
+          "file": "src/test/java/tools/jackson/core/unittest/util/VersionUtilTest.java",
+          "github_blob_sha1": "c5535ba0852a5a27601dce41119c48a8d2939530",
+          "symbols": [
+            "versionPartParsing",
+            "versionParsing",
+            "versionForUnknownVersion",
+            "packageVersionMatches"
+          ]
+        }
+      ],
+      "verification": {
+        "kind": "isolated javac/java harness; not upstream JUnit and not a full repo build",
+        "compile_release": 17,
+        "compile_status": "PASSED",
+        "compile_command": "find /tmp/p1_05_java_20261229/work/jackson/src -name '*.java' -print0 | xargs -0 javac -proc:none --release 17 -encoding UTF-8 -d /tmp/p1_05_java_20261229/work/classes_release/jackson",
+        "run_command": "java -cp /tmp/p1_05_java_20261229/work/classes_release/jackson:/tmp/p1_05_java_20261229/work/harness_classes_release/jackson tools.jackson.core.JacksonHarness J01",
+        "run_status": "PASSED",
+        "observed_output": "PASS J01 checks=13",
+        "checks": 13
+      }
+    },
+    {
+      "id": "JA06",
+      "harness_id": "J02",
+      "repo": "FasterXML/jackson-core",
+      "snapshot_commit": "55f7daf20c7be409079d014f5daa34e0ce9811a6",
+      "file": "src/main/java/tools/jackson/core/io/GuardedOutputStream.java",
+      "github_blob_sha1": "fcf05339bdbf7621cddb1cc3c53f3b510dbe85d8",
+      "class_symbol": "tools.jackson.core.io.GuardedOutputStream",
+      "symbols": [
+        "GuardedOutputStream#GuardedOutputStream",
+        "GuardedOutputStream#write",
+        "GuardedOutputStream#flush",
+        "GuardedOutputStream#close"
+      ],
+      "supporting_files": [],
+      "path_coverage": {
+        "normal": [
+          "单字节、byte[]、切片三种 write 透传",
+          "byte[] 数组写不拆成单字节"
+        ],
+        "boundary": [
+          "flush/close 不向下游传播；重复 close/flush 幂等"
+        ],
+        "error": [
+          "null 下游流抛 NullPointerException",
+          "close 后三种 write 均抛 IOException(\"Stream closed\")"
+        ]
+      },
+      "upstream_tests": [
+        {
+          "file": "src/test/java/tools/jackson/core/unittest/io/GuardedOutputStreamTest.java",
+          "github_blob_sha1": "2bc4067d51e23fd534d9ca2bb297ad2b834ce855",
+          "symbols": [
+            "nullStreamRejected",
+            "writesPassedThrough",
+            "flushAndCloseNotPassed",
+            "writesAfterCloseFail",
+            "utf8WriterOverGuardedStream",
+            "writerOverGuardedStream"
+          ]
+        }
+      ],
+      "verification": {
+        "kind": "isolated javac/java harness; not upstream JUnit and not a full repo build",
+        "compile_release": 17,
+        "compile_status": "PASSED",
+        "compile_command": "find /tmp/p1_05_java_20261229/work/jackson/src -name '*.java' -print0 | xargs -0 javac -proc:none --release 17 -encoding UTF-8 -d /tmp/p1_05_java_20261229/work/classes_release/jackson",
+        "run_command": "java -cp /tmp/p1_05_java_20261229/work/classes_release/jackson:/tmp/p1_05_java_20261229/work/harness_classes_release/jackson tools.jackson.core.JacksonHarness J02",
+        "run_status": "PASSED",
+        "observed_output": "PASS J02 checks=9",
+        "checks": 9
+      }
+    },
+    {
+      "id": "JA07",
+      "harness_id": "J03",
+      "repo": "FasterXML/jackson-core",
+      "snapshot_commit": "55f7daf20c7be409079d014f5daa34e0ce9811a6",
+      "file": "src/main/java/tools/jackson/core/util/ByteArrayUtil.java",
+      "github_blob_sha1": "c47589d124f89645caf607cd71cf919c01880369",
+      "class_symbol": "tools.jackson.core.util.ByteArrayUtil",
+      "symbols": [
+        "ByteArrayUtil#getShortLE",
+        "ByteArrayUtil#getShortBE",
+        "ByteArrayUtil#getIntLE",
+        "ByteArrayUtil#getIntBE",
+        "ByteArrayUtil#getLongLE",
+        "ByteArrayUtil#getLongBE",
+        "ByteArrayUtil#setLongLE",
+        "ByteArrayUtil#setLongBE"
+      ],
+      "supporting_files": [],
+      "path_coverage": {
+        "normal": [
+          "short/int/long 大端与小端、非对齐 offset=3 与 ByteBuffer 独立 oracle 对比"
+        ],
+        "boundary": [
+          "0、-1、MIN/MAX 值往返",
+          "端序翻转关系",
+          "写操作不触碰 [offset, offset+size) 之外的字节"
+        ],
+        "error": [
+          "短缓冲区/负 offset 抛 ArrayIndexOutOfBoundsException",
+          "null buffer 抛 NullPointerException（调用方契约要求自行查界）"
+        ]
+      },
+      "upstream_tests": [
+        {
+          "file": "src/test/java/tools/jackson/core/unittest/util/ByteArrayUtilTest.java",
+          "github_blob_sha1": "ce6db6d617330e411d350d17d53d18abc27da5d6",
+          "symbols": [
+            "getAndSetShort",
+            "getAndSetInt",
+            "getAndSetLong",
+            "endiannessIsReversed",
+            "writesTouchNoOtherBytes"
+          ]
+        }
+      ],
+      "verification": {
+        "kind": "isolated javac/java harness; not upstream JUnit and not a full repo build",
+        "compile_release": 17,
+        "compile_status": "PASSED",
+        "compile_command": "find /tmp/p1_05_java_20261229/work/jackson/src -name '*.java' -print0 | xargs -0 javac -proc:none --release 17 -encoding UTF-8 -d /tmp/p1_05_java_20261229/work/classes_release/jackson",
+        "run_command": "java -cp /tmp/p1_05_java_20261229/work/classes_release/jackson:/tmp/p1_05_java_20261229/work/harness_classes_release/jackson tools.jackson.core.JacksonHarness J03",
+        "run_status": "PASSED",
+        "observed_output": "PASS J03 checks=132",
+        "checks": 132
+      }
+    },
+    {
+      "id": "JA08",
+      "harness_id": "J04",
+      "repo": "FasterXML/jackson-core",
+      "snapshot_commit": "55f7daf20c7be409079d014f5daa34e0ce9811a6",
+      "file": "src/main/java/tools/jackson/core/io/CharTypes.java",
+      "github_blob_sha1": "b18bf886cfddd646bf3aaa45de36a0482c26f103",
+      "class_symbol": "tools.jackson.core.io.CharTypes",
+      "symbols": [
+        "CharTypes#appendQuoted",
+        "CharTypes#get7BitOutputEscapes",
+        "CharTypes#charToHex",
+        "CharTypes#hexToChar",
+        "CharTypes#copyHexChars",
+        "CharTypes#copyHexBytes"
+      ],
+      "supporting_files": [
+        {
+          "path": "src/main/java/tools/jackson/core/io/CharacterEscapes.java",
+          "github_blob_sha1": "11a1e7f1cd8b0f3f68588c668044eb030852c987",
+          "role": "custom escape base class"
+        },
+        {
+          "path": "src/main/java/tools/jackson/core/SerializableString.java",
+          "github_blob_sha1": "2839957d6556a147a0799e028f0fbaa983711140",
+          "role": "escape sequence interface used by CharacterEscapes"
+        }
+      ],
+      "path_coverage": {
+        "normal": [
+          "appendQuoted(\\n/NUL/\"\\\\/)",
+          "默认转义表与 hex 转换表"
+        ],
+        "boundary": [
+          "charToHex 非 Latin1 与负数返回 -1",
+          "自定义 CharacterEscapes 自动补 quote/slash 并缓存",
+          "standardAsciiEscapesForJSON 返回隔离副本"
+        ],
+        "error": [
+          "hexToChar(16) 抛 ArrayIndexOutOfBoundsException",
+          "appendQuoted(sb, null) 抛 NullPointerException"
+        ]
+      },
+      "upstream_tests": [
+        {
+          "file": "src/test/java/tools/jackson/core/unittest/util/CharTypesTest.java",
+          "github_blob_sha1": "0c6c0792b061dfc8fe1f582ec933f4e26a56184b",
+          "symbols": [
+            "quoting"
+          ]
+        }
+      ],
+      "verification": {
+        "kind": "isolated javac/java harness; not upstream JUnit and not a full repo build",
+        "compile_release": 17,
+        "compile_status": "PASSED",
+        "compile_command": "find /tmp/p1_05_java_20261229/work/jackson/src -name '*.java' -print0 | xargs -0 javac -proc:none --release 17 -encoding UTF-8 -d /tmp/p1_05_java_20261229/work/classes_release/jackson",
+        "run_command": "java -cp /tmp/p1_05_java_20261229/work/classes_release/jackson:/tmp/p1_05_java_20261229/work/harness_classes_release/jackson tools.jackson.core.JacksonHarness J04",
+        "run_status": "PASSED",
+        "observed_output": "PASS J04 checks=18",
+        "checks": 18
+      }
+    },
+    {
+      "id": "JA09",
+      "harness_id": "L01",
+      "repo": "apache/commons-lang",
+      "snapshot_commit": "a65f71e7c533d831d9c9e45976695e4c3570df3f",
+      "file": "src/main/java/org/apache/commons/lang3/BitField.java",
+      "github_blob_sha1": "eff4045825403b07e535d359078d6ca30b753c6d",
+      "class_symbol": "org.apache.commons.lang3.BitField",
+      "symbols": [
+        "BitField#BitField",
+        "BitField#getValue",
+        "BitField#setValue",
+        "BitField#clear",
+        "BitField#isSet",
+        "BitField#isAllSet"
+      ],
+      "supporting_files": [],
+      "path_coverage": {
+        "normal": [
+          "0x3F80 的 clear/get/set/isSet/isAllSet"
+        ],
+        "boundary": [
+          "bit31 与 bit63 无符号右移",
+          "0x80000000 int 掩码在 long holder 不符号扩展",
+          "零掩码行为"
+        ],
+        "error": [
+          ">32 位 long 掩码的 int/short/byte 访问器抛 IllegalStateException",
+          "同一宽掩码的 long 访问器仍可用"
+        ]
+      },
+      "upstream_tests": [
+        {
+          "file": "src/test/java/org/apache/commons/lang3/BitFieldTest.java",
+          "github_blob_sha1": "4624d743667294d6065d4ef09f9a6cfd15432258",
+          "symbols": [
+            "testClearInt",
+            "testClearLong",
+            "testGetRawValue",
+            "testGetValue",
+            "testGetValueTopBit",
+            "testIntMaskHighBitOnLongHolder",
+            "testSetValue",
+            "testWideMaskRejectsNarrowHolderAccessors"
+          ]
+        }
+      ],
+      "verification": {
+        "kind": "isolated javac/java harness; not upstream JUnit and not a full repo build",
+        "compile_release": 8,
+        "compile_status": "PASSED",
+        "compile_command": "find /tmp/p1_05_java_20261229/work/commons/src -name '*.java' -print0 | xargs -0 javac -proc:none --release 8 -encoding UTF-8 -d /tmp/p1_05_java_20261229/work/classes_release/commons",
+        "run_command": "java -cp /tmp/p1_05_java_20261229/work/classes_release/commons:/tmp/p1_05_java_20261229/work/harness_classes_release/commons org.apache.commons.lang3.CommonsHarness L01",
+        "run_status": "PASSED",
+        "observed_output": "PASS L01 checks=27",
+        "checks": 27
+      }
+    },
+    {
+      "id": "JA10",
+      "harness_id": "L02",
+      "repo": "apache/commons-lang",
+      "snapshot_commit": "a65f71e7c533d831d9c9e45976695e4c3570df3f",
+      "file": "src/main/java/org/apache/commons/lang3/CharRange.java",
+      "github_blob_sha1": "204fcc588589fd057755e4a78104f718cc9d8c30",
+      "class_symbol": "org.apache.commons.lang3.CharRange",
+      "symbols": [
+        "CharRange#is",
+        "CharRange#isIn",
+        "CharRange#isNotIn",
+        "CharRange#contains",
+        "CharRange#isEmpty",
+        "CharRange#iterator"
+      ],
+      "supporting_files": [],
+      "path_coverage": {
+        "normal": [
+          "is/isIn/isNotIn 的 getStart/getEnd/toString",
+          "contains(char) 正反范围",
+          "contains(CharRange) 各种组合"
+        ],
+        "boundary": [
+          "逆序端点归一化",
+          "isNotIn(MIN,MAX) 空集与迭代器",
+          "notFirst/notLast 单字符迭代",
+          "equals/hashCode"
+        ],
+        "error": [
+          "contains((CharRange)null) 抛 NullPointerException(\"range\")",
+          "iterator.remove 抛 UnsupportedOperationException"
+        ]
+      },
+      "upstream_tests": [
+        {
+          "file": "src/test/java/org/apache/commons/lang3/CharRangeTest.java",
+          "github_blob_sha1": "5b564dc6bf7c6007681f87f38c9027ac3b512072",
+          "symbols": [
+            "testConstructorAccessors_isIn_Reversed",
+            "testContains_Char",
+            "testContains_Charrange",
+            "testContains_Charrange_negatedArgumentTouchingBounds",
+            "testContainsNullArg",
+            "testEmptySet",
+            "testIterator",
+            "testIteratorRemove"
+          ]
+        }
+      ],
+      "verification": {
+        "kind": "isolated javac/java harness; not upstream JUnit and not a full repo build",
+        "compile_release": 8,
+        "compile_status": "PASSED",
+        "compile_command": "find /tmp/p1_05_java_20261229/work/commons/src -name '*.java' -print0 | xargs -0 javac -proc:none --release 8 -encoding UTF-8 -d /tmp/p1_05_java_20261229/work/classes_release/commons",
+        "run_command": "java -cp /tmp/p1_05_java_20261229/work/classes_release/commons:/tmp/p1_05_java_20261229/work/harness_classes_release/commons org.apache.commons.lang3.CommonsHarness L02",
+        "run_status": "PASSED",
+        "observed_output": "PASS L02 checks=22",
+        "checks": 22
+      },
+      "visibility_note": "CharRange 为 package-private 类；harness 位于 org.apache.commons.lang3 包以直接调用。"
+    },
+    {
+      "id": "JA11",
+      "harness_id": "L03",
+      "repo": "apache/commons-lang",
+      "snapshot_commit": "a65f71e7c533d831d9c9e45976695e4c3570df3f",
+      "file": "src/main/java/org/apache/commons/lang3/mutable/MutableInt.java",
+      "github_blob_sha1": "a8381a77b6366451d0eb811d3c7eb3520e7f7be8",
+      "class_symbol": "org.apache.commons.lang3.mutable.MutableInt",
+      "symbols": [
+        "MutableInt#addAndGet",
+        "MutableInt#getAndAdd",
+        "MutableInt#incrementAndGet",
+        "MutableInt#decrementAndGet",
+        "MutableInt#compareTo",
+        "MutableInt#setValue"
+      ],
+      "supporting_files": [
+        {
+          "path": "src/main/java/org/apache/commons/lang3/mutable/Mutable.java",
+          "github_blob_sha1": "8ab9ed1badd1b391f754db7a188fce7c179970cb",
+          "role": "Mutable<Number> interface"
+        }
+      ],
+      "path_coverage": {
+        "normal": [
+          "add/addAndGet/getAndAdd/increment/decrement/compareTo/equals/toString"
+        ],
+        "boundary": [
+          "Integer.MAX_VALUE+1 回绕为 MIN_VALUE",
+          "Integer.MIN_VALUE-1 回绕为 MAX_VALUE",
+          "byte/short/float/double 转换"
+        ],
+        "error": [
+          "null Number 构造/setValue/compareTo 抛 NullPointerException",
+          "非法字符串构造抛 NumberFormatException"
+        ]
+      },
+      "upstream_tests": [
+        {
+          "file": "src/test/java/org/apache/commons/lang3/mutable/MutableIntTest.java",
+          "github_blob_sha1": "8fed1d1c32b1b04b5b3b38ee95fa187067773046",
+          "symbols": [
+            "testAddAndGetValueObject",
+            "testAddAndGetValuePrimitive",
+            "testCompareTo",
+            "testCompareToNull",
+            "testConstructorNull",
+            "testConstructors",
+            "testGetSet",
+            "testIncrementAndGet",
+            "testSetNull"
+          ]
+        }
+      ],
+      "verification": {
+        "kind": "isolated javac/java harness; not upstream JUnit and not a full repo build",
+        "compile_release": 8,
+        "compile_status": "PASSED",
+        "compile_command": "find /tmp/p1_05_java_20261229/work/commons/src -name '*.java' -print0 | xargs -0 javac -proc:none --release 8 -encoding UTF-8 -d /tmp/p1_05_java_20261229/work/classes_release/commons",
+        "run_command": "java -cp /tmp/p1_05_java_20261229/work/classes_release/commons:/tmp/p1_05_java_20261229/work/harness_classes_release/commons org.apache.commons.lang3.CommonsHarness L03",
+        "run_status": "PASSED",
+        "observed_output": "PASS L03 checks=18",
+        "checks": 18
+      }
+    },
+    {
+      "id": "JA12",
+      "harness_id": "L04",
+      "repo": "apache/commons-lang",
+      "snapshot_commit": "a65f71e7c533d831d9c9e45976695e4c3570df3f",
+      "file": "src/main/java/org/apache/commons/lang3/mutable/MutableLong.java",
+      "github_blob_sha1": "5c7984938fb7d3aee5dc1f67de64e34780f26a17",
+      "class_symbol": "org.apache.commons.lang3.mutable.MutableLong",
+      "symbols": [
+        "MutableLong#addAndGet",
+        "MutableLong#getAndAdd",
+        "MutableLong#incrementAndGet",
+        "MutableLong#decrementAndGet",
+        "MutableLong#compareTo",
+        "MutableLong#setValue"
+      ],
+      "supporting_files": [
+        {
+          "path": "src/main/java/org/apache/commons/lang3/mutable/Mutable.java",
+          "github_blob_sha1": "8ab9ed1badd1b391f754db7a188fce7c179970cb",
+          "role": "Mutable<Number> interface"
+        }
+      ],
+      "path_coverage": {
+        "normal": [
+          "add/addAndGet/getAndAdd/increment/decrement/compareTo/equals/toString"
+        ],
+        "boundary": [
+          "Long.MAX_VALUE+1 回绕为 MIN_VALUE",
+          "Long.MIN_VALUE-1 回绕为 MAX_VALUE",
+          "int/byte 窄化转换"
+        ],
+        "error": [
+          "null Number 构造/setValue/compareTo 抛 NullPointerException",
+          "非法字符串构造抛 NumberFormatException"
+        ]
+      },
+      "upstream_tests": [
+        {
+          "file": "src/test/java/org/apache/commons/lang3/mutable/MutableLongTest.java",
+          "github_blob_sha1": "09c5ef2f9960a087f31645fa920f9e971148636c",
+          "symbols": [
+            "testAddAndGetValueObject",
+            "testAddAndGetValuePrimitive",
+            "testCompareTo",
+            "testCompareToNull",
+            "testConstructorNull",
+            "testConstructors",
+            "testGetSet",
+            "testIncrementAndGet",
+            "testSetNull"
+          ]
+        }
+      ],
+      "verification": {
+        "kind": "isolated javac/java harness; not upstream JUnit and not a full repo build",
+        "compile_release": 8,
+        "compile_status": "PASSED",
+        "compile_command": "find /tmp/p1_05_java_20261229/work/commons/src -name '*.java' -print0 | xargs -0 javac -proc:none --release 8 -encoding UTF-8 -d /tmp/p1_05_java_20261229/work/classes_release/commons",
+        "run_command": "java -cp /tmp/p1_05_java_20261229/work/classes_release/commons:/tmp/p1_05_java_20261229/work/harness_classes_release/commons org.apache.commons.lang3.CommonsHarness L04",
+        "run_status": "PASSED",
+        "observed_output": "PASS L04 checks=17",
+        "checks": 17
+      }
+    }
+  ],
+  "duplicate_fragment_index": {
+    "scope": "仅覆盖本次取样的 19 个源码文件（gson 6、jackson 8、commons 5）；未做全仓扫描，因为本地 clone 失败。",
+    "method": {
+      "normalization": "去掉注释/版权与 package/import 后按空白/词法规范化；标识符替换为 ID、数字替换为 NUM、字符串替换为 STR，保留关键字与标点。",
+      "exact_window": "跨文件比较 5 行以上非空规范化行窗口（长度总计 >=100 字符）。",
+      "token_ngram": "K=12 token shingle；报告跨文件最长连续匹配 >=18 token 的候选。",
+      "confidence_rule": "只有长连续序列且覆盖多个方法体的配对标为 high；短循环/异常守卫标为 low（仅 idiom，不是 clone）。"
+    },
+    "items": [
+      {
+        "id": "D1",
+        "confidence": "high",
+        "type": "near_duplicate_implementation_family",
+        "files": [
+          "src/main/java/org/apache/commons/lang3/mutable/MutableInt.java",
+          "src/main/java/org/apache/commons/lang3/mutable/MutableLong.java"
+        ],
+        "symbols": [
+          "MutableInt#addAndGet",
+          "MutableInt#doubleValue",
+          "MutableInt#equals",
+          "MutableInt#getAndAdd",
+          "MutableInt#setValue",
+          "MutableLong#addAndGet",
+          "MutableLong#doubleValue",
+          "MutableLong#equals",
+          "MutableLong#getAndAdd",
+          "MutableLong#setValue"
+        ],
+        "shared_normalized_runs_ge_18_tokens": 17,
+        "longest_run_tokens": 73,
+        "total_shared_tokens": 560,
+        "exact_normalized_lines": [
+          "value--;",
+          "return value;",
+          "}",
+          "@Override",
+          "public double doubleValue() {",
+          "return value;",
+          "}",
+          "@Override",
+          "public boolean equals(final Object obj) {"
+        ],
+        "fragment_sha256": "8c54dbb2b80f15ebe95994dd5e1a402479c859c2b7bd554a3d772993cdffdf43",
+        "note": "两个 primitive wrapper 为同一 API 家族，若按独立多样性计数需视为相关样本；目标 JA11/JA12 保留是因为分别覆盖 int/long 的数值边界。"
+      },
+      {
+        "id": "D2",
+        "confidence": "medium",
+        "type": "intra_file_repeated_initializer",
+        "files": [
+          "src/main/java/tools/jackson/core/io/CharTypes.java"
+        ],
+        "symbols": [
+          "CharTypes static initializer sInputCodesComment",
+          "CharTypes static initializer sInputCodesWS"
+        ],
+        "exact_normalized_lines": [
+          "static {",
+          "final int[] buf = new int[256];",
+          "System.arraycopy(sInputCodesUTF8, 128, buf, 128, 128);",
+          "Arrays.fill(buf, 0, 32, -1);"
+        ],
+        "fragment_sha256": "a2e28cf611989e8c293a5bacd27efc6327f0357a19774b74473dc951e1693d0d",
+        "note": "同一查表初始化骨架重复，后续表项不同（comment 与 whitespace 语义不同）。"
+      },
+      {
+        "id": "D3",
+        "confidence": "low",
+        "type": "shared_idiom_not_clone",
+        "files": [
+          "src/main/java/tools/jackson/core/io/CharTypes.java",
+          "src/main/java/tools/jackson/core/util/VersionUtil.java"
+        ],
+        "symbols": [
+          "CharTypes#appendQuoted",
+          "VersionUtil#parseVersionPart"
+        ],
+        "longest_run_tokens": 37,
+        "normalized_fragment": "for ( int ID = NUM , ID = ID . ID ( ) ; ID < ID ; ++ ID ) { char ID = ID . ID ( ID ) ; if ( ID",
+        "fragment_sha256": "08fb3722938af2e8f954479ccba1aa88a90878f7f874cb0d533ddcfab6852daf",
+        "note": "共享逐字符扫描循环 idiom，业务约束与返回语义不同，不作为重复源码样本剔除。"
+      },
+      {
+        "id": "D4",
+        "confidence": "low",
+        "type": "shared_idiom_not_clone",
+        "files": [
+          "gson/src/main/java/com/google/gson/internal/NumberLimits.java",
+          "gson/src/main/java/com/google/gson/internal/bind/util/ISO8601Utils.java"
+        ],
+        "symbols": [
+          "NumberLimits#checkNumberStringLength",
+          "ISO8601Utils#parseInt"
+        ],
+        "longest_run_tokens": 20,
+        "normalized_fragment": "if ( ID . ID ( ) > ID ) { throw new ID ( STR ID ID ID ID",
+        "fragment_sha256": "06f73afd24072e44799ef777de26e5852fda59bd5260ed42809d6ad8d3af9f52",
+        "note": "共享长度守卫/NumberFormatException idiom，不是复制实现。"
+      }
+    ]
+  },
+  "gaps": [
+    "三个批准仓库均未在 /tmp 形成 git clone；全仓构建与官方测试套件 NOT_RUN。",
+    "本机无 mvn/gradle，且沙箱 DNS 失败；无法下载 Maven wrapper、父 POM、JUnit/Truth/JUnit5 等依赖。",
+    "隔离 harness 只覆盖 19 个无外部依赖源码文件中的 12 个目标及其依赖；不是 JUnit 上游测试通过证明。",
+    "VersionUtilTest#packageVersionMatches、GuardedOutputStreamTest 的 UTF8Writer 集成、CharRangeTest 的序列化克隆等依赖完整仓库/生成文件的测试未执行。",
+    "重复片段索引只扫描 19 个取样文件，未覆盖三仓全量源码。",
+    "上游行号未固化；以固定提交 + 文件路径 + 符号 + GitHub blob SHA 定位，避免把去注释临时副本行号误报为上游行号。"
+  ],
+  "target_count": 12
+}
