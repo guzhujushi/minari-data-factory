@@ -19,6 +19,7 @@ from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -41,6 +42,12 @@ ADAPTER_ID = "GoAdapter"
 CAPABILITIES = ("types", "scope", "build", "toolchain")
 DEFAULT_TOOLCHAIN_TIMEOUT = 10.0
 DEFAULT_TEST_TIMEOUT = 60.0
+DEFAULT_MAX_SOURCE_BYTES = 262144
+DEFAULT_MAX_TOTAL_SOURCE_BYTES = 1048576
+DEFAULT_MAX_SOURCE_FILES = 64
+DEFAULT_MAX_FILENAME_BYTES = 128
+DEFAULT_MAX_RULES_BYTES = 1048576
+DEFAULT_MAX_RULES_DEPTH = 32
 GO_EVIDENCE_FIELD = "go_evidence"
 GO_EVIDENCE_FIELDS = (
     "selection_digest",
@@ -56,7 +63,7 @@ _SNAPSHOT_FIELDS = ("repo", "commit", "blobs", "build_targets")
 _ID = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,47}\Z")
 _PACKAGE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
 _TEST_NAME = re.compile(r"Test[A-Za-z0-9_]*\Z")
-_GO_FILE = re.compile(r"[A-Za-z0-9_.\-]+\.go\Z")
+_GO_FILE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.\-]*\.go\Z")
 _GO_VERSION = re.compile(r"go version\s+(go\S+)")
 _LANG_VERSION = re.compile(r"\d+\.\d+\Z")
 
@@ -120,7 +127,27 @@ def _reject_nonfinite(token):
             field="go_rules", token=token)
 
 
-def _read_go_rules(rules_path=None):
+def _validate_json_depth(value, limit):
+    stack = [(value, 0)]
+    while stack:
+        current, depth = stack.pop()
+        if depth > limit:
+            _reject("INVALID_FIELD", "go rules nesting is too deep",
+                    field="go_rules", limit=limit)
+        if isinstance(current, Mapping):
+            for item in current.values():
+                stack.append((item, depth + 1))
+        elif isinstance(current, (list, tuple)):
+            for item in current:
+                stack.append((item, depth + 1))
+
+
+def _read_go_rules(rules_path=None, *, max_rules_bytes=None,
+                   max_rules_depth=None):
+    raw_limit = _positive_limit(
+        max_rules_bytes, DEFAULT_MAX_RULES_BYTES, "max_rules_bytes")
+    depth_limit = _positive_limit(
+        max_rules_depth, DEFAULT_MAX_RULES_DEPTH, "max_rules_depth")
     if rules_path is None:
         raw = _EMBEDDED_GO_RULES_BYTES
     elif isinstance(rules_path, (str, Path)):
@@ -136,6 +163,9 @@ def _read_go_rules(rules_path=None):
     else:
         _reject("INVALID_FIELD", "rules_path must be a path or string",
                 field="rules_path")
+    if len(raw) > raw_limit:
+        _reject("INVALID_FIELD", "go rules file exceeds byte limit",
+                field="go_rules", limit=raw_limit, actual=len(raw))
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError:
@@ -149,6 +179,7 @@ def _read_go_rules(rules_path=None):
     if not isinstance(data, dict):
         _reject("INVALID_FIELD", "go rules file must contain a JSON object",
                 field="go_rules")
+    _validate_json_depth(data, depth_limit)
     return data, hashlib.sha256(raw).hexdigest()
 
 
@@ -179,16 +210,32 @@ def _rules_identity(data, *, language=LANGUAGE, language_version=LANGUAGE_VERSIO
     return profile_id, revision
 
 
+def _validate_type_entry(name, entry, field):
+    if (not isinstance(name, str) or not isinstance(entry, Mapping)
+            or not isinstance(entry.get("domain"), str)
+            or not entry.get("domain")):
+        _reject("INVALID_FIELD", "go type entry is malformed",
+                field=field, type_name=name)
+    nullable = entry.get("nullable", False)
+    if type(nullable) is not bool:
+        _reject("INVALID_FIELD", "go type nullable must be boolean",
+                field=field, type_name=name)
+    traits = entry.get("traits", ())
+    if (isinstance(traits, str) or not isinstance(traits, (list, tuple))
+            or any(not isinstance(item, str) or not item for item in traits)
+            or len(set(traits)) != len(traits)):
+        _reject("INVALID_FIELD",
+                "go type traits must be distinct nonempty text",
+                field=field, type_name=name)
+
+
 def _validate_go_rule_tables(data):
     types = data.get("types")
     if not isinstance(types, Mapping) or not types:
         _reject("GO_TYPE_TABLE_MISSING", "go type table is missing or empty",
                 field="go_rules.types")
     for name, entry in types.items():
-        if (not isinstance(name, str) or not isinstance(entry, Mapping)
-                or not isinstance(entry.get("domain"), str)):
-            _reject("INVALID_FIELD", "go type entry is malformed",
-                    field="go_rules.types", type_name=name)
+        _validate_type_entry(name, entry, "go_rules.types")
     semantics = data.get("semantics")
     if not isinstance(semantics, Mapping) or not semantics:
         _reject("GO_RULE_TABLE_MISSING",
@@ -205,9 +252,12 @@ def _validate_go_rule_tables(data):
                 location="go_rules", missing=["toolchain"])
 
 
-def load_go_rules(rules_path=None):
+def load_go_rules(rules_path=None, *, max_rules_bytes=None,
+                  max_rules_depth=None):
     """Read and validate the Go profile rules without executing repository code."""
-    data, _ = _read_go_rules(rules_path)
+    data, _ = _read_go_rules(
+        rules_path, max_rules_bytes=max_rules_bytes,
+        max_rules_depth=max_rules_depth)
     _rules_identity(data)
     _validate_go_rule_tables(data)
     return data
@@ -215,9 +265,12 @@ def load_go_rules(rules_path=None):
 
 def go_profile_description(*, rules_path=None, language=LANGUAGE,
                            language_version=LANGUAGE_VERSION,
-                           capabilities=CAPABILITIES):
+                           capabilities=CAPABILITIES, max_rules_bytes=None,
+                           max_rules_depth=None):
     """Construct the Go ProfileDescription from rules contents (no fallback)."""
-    data, rules_digest = _read_go_rules(rules_path)
+    data, rules_digest = _read_go_rules(
+        rules_path, max_rules_bytes=max_rules_bytes,
+        max_rules_depth=max_rules_depth)
     profile_id, revision = _rules_identity(
         data, language=language, language_version=language_version)
     _validate_go_rule_tables(data)
@@ -252,13 +305,15 @@ def go_profile_description(*, rules_path=None, language=LANGUAGE,
 
 def register_go_profile(registry, *, rules_path=None, language=LANGUAGE,
                         language_version=LANGUAGE_VERSION,
-                        capabilities=CAPABILITIES):
+                        capabilities=CAPABILITIES, max_rules_bytes=None,
+                        max_rules_depth=None):
     """Explicitly register the Go ProfileDescription in ``registry``."""
     if not isinstance(registry, Registry):
         _reject("INVALID_FIELD", "expected a Profile Registry", field="registry")
     description = go_profile_description(
         rules_path=rules_path, language=language,
-        language_version=language_version, capabilities=capabilities)
+        language_version=language_version, capabilities=capabilities,
+        max_rules_bytes=max_rules_bytes, max_rules_depth=max_rules_depth)
     registry.register(description)
     return description
 
@@ -391,20 +446,32 @@ def select_go(registry, trusted_snapshot, target_path, build_target=None,
     return selection
 
 
-def _validated_rules(rules_path=None):
-    data, _ = _read_go_rules(rules_path)
+def _validated_rules(rules_path=None, *, max_rules_bytes=None,
+                     max_rules_depth=None):
+    data, _ = _read_go_rules(
+        rules_path, max_rules_bytes=max_rules_bytes,
+        max_rules_depth=max_rules_depth)
     _rules_identity(data)
     _validate_go_rule_tables(data)
     return data
 
 
-def describe_go_type(type_name, *, rules_path=None, rules=None):
+def describe_go_type(type_name, *, rules_path=None, rules=None,
+                     max_rules_bytes=None, max_rules_depth=None):
     """Describe one explicit Go type; unknown names fail, never fall back."""
     if (not isinstance(type_name, str) or not type_name.strip()
             or type_name != type_name.strip()):
         _reject("INVALID_FIELD", "type_name must be nonempty, unpadded text",
                 field="type_name")
-    data = _validated_rules(rules_path) if rules is None else rules
+    if rules is None:
+        data = _validated_rules(
+            rules_path, max_rules_bytes=max_rules_bytes,
+            max_rules_depth=max_rules_depth)
+    else:
+        data = rules
+        depth_limit = _positive_limit(
+            max_rules_depth, DEFAULT_MAX_RULES_DEPTH, "max_rules_depth")
+        _validate_json_depth(data, depth_limit)
     if not isinstance(data, Mapping):
         _reject("INVALID_FIELD", "go rules must be a mapping", field="go_rules")
     table = data.get("types")
@@ -416,15 +483,12 @@ def describe_go_type(type_name, *, rules_path=None, rules=None):
         _reject("GO_TYPE_UNKNOWN",
                 "go type is not present in the explicit type table",
                 type_name=type_name)
-    domain = entry.get("domain")
-    if not isinstance(domain, str) or not domain:
-        _reject("INVALID_FIELD", "go type domain must be nonempty text",
-                field="go_rules.types." + type_name)
+    _validate_type_entry(type_name, entry, "go_rules.types")
     return {
         "type": type_name,
-        "domain": domain,
+        "domain": entry["domain"],
         "match": "strict",
-        "nullable": bool(entry.get("nullable", False)),
+        "nullable": entry.get("nullable", False),
         "traits": list(entry.get("traits", ())),
     }
 
@@ -667,12 +731,15 @@ _GO_CHECKERS = {
 }
 
 
-def evaluate_go_semantics(facts, *, rules=None, rules_path=None):
+def evaluate_go_semantics(facts, *, rules=None, rules_path=None,
+                          max_rules_bytes=None, max_rules_depth=None):
     """Evaluate explicit Go facts; missing facts or unknown rules never pass."""
     if not isinstance(facts, Mapping):
         _reject("INVALID_FIELD", "go semantic facts must be a mapping",
                 field="facts")
-    table = _validated_rules(rules_path)["semantics"]
+    table = _validated_rules(
+        rules_path, max_rules_bytes=max_rules_bytes,
+        max_rules_depth=max_rules_depth)["semantics"]
     if rules is None:
         selected = list(table)
     else:
@@ -848,6 +915,13 @@ def _resolve_go_binary(go_binary, *, env_path=None):
     return shutil.which("go", path=search_path)
 
 
+def _require_positive_finite_timeout(timeout):
+    if (type(timeout) not in (int, float) or not math.isfinite(timeout)
+            or timeout <= 0):
+        _reject("INVALID_FIELD",
+                "timeout must be a positive finite number", field="timeout")
+
+
 def probe_go_toolchain(expected_version, *, go_binary=None, env_path=None,
                        timeout=DEFAULT_TOOLCHAIN_TIMEOUT):
     """Probe the pinned Go toolchain; absence or mismatch degrades UNKNOWN."""
@@ -856,8 +930,7 @@ def probe_go_toolchain(expected_version, *, go_binary=None, env_path=None,
         _reject("INVALID_FIELD",
                 "expected_version must be nonempty, unpadded text",
                 field="expected_version")
-    if (type(timeout) not in (int, float) or timeout <= 0):
-        _reject("INVALID_FIELD", "timeout must be positive", field="timeout")
+    _require_positive_finite_timeout(timeout)
     attempted = go_binary if go_binary is not None else "go"
     resolved = _resolve_go_binary(go_binary, env_path=env_path)
     if resolved is None:
@@ -922,26 +995,99 @@ def probe_go_toolchain(expected_version, *, go_binary=None, env_path=None,
         binary=resolved)
 
 
-def _validate_go_sources(files):
+def _positive_limit(value, default, field):
+    if value is None:
+        return default
+    if type(value) is not int or value <= 0:
+        _reject("INVALID_FIELD",
+                "limit must be a positive integer", field=field)
+    return value
+
+
+def _validate_go_sources(files, *, max_source_bytes=None,
+                         max_total_source_bytes=None,
+                         max_source_files=None, max_filename_bytes=None):
     if not isinstance(files, Mapping) or not files:
         _reject("INVALID_FIELD", "files must be a non-empty mapping",
                 field="files")
+    per_file = _positive_limit(
+        max_source_bytes, DEFAULT_MAX_SOURCE_BYTES, "max_source_bytes")
+    total_limit = _positive_limit(
+        max_total_source_bytes, DEFAULT_MAX_TOTAL_SOURCE_BYTES,
+        "max_total_source_bytes")
+    file_limit = _positive_limit(
+        max_source_files, DEFAULT_MAX_SOURCE_FILES, "max_source_files")
+    name_limit = _positive_limit(
+        max_filename_bytes, DEFAULT_MAX_FILENAME_BYTES,
+        "max_filename_bytes")
+    if len(files) > file_limit:
+        _reject("INVALID_FIELD", "too many Go source files",
+                field="files", limit=file_limit, actual=len(files))
     normalized = {}
+    total = 0
     for name, content in files.items():
-        if not isinstance(name, str) or not _GO_FILE.fullmatch(name):
+        if (not isinstance(name, str) or not _GO_FILE.fullmatch(name)
+                or len(name.encode("utf-8")) > name_limit):
             _reject("INVALID_FIELD",
-                    "Go source filename must be a root-level .go filename",
-                    field="files", filename=name)
+                    "Go source filename must be a compiled root-level .go file",
+                    field="files", filename=name, limit=name_limit)
         if not isinstance(content, str):
             _reject("INVALID_FIELD", "Go source content must be text",
                     field="files", filename=name)
+        if "\x00" in content:
+            _reject("INVALID_FIELD", "Go source contains NUL bytes",
+                    field="files", filename=name)
+        if not content.strip():
+            _reject("INVALID_FIELD", "Go source content must be nonempty",
+                    field="files", filename=name)
+        try:
+            encoded = content.encode("utf-8")
+        except UnicodeEncodeError:
+            _reject("INVALID_FIELD", "Go source is not valid UTF-8 text",
+                    field="files", filename=name)
+        if len(encoded) > per_file:
+            _reject("INVALID_FIELD",
+                    "Go source exceeds the per-file byte limit",
+                    field="files", filename=name, limit=per_file,
+                    actual=len(encoded))
+        total += len(encoded)
+        if total > total_limit:
+            _reject("INVALID_FIELD", "Go sources exceed the total byte limit",
+                    field="files", limit=total_limit, actual=total)
         normalized[name] = content
     return normalized
 
 
+def _declared_go_package(source):
+    index = 0
+    length = len(source)
+    while index < length:
+        char = source[index]
+        if char.isspace():
+            index += 1
+        elif source.startswith("//", index):
+            newline = source.find("\n", index)
+            if newline == -1:
+                return None
+            index = newline + 1
+        elif source.startswith("/*", index):
+            close = source.find("*/", index + 2)
+            if close == -1:
+                return None
+            index = close + 2
+        else:
+            break
+    match = re.match(r"package\s+([A-Za-z_][A-Za-z0-9_]*)", source[index:])
+    return match.group(1) if match else None
+
+
 def verify_go_package(files, *, package, test_name, build_facts,
                       go_binary=None, env_path=None,
-                      timeout=DEFAULT_TEST_TIMEOUT):
+                      timeout=DEFAULT_TEST_TIMEOUT,
+                      max_source_bytes=None,
+                      max_total_source_bytes=None,
+                      max_source_files=None,
+                      max_filename_bytes=None):
     """Run offline go test only with the exact pinned toolchain; never fake pass."""
     if not isinstance(package, str) or not _PACKAGE_NAME.fullmatch(package):
         _reject("INVALID_FIELD", "package must be a Go identifier",
@@ -949,10 +1095,25 @@ def verify_go_package(files, *, package, test_name, build_facts,
     if not isinstance(test_name, str) or not _TEST_NAME.fullmatch(test_name):
         _reject("INVALID_FIELD", "test_name must be a Go Test identifier",
                 field="test_name")
-    if type(timeout) not in (int, float) or timeout <= 0:
-        _reject("INVALID_FIELD", "timeout must be positive", field="timeout")
+    _require_positive_finite_timeout(timeout)
     facts = validate_go_build_target(build_facts)
-    sources = _validate_go_sources(files)
+    sources = _validate_go_sources(
+        files, max_source_bytes=max_source_bytes,
+        max_total_source_bytes=max_total_source_bytes,
+        max_source_files=max_source_files,
+        max_filename_bytes=max_filename_bytes)
+    for name, content in sources.items():
+        declared = _declared_go_package(content)
+        if declared is None:
+            continue
+        allowed = {package}
+        if name.endswith("_test.go"):
+            allowed.add(package + "_test")
+        if declared not in allowed:
+            _reject("GO_PACKAGE_MISMATCH",
+                    "Go source package differs from the verified package",
+                    field="files", filename=name, expected=package,
+                    declared=declared)
     toolchain = probe_go_toolchain(
         facts["toolchain_version"], go_binary=go_binary,
         env_path=env_path)
