@@ -20,6 +20,7 @@ from __future__ import annotations
 import glob
 import hashlib
 import json
+import math
 import os
 import re
 import subprocess
@@ -44,6 +45,7 @@ DEFAULT_RELEASE = LANGUAGE_VERSION
 DEFAULT_ENCODING = "UTF-8"
 DEFAULT_PROCESSOR_MODE = "none"
 DEFAULT_TOOLCHAIN_VERSION = "JDK 21"
+DEFAULT_MAX_SOURCE_BYTES = 524288
 JAVA_EVIDENCE_FIELD = "java_evidence"
 JAVA_EVIDENCE_FIELDS = (
     "language",
@@ -67,6 +69,9 @@ JAVA_EVIDENCE_FIELDS = (
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 _ID = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,47}\Z")
 _VERSION = re.compile(r"[0-9]+(?:\.[0-9]+)*\Z")
+_JAVA_TOOLCHAIN_LABEL = re.compile(
+    r"(?:javac|java|jdk|openjdk)\s+([0-9]+)(?:\.[0-9]+)*"
+    r"(?:[-+][A-Za-z0-9._+-]+)?\Z", re.I)
 _CHECK_CODE = re.compile(r"[A-Za-z][A-Za-z0-9_.]{0,63}\Z")
 _TOOLCHAIN_STATUSES = ("AVAILABLE", "UNKNOWN", "VERSION_MISMATCH")
 _VERIFICATION_STATUSES = ("UNKNOWN", "NOT_RUN", "COMPILED", "PASSED", "FAILED")
@@ -339,6 +344,22 @@ def select_java(registry, trusted_snapshot, target_path, build_target=None,
                 "javac --release must equal profile language version",
                 field="java.release", expected=selection.language_version,
                 actual=java_config["release"],
+                evidence_refs=list(selection.evidence_refs))
+    required_major = _version_major(selection.language_version,
+                                    "selection.language_version")
+    label = selection.toolchain_version
+    match = _JAVA_TOOLCHAIN_LABEL.fullmatch(label) if isinstance(label, str) else None
+    if match is None:
+        _reject("JAVA_TOOLCHAIN_MISMATCH",
+                "target toolchain version must identify a Java toolchain",
+                field="toolchain_version", required_major=required_major,
+                actual=label, evidence_refs=list(selection.evidence_refs))
+    toolchain_major = int(match.group(1))
+    if toolchain_major != required_major:
+        _reject("JAVA_TOOLCHAIN_MISMATCH",
+                "target toolchain version does not match Java profile major",
+                field="toolchain_version", required_major=required_major,
+                actual=label, major=toolchain_major,
                 evidence_refs=list(selection.evidence_refs))
     return selection
 
@@ -674,8 +695,10 @@ def _string_sequence(value, field):
         _reject("INVALID_FIELD", "expected a sequence of paths", field=field)
     result = []
     for item in value:
-        if not isinstance(item, str) or not item.strip() or item != item.strip():
-            _reject("INVALID_FIELD", "path entry must be nonempty, unpadded text",
+        if (not isinstance(item, str) or not item.strip()
+                or item != item.strip() or "\x00" in item):
+            _reject("INVALID_FIELD",
+                    "path entry must be nonempty, unpadded text without NUL",
                     field=field)
         result.append(item)
     if len(set(result)) != len(result):
@@ -700,6 +723,10 @@ def java_build_config(*, release=DEFAULT_RELEASE, encoding=DEFAULT_ENCODING,
     if not isinstance(encoding, str) or not encoding.strip() or encoding != encoding.strip():
         _reject("INVALID_FIELD", "encoding must be nonempty, unpadded text",
                 field="java.encoding")
+    if encoding != DEFAULT_ENCODING:
+        _reject("JAVA_ENCODING_MISMATCH",
+                "javac encoding is locked to the profile default",
+                field="java.encoding", expected=DEFAULT_ENCODING, actual=encoding)
     if processor_mode != DEFAULT_PROCESSOR_MODE:
         _reject("ANNOTATION_PROCESSING_FORBIDDEN",
                 "annotation processing must stay disabled (-proc:none)",
@@ -763,15 +790,32 @@ def _first_match_line(source, pattern):
     return None, None
 
 
-def inspect_java_source(source, *, classpath=(), jpms_path=(), imports=None):
+def inspect_java_source(source, *, classpath=(), jpms_path=(), imports=None,
+                        max_source_bytes=DEFAULT_MAX_SOURCE_BYTES):
     """Reject Java constructs that the first P1 profile cannot verify honestly."""
     if not isinstance(source, str):
         _reject("INVALID_FIELD", "Java source must be text", field="source")
+    if type(max_source_bytes) is not int or max_source_bytes <= 0:
+        _reject("INVALID_FIELD", "max_source_bytes must be a positive integer",
+                field="max_source_bytes", actual=max_source_bytes)
+    if not source.strip():
+        _reject("EMPTY_SOURCE", "Java source must be nonempty text", field="source")
+    try:
+        raw_source = source.encode("utf-8")
+    except UnicodeEncodeError:
+        _reject("INVALID_SOURCE_ENCODING",
+                "Java source must be valid UTF-8 text without lone surrogates",
+                field="source")
+    if len(raw_source) > max_source_bytes:
+        _reject("JAVA_SOURCE_TOO_LARGE",
+                "Java source exceeds the explicit byte limit",
+                field="source", actual_bytes=len(raw_source),
+                max_source_bytes=max_source_bytes)
     if "\x00" in source:
         _reject("INVALID_FIELD", "Java source contains NUL bytes", field="source")
     cp = _string_sequence(classpath, "java.classpath")
     jp = _string_sequence(jpms_path, "java.jpms_path")
-    source_digest = hashlib.sha256(source.encode("utf-8")).hexdigest()
+    source_digest = hashlib.sha256(raw_source).hexdigest()
     for code, label, pattern in _SOURCE_REJECTIONS:
         line_no, token = _first_match_line(source, pattern)
         if line_no is not None:
@@ -779,10 +823,14 @@ def inspect_java_source(source, *, classpath=(), jpms_path=(), imports=None):
                     line=line_no, token=token, source_digest=source_digest)
     if imports is None:
         imported = [match.group(1) for match in _IMPORT_RE.finditer(source)]
-    elif isinstance(imports, (list, tuple)) and all(isinstance(i, str) for i in imports):
+    elif (isinstance(imports, (list, tuple))
+            and all(isinstance(i, str) and i.strip() and i == i.strip()
+                    and "\x00" not in i for i in imports)):
         imported = list(imports)
     else:
-        _reject("INVALID_FIELD", "imports must be a sequence of text", field="imports")
+        _reject("INVALID_FIELD",
+                "imports must be a sequence of nonempty text without NUL",
+                field="imports")
     external = sorted({name for name in imported
                        if not name.startswith(_JDK_PREFIXES)})
     if external and not cp and not jp:
@@ -828,7 +876,7 @@ def _run_version(path, timeout_seconds):
     try:
         proc = subprocess.run([path, "-version"], capture_output=True, text=True,
                               timeout=timeout_seconds, check=False)
-    except (OSError, subprocess.TimeoutExpired) as exc:
+    except (OSError, subprocess.TimeoutExpired, UnicodeError) as exc:
         return None, type(exc).__name__
     output = (proc.stdout or "") + (proc.stderr or "")
     if proc.returncode != 0:
@@ -848,7 +896,7 @@ _DEFAULT_JAVA_SEARCH_PATTERNS = (
 
 
 def _executable_file(path):
-    if not isinstance(path, str) or not path.strip():
+    if not isinstance(path, str) or not path.strip() or "\x00" in path:
         return None
     if not os.path.isfile(path) or not os.access(path, os.X_OK):
         return None
@@ -945,6 +993,11 @@ def detect_java_toolchain(*, javac_path=None, java_path=None,
     if type(required_major) is not int or required_major <= 0:
         _reject("INVALID_FIELD", "required_major must be a positive integer",
                 field="required_major")
+    if (type(timeout_seconds) not in (int, float)
+            or not math.isfinite(timeout_seconds) or timeout_seconds <= 0):
+        _reject("INVALID_FIELD",
+                "timeout_seconds must be a positive finite number",
+                field="timeout_seconds", actual=timeout_seconds)
     search_dirs = _java_search_dirs(env_path)
     candidates = _java_toolchain_candidates(javac_path, java_path, search_dirs)
     result = {
@@ -1024,9 +1077,13 @@ _PUBLIC_TYPE_RE = re.compile(
 _ANY_TYPE_RE = re.compile(r"\b(?:class|interface|enum|record)\s+([A-Za-z_$][\w$]*)")
 
 
-def _validate_toolchain_report(toolchain):
+def _validate_toolchain_report(toolchain, *, required_major=None):
     if not isinstance(toolchain, Mapping):
         _reject("INVALID_TOOLCHAIN_EVIDENCE", "toolchain report must be a mapping")
+    if (required_major is not None
+            and (type(required_major) is not int or required_major <= 0)):
+        _reject("INVALID_FIELD", "required_major must be a positive integer",
+                field="required_major", actual=required_major)
     status = toolchain.get("status")
     if status not in _TOOLCHAIN_STATUSES:
         _reject("INVALID_TOOLCHAIN_EVIDENCE", "unknown toolchain status",
@@ -1048,9 +1105,29 @@ def _validate_toolchain_report(toolchain):
                 _reject("INVALID_TOOLCHAIN_EVIDENCE",
                         "AVAILABLE toolchain requires executable paths and version",
                         field=field)
-    elif not reason.strip():
-        _reject("INVALID_TOOLCHAIN_EVIDENCE",
-                "degraded toolchain must record a reason", field="reason")
+        for field in ("required_major", "javac_major", "java_major"):
+            value = toolchain.get(field)
+            if type(value) is not int or value <= 0:
+                _reject("INVALID_TOOLCHAIN_EVIDENCE",
+                        "AVAILABLE toolchain requires positive integer major versions",
+                        field=field, actual=value)
+            if required_major is not None and value != required_major:
+                _reject("INVALID_TOOLCHAIN_EVIDENCE",
+                        "AVAILABLE toolchain major does not match required major",
+                        field=field, expected=required_major, actual=value)
+        for field in ("available", "compile_capable", "run_capable"):
+            if field in toolchain and toolchain[field] is not True:
+                _reject("INVALID_TOOLCHAIN_EVIDENCE",
+                        "AVAILABLE toolchain capability flags must be true",
+                        field=field, actual=toolchain[field])
+    else:
+        if compatible:
+            _reject("INVALID_TOOLCHAIN_EVIDENCE",
+                    "non-AVAILABLE toolchain cannot be compatible",
+                    field="compatible", actual=compatible, status=status)
+        if not reason.strip():
+            _reject("INVALID_TOOLCHAIN_EVIDENCE",
+                    "degraded toolchain must record a reason", field="reason")
     return _copy_json(dict(toolchain))
 
 
@@ -1086,7 +1163,7 @@ def _run_process(command, timeout_seconds):
     try:
         proc = subprocess.run(command, capture_output=True, text=True,
                               timeout=timeout_seconds, check=False)
-    except (OSError, subprocess.TimeoutExpired) as exc:
+    except (OSError, subprocess.TimeoutExpired, UnicodeError) as exc:
         return None, type(exc).__name__
     return {"returncode": proc.returncode, "stdout": proc.stdout or "",
             "stderr": proc.stderr or ""}, None
@@ -1094,18 +1171,25 @@ def _run_process(command, timeout_seconds):
 
 def verify_java_unit(source, *, source_name=None, main_class=None,
                      build_config=None, toolchain=None, junit_jar=None,
-                     test_class=None, timeout_seconds=30):
+                     test_class=None, timeout_seconds=30,
+                     max_source_bytes=DEFAULT_MAX_SOURCE_BYTES):
     """Run javac/java only when the real toolchain is available and compatible."""
-    if type(timeout_seconds) not in (int, float) or timeout_seconds <= 0:
-        _reject("INVALID_FIELD", "timeout_seconds must be positive", field="timeout_seconds")
+    if (type(timeout_seconds) not in (int, float)
+            or not math.isfinite(timeout_seconds) or timeout_seconds <= 0):
+        _reject("INVALID_FIELD",
+                "timeout_seconds must be a positive finite number",
+                field="timeout_seconds", actual=timeout_seconds)
     cfg = _resolve_build_config(build_config)
     inspected = inspect_java_source(source, classpath=cfg["classpath"],
-                                    jpms_path=cfg["jpms_path"])
+                                    jpms_path=cfg["jpms_path"],
+                                    max_source_bytes=max_source_bytes)
     if source_name is None:
         source_name = _infer_source_name(source)
     if (not isinstance(source_name, str) or not source_name.endswith(".java")
-            or "/" in source_name or "\\" in source_name or ".." in source_name):
-        _reject("INVALID_FIELD", "source_name must be a plain .java filename",
+            or "/" in source_name or "\\" in source_name or ".." in source_name
+            or any(ord(char) < 32 for char in source_name)):
+        _reject("INVALID_FIELD",
+                "source_name must be a plain .java filename without control characters",
                 field="source_name")
     if main_class is not None:
         main_class = _target_class_name(main_class, "main_class")
@@ -1113,7 +1197,8 @@ def verify_java_unit(source, *, source_name=None, main_class=None,
         test_class = _target_class_name(test_class, "test_class")
     if toolchain is None:
         toolchain = detect_java_toolchain(required_major=int(cfg["release"]))
-    toolchain = _validate_toolchain_report(toolchain)
+    toolchain = _validate_toolchain_report(
+        toolchain, required_major=int(cfg["release"]))
     base = {
         "source_digest": inspected["source_digest"], "source_name": source_name,
         "build_config": _copy_json(cfg), "toolchain": toolchain,
@@ -1166,6 +1251,7 @@ def verify_java_unit(source, *, source_name=None, main_class=None,
                                  "stdout": None, "stderr": None}
             return base
         if not any(classes_dir.glob("*.class")):
+            base["compile"]["status"] = "UNKNOWN"
             base.update({
                 "status": "UNKNOWN",
                 "reason": "javac exited 0 but produced no class files; "
@@ -1290,11 +1376,12 @@ def java_evidence(selection, *, toolchain=None, semantic_checks=(),
                   source_digest=None, verification_status=None):
     """Build the per-row Java evidence sidecar derived from a Java Selection."""
     _selection_is_java(selection)
+    required_major = _version_major(selection.language_version,
+                                    "selection.language_version")
     if toolchain is None:
-        toolchain = detect_java_toolchain(
-            required_major=_version_major(selection.language_version,
-                                          "selection.language_version"))
-    toolchain = _validate_toolchain_report(toolchain)
+        toolchain = detect_java_toolchain(required_major=required_major)
+    toolchain = _validate_toolchain_report(
+        toolchain, required_major=required_major)
     if source_digest is not None:
         if not isinstance(source_digest, str) or not _SHA256.fullmatch(source_digest):
             _reject("INVALID_FIELD", "source_digest must be lowercase SHA-256",
@@ -1383,9 +1470,15 @@ def _validate_java_evidence_object(evidence, *, selection=None, binding=None):
             _reject("INVALID_JAVA_EVIDENCE",
                     "AVAILABLE evidence requires compatible=true and a version",
                     field="toolchain_status")
-    elif not reason.strip():
-        _reject("INVALID_JAVA_EVIDENCE", "degraded evidence requires a reason",
-                field="toolchain_reason")
+    else:
+        if compatible:
+            _reject("INVALID_JAVA_EVIDENCE",
+                    "degraded evidence cannot be compatible",
+                    field="toolchain_compatible", actual=compatible,
+                    toolchain_status=status)
+        if not reason.strip():
+            _reject("INVALID_JAVA_EVIDENCE", "degraded evidence requires a reason",
+                    field="toolchain_reason")
     degraded = evidence["degraded"]
     if type(degraded) is not bool or degraded != (status != "AVAILABLE"):
         _reject("INVALID_JAVA_EVIDENCE",
