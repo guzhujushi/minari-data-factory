@@ -260,14 +260,20 @@ class L2ReasonerTests(unittest.TestCase):
         with self.assertRaisesRegex(L2Rejected, "undeclared input"):
             self.submit(second_input, "gap", {"question": "Which format?", "input_port": "external"},
                         invocation="two")
+        with self.assertRaisesRegex(L2Rejected, "CLAIMED queue work item"):
+            self.submit(second_input, "gap", {"question": "Which format?"}, invocation="two")
+        self.assertEqual(len(self.rounds.rounds("task")), 1)
+        work = self.queue.claim(worker="fixture", task_id="task", node_id="consumer")
         gap = self.submit(second_input, OutputKind.GAP.value, {
             "question": "Which numeric format does this contract require?", "input_port": "incoming",
         }, invocation="two")
         request = gap["request"]
         self.assertEqual(
             [request[key] for key in ("task_id", "node_id", "work_item_id", "revision")],
-            ["task", "consumer", gap["round"]["work_item_id"], 1],
+            ["task", "consumer", work["work_item_id"], 1],
         )
+        self.assertEqual(request["round_work_item_id"], gap["round"]["work_item_id"])
+        self.assertNotEqual(request["work_item_id"], request["round_work_item_id"])
         self.assertEqual(request["status"], "PENDING")
         self.assertEqual(request["run_id"], "run")
         self.assertEqual(self.reasoner.requests("task", "consumer"), [request])
@@ -277,6 +283,7 @@ class L2ReasonerTests(unittest.TestCase):
 
     def test_reopen_restores_gap_projection_and_idempotency_even_after_revision(self):
         self.verify("source", "artifact:source:verified")
+        self.queue.claim(worker="fixture", task_id="task", node_id="consumer")
         projection = self.project(primitive_refs=[PRIMITIVE])
         payload = {"question": "What is the local display precision?"}
         first = self.submit(projection, "gap", payload, tokens_used=7)
@@ -298,6 +305,8 @@ class L2ReasonerTests(unittest.TestCase):
             self.submit(projection, "gap", payload, tokens_used=8)
         with self.assertRaisesRegex(L2Rejected, "stale"):
             self.submit(projection, "gap", payload, invocation="new")
+        with self.assertRaisesRegex(L2Rejected, "current queue binding"):
+            self.project(change_kind="gap", feedback_ref=first["round"]["validator_refs"][0])
         self.assertEqual(self.rounds.budget("task")["used_invocations"], 1)
         self.assertEqual(self.rounds.budget("task")["used_tokens"], 7)
         self.assertEqual(len(self.reasoner.requests("task")), 1)
@@ -312,6 +321,7 @@ class L2ReasonerTests(unittest.TestCase):
 
     def test_concurrent_replay_does_not_create_duplicate_rounds_or_requests(self):
         self.verify("source", "artifact:source:verified")
+        self.queue.claim(worker="fixture", task_id="task", node_id="consumer")
         projection = self.project()
         with ThreadPoolExecutor(max_workers=2) as pool:
             jobs = [pool.submit(self.submit, projection, "gap", {"question": "Which precision?"})
@@ -337,6 +347,7 @@ class L2ReasonerTests(unittest.TestCase):
 
     def test_node_round_budget_rejection_does_not_persist_output_or_request(self):
         self.verify("source", "artifact:source:verified")
+        self.queue.claim(worker="fixture", task_id="task", node_id="consumer")
         self.rounds = NodeRounds(self.store, run_id="run", queue=self.queue,
                                  budget=RoundBudget(0, 10, 2, 1))
         self.reasoner = L2Reasoner(self.rounds, checker=local_checker)

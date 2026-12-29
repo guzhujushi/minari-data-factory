@@ -192,17 +192,20 @@ class NodeAcceptanceTests(unittest.TestCase):
         pending = gap["request"]
         self.assertEqual(scenario.l2.requests(TASK), [pending])
         self.assertEqual(gap["business_status"], "UNKNOWN")
+        self.assertEqual(pending["work_item_id"], charge["work_item_id"])
+        self.assertEqual(pending["round_work_item_id"], gap["round"]["work_item_id"])
+        self.assertNotEqual(pending["work_item_id"], pending["round_work_item_id"])
         request_args = {
-            "task_id": TASK, "node_id": "charge", "graph_revision": pending["revision"],
+            "task_id": pending["task_id"], "node_id": pending["node_id"],
+            "work_item_id": pending["work_item_id"], "graph_revision": pending["revision"],
             "gap_key": pending["request_id"], "description": pending["question"],
             "requested_fact": "charge_cents",
         }
-        # Probe the direct handoff before joining the two work identities in the driver.
-        with self.assertRaisesRegex(L0RecoveryError, "work item does not exist"):
-            scenario.l0.request_gap(**request_args, work_item_id=pending["work_item_id"],
-                                    invocation_id="direct-l2-gap")
-        request = scenario.l0.request_gap(**request_args, work_item_id=charge["work_item_id"],
-                                          invocation_id="charge-gap")
+        with self.assertRaisesRegex(L0RecoveryError, "L2 gap is not bound"):
+            scenario.l0.request_gap(invocation_id="unknown-l2-gap", **{
+                **request_args, "gap_key": "l2-gap:unrelated",
+            })
+        request = scenario.l0.request_gap(**request_args, invocation_id="direct-l2-gap")
         request_id = request["request_id"]
         self.assertEqual(request["gap_key"], pending["request_id"])
         scenario.l0.record_project_artifact_lookup(
@@ -227,9 +230,10 @@ class NodeAcceptanceTests(unittest.TestCase):
         self.assert_blocked(scenario, "total")
 
         reply = {
-            "task_id": TASK, "node_id": "charge", "work_item_id": charge["work_item_id"],
+            "task_id": TASK, "node_id": "charge", "work_item_id": request["work_item_id"],
             "graph_revision": pending["revision"], "facts": {"charge_cents": CHARGE_CENTS},
             "source_refs": ("fixture:user-fact",),
+            "source_metadata": ({"source_ref": "fixture:user-fact", "license": "LicenseRef-Fixture"},),
         }
         for field, value in (("node_id", "subtotal"), ("work_item_id", "unrelated-work"),
                              ("task_id", "another-invoice"), ("graph_revision", 1)):
@@ -250,7 +254,11 @@ class NodeAcceptanceTests(unittest.TestCase):
         self.assertIsNone(scenario.l0.response_for_request(request_id))
 
         feedback, = gap["round"]["validator_refs"]
-        before_reply = scenario.project("charge", change_kind="gap", feedback_ref=feedback)
+        cause = {"change_kind": "gap", "feedback_ref": feedback}
+        with self.assertRaisesRegex(L2Rejected, "exact resolved L0 response"):
+            scenario.project("charge", **cause)
+        with self.assertRaisesRegex(L2Rejected, "resolved L0 feedback or a decomposition change"):
+            scenario.project("charge", change_kind="feedback", feedback_ref=feedback)
         scenario.reopen()
         self.assertEqual(scenario.l0.pending_requests(TASK), [request])
         before = {row["node_id"]: row for row in scenario.queue.nodes(TASK)}
@@ -270,11 +278,39 @@ class NodeAcceptanceTests(unittest.TestCase):
         self.assertEqual((scenario.l0.events(TASK), scenario.queue.events(TASK)), events)
         self.assertEqual(scenario.rounds.rounds(TASK), history)
         self.assertEqual(sum(event["event"] == "L0_WAKE_ACCEPTED" for event in events[0]), 1)
-        self.assertEqual(scenario.claim("charge")["attempt"], 2)
-        # A wake alone does not make the factual response part of the L2 projection.
-        self.assertEqual(scenario.project("charge", change_kind="gap", feedback_ref=feedback),
-                         before_reply)
-        self.assertNotIn(response["response_id"], repr(before_reply))
+        resumed = scenario.claim("charge")
+        self.assertEqual(resumed["attempt"], 2)
+        self.assertNotEqual(resumed["work_item_id"], pending["work_item_id"])
+        with self.assertRaisesRegex(L0RecoveryError, "L2 gap is not bound"):
+            scenario.l0.request_gap(invocation_id="rebind-l2-gap", **{
+                **request_args, "work_item_id": resumed["work_item_id"],
+            })
+        projected = scenario.project("charge", **cause)
+        observed = projected["input"]["feedback"]["gap_response"]
+        self.assertEqual(observed, {
+            "gap_request_id": pending["request_id"], "request_id": request_id,
+            "response_id": response["response_id"], "facts": reply["facts"],
+            "source_refs": list(reply["source_refs"]),
+            "source_metadata": list(reply["source_metadata"]),
+        })
+        self.assertEqual(scenario.project("charge", **cause), projected)
+        self.assert_blocked(scenario, "total")
+        result = scenario.reason(resumed, observed["facts"]["charge_cents"],
+                                 invocation="charge-resumed", **cause)
+        self.assertEqual(result["business_status"], "PASS")
+        self.assertFalse(result["training_eligible"])
+        self.assertFalse(result["production_enabled"])
+        round_item = result["round"]
+        self.assertEqual(round_item["input_refs"], [projected["projection_ref"]])
+        self.assertEqual(round_item["feedback_ref"], feedback)
+        self.assertEqual(round_item["change_ref"], response["response_id"])
+        artifact = scenario.l2.read_artifact(projected["projection_ref"])
+        self.assertEqual(artifact["previous_work_item_id"], gap["round"]["work_item_id"])
+        scenario.reopen()
+        self.assertEqual(scenario.l2.get_by_invocation("charge-resumed"), result)
+        self.assertEqual(scenario.l2.read_artifact(projected["projection_ref"])["input"],
+                         projected["input"])
+        self.assertEqual(scenario.queue.get_node(TASK, "total")["status"], "READY")
 
     def test_local_l3_failure_probe_and_separate_composition_verification(self):
         failed_path = self.scenario()
@@ -341,15 +377,20 @@ class NodeAcceptanceTests(unittest.TestCase):
             scenario.order("rewrite-request", artifacts, verification,
                            extra_inputs={"final_code": "synthetic prohibited field"})
         self.assertEqual(len(scenario.l3.orders(TASK)), 2)
-        # A single replacement reference also needs to be checked against graph evidence.
+        subtotal = next(port for port in artifacts if port["node_id"] == "subtotal")
         substituted = [
             {**port, "artifact_ref": artifact} if port["node_id"] == "subtotal" else port
             for port in artifacts
         ]
-        unbound = scenario.order("substituted-subtotal", substituted, verification)
-        self.assertEqual(unbound["status"], "PASS")
-        self.assertEqual(unbound["node_inputs"]["total"]["base"], artifact)
-        self.assertNotEqual(unbound["node_inputs"]["total"], done["dependency_bindings"])
+        with self.assertRaises(CompositionConflict) as replacement:
+            scenario.order("substituted-subtotal", substituted, verification)
+        conflict = replacement.exception
+        self.assertEqual(conflict.conflict_type, "artifact_ref")
+        self.assertEqual(conflict.responsible_node_id, "subtotal")
+        self.assertEqual(conflict.detail["port"], subtotal["port"])
+        self.assertEqual(conflict.detail["expected_artifact_ref"], subtotal["artifact_ref"])
+        self.assertEqual(conflict.detail["actual_artifact_ref"], artifact)
+        self.assertIsNone(scenario.l3.get_order_by_invocation("substituted-subtotal"))
 
     def test_restart_replay_budget_failure_and_local_io(self):
         scenario = self.scenario()

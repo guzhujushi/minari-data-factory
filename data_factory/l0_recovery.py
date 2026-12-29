@@ -20,6 +20,7 @@ from .node_queue import NodeQueue
 
 
 QUERY_STAGES = ("PROJECT_ARTIFACT", "AUTHORIZED_TOOL", "ASK_USER")
+L2_GAP_PREFIX = "l2-gap:"
 _STAGE_RANK = {stage: index for index, stage in enumerate(QUERY_STAGES)}
 _PREREQUISITES = {
     "PROJECT_ARTIFACT": (),
@@ -324,6 +325,25 @@ def _event_dict(row):
     return value
 
 
+def resolved_l2_gap(db, gap):
+    """Read the settled fact for the exact L2 handoff in the caller's snapshot."""
+    if db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='l0_rec_responses'"
+    ).fetchone() is None:
+        return None
+    row = db.execute(
+        f"SELECT {', '.join('response.' + column for column in RESPONSE_COLUMNS)} "
+        "FROM l0_rec_requests AS request JOIN l0_rec_responses AS response "
+        "USING(run_id, request_id, task_id, node_id, work_item_id, graph_revision) "
+        "WHERE request.run_id=? AND request.task_id=? AND request.node_id=? "
+        "AND request.work_item_id=? AND request.graph_revision=? "
+        "AND request.node_version=? AND request.gap_key=? AND request.status='WOKEN'",
+        (gap["run_id"], gap["task_id"], gap["node_id"], gap["work_item_id"],
+         gap["revision"], gap["node_version"], gap["request_id"]),
+    ).fetchone()
+    return None if row is None else _response_dict(row)
+
+
 class L0NodeQueue(NodeQueue):
     """NodeQueue view projecting pending L0 requests as WAITING.
 
@@ -608,8 +628,9 @@ class L0Recovery:
                     event_id=event["event_id"], detail=event["detail"],
                 )
             else:
-                graph = self.graphs.load(task_id)
-                work = self.queue.get(work_item_id)
+                graph = self.graphs._load(db, task_id)
+                work_row = self.queue._get_work_row(db, work_item_id)
+                work = None if work_row is None else self.queue._work_dict_from_row(work_row)
                 waiting = self._waiting_request_for_node(db, task_id, node_id)
                 reason = None
                 if graph is None:
@@ -629,6 +650,10 @@ class L0Recovery:
                     reason = "work item is stale for the current graph revision"
                 elif waiting is not None:
                     reason = "node already has a WAITING L0 request"
+                elif gap_key.startswith(L2_GAP_PREFIX) and not self._matches_l2_gap(
+                    db, task_id, node_id, work_item_id, graph_revision, gap_key,
+                ):
+                    reason = "L2 gap is not bound to this claimed work item"
                 if reason is not None:
                     event = self._log_event(
                         db, task_id=task_id, node_id=node_id, request_id=None,
@@ -697,6 +722,21 @@ class L0Recovery:
                         "gap_key": gap_key, "requested_fact": requested_fact},
             )
         return self.get_request(created["request_id"])
+
+    def _matches_l2_gap(self, db, task_id, node_id, work_item_id, revision, gap_key):
+        if db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='l2_reason_submissions'"
+        ).fetchone() is None:
+            return False
+        return db.execute(
+            "SELECT 1 FROM l2_reason_submissions "
+            "WHERE run_id=? AND task_id=? AND node_id=? "
+            "AND json_extract(receipt, '$.request.request_id')=? "
+            "AND json_extract(receipt, '$.request.work_item_id')=? "
+            "AND json_extract(receipt, '$.request.revision')=? "
+            "AND json_extract(receipt, '$.request.round_work_item_id') IS NOT NULL",
+            (self.run_id, task_id, node_id, gap_key, work_item_id, revision),
+        ).fetchone() is not None
 
     @staticmethod
     def _prepare_step(*, stage, outcome, source_refs, payload, tool_ref,

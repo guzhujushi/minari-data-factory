@@ -5,6 +5,7 @@ import unittest
 from contextlib import closing
 from dataclasses import replace
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 from data_factory.common.storage import Store
 from data_factory.l3_composition import (
@@ -602,6 +603,53 @@ class L3CompositionTests(unittest.TestCase):
         self.assertEqual(overlap.exception.responsible_node_id, "x")
         self.assertEqual(overlap.exception.responsible_nodes, ("x", "y"))
         self.assertEqual(overlap.exception.detail["resource"], ["region:shared"])
+
+    def test_composition_binds_verified_artifacts_to_their_individual_ports(self):
+        root, child = solo_graph()
+        queue, _, l3 = self._stack((root, replace(child, outputs=(
+            VALUE, Port("other", "result"),
+        ))))
+        queue.record_evidence("task", self._evidence("leaf", outputs=(
+            ("value", "artifact:leaf:value"), ("other", "artifact:leaf:other"),
+        )))
+        queue.record_evidence("task", self._evidence("root", checks=("independent", "compose")))
+        value = {"node_id": "leaf", "port": "value", "artifact_ref": "artifact:leaf:value"}
+        other = {"node_id": "leaf", "port": "other", "artifact_ref": "artifact:leaf:other"}
+        inputs = {
+            "task_id": "task", "graph_revision": 1,
+            "global_verification": {"passed": True, "check_refs": ("global:check",)},
+        }
+        valid = l3.create_composition_order(
+            **inputs, invocation_id="valid", artifacts=(value, other),
+        )
+        self.assertEqual(valid["status"], "PASS")
+        self.assertFalse(valid["training_eligible"])
+        self.assertEqual(l3.create_composition_order(
+            **inputs, invocation_id="valid", artifacts=(value, other),
+        ), valid)
+
+        substituted = ({**value, "artifact_ref": other["artifact_ref"]}, other)
+        with self.assertRaises(CompositionConflict) as mismatch:
+            l3.create_composition_order(**inputs, invocation_id="wrong-port", artifacts=substituted)
+        self.assertEqual(mismatch.exception.detail["expected_artifact_ref"], value["artifact_ref"])
+        self.assertEqual(mismatch.exception.detail["actual_artifact_ref"], other["artifact_ref"])
+        self.assertIsNone(l3.get_order_by_invocation("wrong-port"))
+        rejection = l3.events("task")[-1]
+        self.assertEqual(rejection["event"], "COMPOSITION_REJECTED")
+        self.assertEqual(rejection["event_id"], mismatch.exception.event_id)
+
+        # Persist the result that the pre-G4 implementation would have produced.
+        with patch.object(l3, "_verified_artifact_conflict", return_value=None):
+            legacy = l3.create_composition_order(
+                **inputs, invocation_id="legacy-wrong-port", artifacts=substituted,
+            )
+        self.assertEqual(legacy["status"], "PASS")
+        with self.assertRaises(CompositionConflict) as replay:
+            l3.create_composition_order(
+                **inputs, invocation_id="legacy-wrong-port", artifacts=substituted,
+            )
+        self.assertEqual(replay.exception.conflict_type, "artifact_ref")
+        self.assertEqual(l3.get_order(legacy["order_id"]), legacy)
 
     def test_composition_overall_verification_obligations_and_root_pass_boundaries(self):
         queue, rounds, l3 = self._accepted_pipeline()

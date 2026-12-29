@@ -165,9 +165,9 @@ class InvoiceScenario:
             "close": close, "tokens_used": tokens,
         }
 
-    def reason(self, work, cents, *, invocation=None):
+    def reason(self, work, cents, *, invocation=None, **projection_cause):
         node_id = work["node_id"]
-        projected = self.project(node_id)
+        projected = self.project(node_id, **projection_cause)
         args = self.submission(projected, invocation or f"reason-{node_id}",
                                binding(projected, cents), close=True)
         receipt = self.l2.submit(TASK, node_id, **args)

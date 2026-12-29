@@ -16,6 +16,7 @@ from enum import Enum
 
 from .common.schema import canonical, digest
 from .common.storage import safe
+from .l0_recovery import L2_GAP_PREFIX, resolved_l2_gap
 from .node_graph import NodeEvidence
 from .node_rounds import NodeRounds
 
@@ -347,23 +348,56 @@ class L2Reasoner:
             _reject("passing checks alone do not justify repeated inference")
         if kind == "independent_failure" and "FAIL" not in verdicts:
             _reject("independent failure requires a failed check")
-        change_ref = ref
+        row = db.execute(
+            "SELECT receipt FROM l2_reason_submissions WHERE run_id=? AND invocation_id=?",
+            (self.run_id, prev["invocation_id"]),
+        ).fetchone()
+        request = json.loads(row[0])["request"] if row else None
+        visible = {"ref": ref, "checks": feedback["checks"]}
+        if request is not None and kind not in ("gap", "decomposition_change"):
+            _reject("preceding L2 gap requires resolved L0 feedback or a decomposition change")
         if kind == "gap":
-            row = db.execute(
-                "SELECT receipt FROM l2_reason_submissions WHERE run_id=? AND invocation_id=?",
-                (self.run_id, prev["invocation_id"]),
-            ).fetchone()
-            request = json.loads(row[0])["request"] if row else None
             if request is None:
                 _reject("gap cause requires a recorded request from the preceding round")
-            change_ref = request["request_id"]
+            if (request.get("round_work_item_id") != prev["work_item_id"]
+                    or request["revision"] != graph.revision
+                    or request["node_version"] != graph.node_version(node.node_id)):
+                _reject("preceding L2 gap lacks a current queue binding")
+            response = resolved_l2_gap(db, request)
+            if response is None:
+                _reject("preceding L2 gap requires an exact resolved L0 response")
+            visible["gap_response"] = {
+                "gap_request_id": request["request_id"],
+                **{key: response[key] for key in (
+                    "request_id", "response_id", "facts", "source_refs", "source_metadata",
+                )},
+            }
+            return visible, response["response_id"]
+        change_ref = ref
         if kind == "decomposition_change":
             if (graph.revision <= prev["graph_revision"]
                     or graph.node_version(node.node_id) == prev["node_version"]):
                 _reject("decomposition cause requires a revised node in a newer graph")
             change_ref = "node-revision:" + digest([graph.task_id, node.node_id, graph.revision])
-        # Keep only check results from the preceding round. Output provenance is in the artifact.
-        return {"ref": ref, "checks": feedback["checks"]}, change_ref
+        return visible, change_ref
+
+    def _claimed_gap_work(self, db, graph, node_id):
+        if db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='node_queue_work'"
+        ).fetchone() is not None:
+            row = db.execute(
+                "SELECT work.work_item_id FROM node_queue_nodes AS node "
+                "JOIN node_queue_work AS work ON work.run_id=node.run_id "
+                "AND work.task_id=node.task_id AND work.node_id=node.node_id "
+                "AND work.work_item_id=node.active_work_item_id "
+                "WHERE node.run_id=? AND node.task_id=? AND node.node_id=? "
+                "AND node.status='CLAIMED' AND work.status='CLAIMED' "
+                "AND work.graph_revision=? AND work.node_version=?",
+                (self.run_id, graph.task_id, node_id, graph.revision, graph.node_version(node_id)),
+            ).fetchone()
+            if row is not None:
+                return row[0]
+        _reject("L2 gap requires a current CLAIMED queue work item")
 
     def _projection(self, db, task_id, node_id, primitive_refs, change_kind, feedback_ref):
         graph, node, nodes, dependencies = self._context(db, task_id, node_id)
@@ -456,9 +490,16 @@ class L2Reasoner:
                 or projection["previous_work_item_id"] != (prev["work_item_id"] if prev else None)):
             _reject("stale graph or preceding-round projection")
         self._validate_primitives(task_id, node_id, target["node_version"], visible["primitive_refs"])
+        feedback = visible["feedback"]
+        current_feedback, change_ref = self._feedback(
+            db, graph, node, prev, projection["change_kind"], feedback["ref"] if feedback else None,
+        )
+        if (_json(current_feedback) != feedback or change_ref != projection["change_ref"]):
+            _reject("stale L2 feedback projection")
         output = args["output"]
         hidden = _outside_text(graph, node, set(dependencies.values()))
         kind = _validate_output(output, visible, hidden)
+        queue_work_id = self._claimed_gap_work(db, graph, node_id) if kind is OutputKind.GAP else None
         checks = _checked_results(self.checker(_json(visible), _json(output)), visible, hidden)
         output_ref = _artifact_ref("output", output)
         validation = {"output_ref": output_ref, "checks": checks}
@@ -486,7 +527,6 @@ class L2Reasoner:
                 _reject("closure evidence does not satisfy the node's independent checks")
             business_status = "PASS"
 
-        feedback = visible["feedback"]
         round_item, error = self.rounds._submit_in_tx(
             db, task_id=task_id, node_id=node_id, role="L2",
             invocation_id=args["invocation_id"], candidate_id=args["candidate_id"],
@@ -503,11 +543,12 @@ class L2Reasoner:
         request = None
         proposal = None
         if kind is OutputKind.GAP:
-            work_id = round_item["work_item_id"]
+            round_work_id = round_item["work_item_id"]
             request = {
-                "request_id": "l2-gap:" + digest([self.run_id, work_id]),
+                "request_id": L2_GAP_PREFIX + digest([self.run_id, round_work_id]),
                 "run_id": self.run_id,
-                "task_id": task_id, "node_id": node_id, "work_item_id": work_id,
+                "task_id": task_id, "node_id": node_id, "work_item_id": queue_work_id,
+                "round_work_item_id": round_work_id,
                 "revision": graph.revision, "node_version": target["node_version"],
                 "status": "PENDING", "output_ref": output_ref, **output["payload"], **_BOUNDARY,
             }

@@ -1074,16 +1074,27 @@ class L3Composition:
             existing = self._order_by_invocation(db, invocation_id)
             if existing is not None:
                 if canonical(existing["payload"]) == payload_text:
-                    return existing
-                event = self._log_event(
-                    db, task_id=task_id, node_id=None, event="INVOCATION_CONFLICT",
-                    detail={"invocation_id": invocation_id,
-                            "existing_order_id": existing["order_id"]},
-                )
-                error = L3InvocationConflict(
-                    "composition invocation already recorded with different payload",
-                    event_id=event["event_id"],
-                )
+                    if existing["status"] != "PASS":
+                        return existing
+                    graph = self.graphs._load(db, task_id, existing["graph_revision"])
+                    # Evidence may have been added after the order at the same revision.
+                    verified_artifacts = (
+                        art for art in normalized_artifacts
+                        if existing["node_results"][art["node_id"]]["graph_verified"]
+                    )
+                    error = self._verified_artifact_conflict(db, graph, verified_artifacts)
+                    if error is None:
+                        return existing
+                else:
+                    event = self._log_event(
+                        db, task_id=task_id, node_id=None, event="INVOCATION_CONFLICT",
+                        detail={"invocation_id": invocation_id,
+                                "existing_order_id": existing["order_id"]},
+                    )
+                    error = L3InvocationConflict(
+                        "composition invocation already recorded with different payload",
+                        event_id=event["event_id"],
+                    )
             else:
                 order, error = self._create_order_in_tx(
                     db, task_id=task_id, invocation_id=invocation_id,
@@ -1097,27 +1108,51 @@ class L3Composition:
                     return order
         raise error
 
+    def _composition_conflict(self, db, task_id, conflict_type, responsible_node_id,
+                              responsible_nodes, message, extra=None):
+        detail = {
+            "conflict_type": conflict_type,
+            "responsible_node_id": responsible_node_id,
+            "responsible_nodes": list(responsible_nodes),
+            "reason": message,
+            **(extra or {}),
+        }
+        event = self._log_event(
+            db, task_id=task_id, node_id=responsible_node_id,
+            event="COMPOSITION_REJECTED", detail=detail,
+        )
+        return CompositionConflict(
+            message, conflict_type=conflict_type,
+            responsible_node_id=responsible_node_id,
+            responsible_nodes=responsible_nodes,
+            detail=detail, event_id=event["event_id"],
+        )
+
+    def _verified_artifact_conflict(self, db, graph, artifacts):
+        for art in artifacts:
+            node_id, port = art["node_id"], art["port"]
+            evidence = graph.evidence_for(node_id)
+            if evidence is None:
+                continue
+            expected_ref = dict(evidence.outputs).get(port)
+            actual_ref = art["artifact_ref"]
+            if actual_ref != expected_ref:
+                return self._composition_conflict(
+                    db, graph.task_id, "artifact_ref", node_id, (node_id,),
+                    f"artifact reference does not match verified output of {node_id}.{port}",
+                    {"port": port, "expected_artifact_ref": expected_ref,
+                     "actual_artifact_ref": actual_ref},
+                )
+        return None
+
     def _create_order_in_tx(self, db, *, task_id, invocation_id, artifacts,
                             graph_revision, original_obligations,
                             global_verification, payload_text):
         def reject(conflict_type, responsible_node_id, responsible_nodes,
                    message, extra=None):
-            detail = {
-                "conflict_type": conflict_type,
-                "responsible_node_id": responsible_node_id,
-                "responsible_nodes": list(responsible_nodes),
-                "reason": message,
-                **(extra or {}),
-            }
-            event = self._log_event(
-                db, task_id=task_id, node_id=responsible_node_id,
-                event="COMPOSITION_REJECTED", detail=detail,
-            )
-            return None, CompositionConflict(
-                message, conflict_type=conflict_type,
-                responsible_node_id=responsible_node_id,
-                responsible_nodes=responsible_nodes,
-                detail=detail, event_id=event["event_id"],
+            return None, self._composition_conflict(
+                db, task_id, conflict_type, responsible_node_id, responsible_nodes,
+                message, extra,
             )
 
         graph = self.graphs._load(db, task_id)
@@ -1194,6 +1229,10 @@ class L3Composition:
             index[key] = resolved
             artifact_reads[node_id].update(art["reads"])
             artifact_writes[node_id].update(art["writes"])
+
+        conflict = self._verified_artifact_conflict(db, graph, index.values())
+        if conflict is not None:
+            return None, conflict
 
         leaf_ids = [
             node.node_id for node in graph.nodes
