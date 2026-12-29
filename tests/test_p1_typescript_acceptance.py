@@ -1,5 +1,9 @@
 """Independent literal oracles for the P1-04d TypeScript acceptance fixtures."""
+import os
+import shutil
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from data_factory import ts1_6_acceptance as ts
@@ -172,3 +176,77 @@ class TS6Tests(AcceptanceChecks, unittest.TestCase):
             result,
             {"obligation1": "核对项目路径别名与真实运行入口", "obligation2": "若仅缺 Node 为 T，不能记业务失败"},
         )
+
+
+class ToolchainDiscoveryTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        probe = ts.probe_typescript_toolchain()
+        if probe.get("status") != "AVAILABLE":
+            raise AssertionError(f"expected working TS toolchain: {probe}")
+        cls.probe = probe
+
+    def _link_tools(self, bin_dir: Path):
+        bin_dir.mkdir(parents=True)
+        for name, tool in (("node", "node"), ("tsc", "typescript")):
+            (bin_dir / name).symlink_to(Path(self.probe["tools"][tool]["binary"]).resolve())
+        return bin_dir
+
+    def test_path_without_toolchain_discovers_nvm_node22_tsc5(self):
+        with TemporaryDirectory(prefix="ts-nvm-") as home, TemporaryDirectory(prefix="ts-path-") as empty:
+            nvm_bin = self._link_tools(
+                Path(home) / ".nvm" / "versions" / "node" / "v22.0.0" / "bin")
+            with patch.dict(
+                os.environ,
+                {"PATH": empty, "HOME": home, "NVM_BIN": "", "NVM_DIR": ""},
+                clear=True,
+            ):
+                self.assertIsNone(shutil.which("tsc"))
+                self.assertIsNone(shutil.which("node"))
+                tools = ts.discover_toolchain()
+                self.assertEqual(Path(tools.tsc).parent, nvm_bin)
+                self.assertEqual(Path(tools.node).parent, nvm_bin)
+                with patch.object(ts, "_observe", wraps=ts._observe) as observe:
+                    result = ts.check_acceptance("TS1")
+                self.assertEqual(observe.call_count, 1)
+        self.assertEqual(result.status, "pass", result.execution_error)
+        self.assertEqual(result.missing_tools, ())
+        self.assertEqual(set(result.observations), set(ts.CANDIDATES))
+        self.assertEqual(result.observations["reference"], ts.CASES["TS1"].expected)
+        self.assertIs(result.training_eligible, False)
+        self.assertIs(result.formal_export_enabled, False)
+
+    def test_nvm_bin_is_used_when_path_is_empty(self):
+        with TemporaryDirectory(prefix="ts-nvmbin-") as root, TemporaryDirectory(
+                prefix="ts-home-") as home, TemporaryDirectory(prefix="ts-path-") as empty:
+            bin_dir = self._link_tools(Path(root) / "bin")
+            with patch.dict(
+                os.environ,
+                {"PATH": empty, "HOME": home, "NVM_BIN": str(bin_dir), "NVM_DIR": ""},
+                clear=True,
+            ):
+                self.assertIsNone(shutil.which("tsc"))
+                tools = ts.discover_toolchain()
+                self.assertEqual(Path(tools.tsc).parent, bin_dir)
+                self.assertEqual(Path(tools.node).parent, bin_dir)
+
+    def test_missing_toolchain_is_pending_with_explicit_missing_tools(self):
+        with TemporaryDirectory(prefix="ts-home-") as home, TemporaryDirectory(prefix="ts-path-") as empty:
+            with patch.dict(
+                os.environ,
+                {"PATH": empty, "HOME": home, "NVM_BIN": "", "NVM_DIR": ""},
+                clear=True,
+            ), patch.object(ts, "_observe", side_effect=AssertionError(
+                    "missing tools must block execution")):
+                self.assertIsNone(shutil.which("tsc"))
+                self.assertIsNone(shutil.which("node"))
+                self.assertEqual(ts.discover_toolchain(), ts.Toolchain(None, None))
+                result = ts.check_acceptance("TS1")
+        self.assertEqual(result.status, "pending")
+        self.assertEqual(result.missing_tools, ("T:tsc", "T:Node"))
+        self.assertEqual(result.removed_evidence, ())
+        self.assertIsNone(result.execution_error)
+        self.assertEqual(result.observations, {})
+        self.assertEqual(result.violations, {})
+        self.assertIs(result.training_eligible, False)
+        self.assertIs(result.formal_export_enabled, False)

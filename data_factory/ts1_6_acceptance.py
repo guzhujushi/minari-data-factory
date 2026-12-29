@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -11,6 +10,7 @@ from tempfile import TemporaryDirectory
 from typing import Iterable, Mapping
 
 from data_factory.l3_plan_handoff import build_view_handoff
+from data_factory.language_adapters.typescript import probe_typescript_toolchain
 
 PROPOSAL_PATH = "docs/MINARI_MULTILINGUAL_PROFILE_PRODUCTION_PROPOSAL.md"
 TRAINING_ELIGIBLE = False
@@ -38,6 +38,21 @@ class CaseSpec:
 class Toolchain:
     tsc: str | None
     node: str | None
+
+
+def discover_toolchain() -> Toolchain:
+    """Resolve Node 22 + TS 5.x via the adapter's PATH/NVM_BIN/nvm discovery."""
+    probe = probe_typescript_toolchain()
+    tools = probe.get("tools", {}) if isinstance(probe, Mapping) else {}
+
+    def binary(name: str) -> str | None:
+        entry = tools.get(name) if isinstance(tools, Mapping) else None
+        if not isinstance(entry, Mapping) or entry.get("status") != "OK":
+            return None
+        path = entry.get("binary")
+        return str(path) if path else None
+
+    return Toolchain(tsc=binary("typescript"), node=binary("node"))
 
 
 @dataclass(frozen=True)
@@ -350,7 +365,7 @@ def check_acceptance(
     handoff = _handoff(spec, not removed)
     if removed:
         return CaseResult(case_id, "pending", handoff, removed_evidence=(spec.evidence.name,))
-    tools = toolchain if toolchain is not None else Toolchain(shutil.which("tsc"), shutil.which("node"))
+    tools = toolchain if toolchain is not None else discover_toolchain()
     if tools.tsc is None or tools.node is None:
         missing = tuple(f"T:{name}" for name, path in (("tsc", tools.tsc), ("Node", tools.node))
                         if path is None)
