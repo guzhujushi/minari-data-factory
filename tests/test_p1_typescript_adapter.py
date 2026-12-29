@@ -9,11 +9,13 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import os
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from data_factory.language_adapters.python import (
     python_profile_description,
@@ -61,6 +63,44 @@ VALID_TYPES = {
     "Num": {"domain": "typescript-5.8:r1:number", "match": "exact", "nullable": False},
     "JSONValue": {"domain": "typescript-5.8:r1:json", "match": "dynamic", "nullable": False},
 }
+TS_TSCONFIG = {
+    "compilerOptions": {
+        "target": "ES2022",
+        "module": "NodeNext",
+        "moduleResolution": "NodeNext",
+        "lib": ["ES2022"],
+        "strict": True,
+        "exactOptionalPropertyTypes": True,
+        "noUncheckedIndexedAccess": True,
+        "rootDir": "src",
+        "outDir": "dist",
+        "skipLibCheck": True,
+    },
+    "include": ["src/**/*.ts"],
+}
+TS_SOURCE = (
+    "export interface Box { readonly value: number }\n"
+    "export function addBox(a: Box, b: Box): number {\n"
+    "  return a.value + b.value;\n"
+    "}\n"
+    "export function safeAdd(a: number, b: number): number | null {\n"
+    "  const sum = a + b;\n"
+    "  return Number.isSafeInteger(sum) ? sum : null;\n"
+    "}\n"
+)
+TS_TEST_JS = (
+    'import test from "node:test";\n'
+    'import assert from "node:assert/strict";\n'
+    'import { addBox, safeAdd } from "../dist/math.js";\n'
+    'test("real compile and test", () => {\n'
+    '  assert.equal(addBox({ value: 2 }, { value: 3 }), 5);\n'
+    '  assert.equal(safeAdd(Number.MAX_SAFE_INTEGER, 1), null);\n'
+    '  assert.equal(safeAdd(Number.MAX_SAFE_INTEGER, 0), Number.MAX_SAFE_INTEGER);\n'
+    '});\n'
+    'test("probed node major is 22", () => {\n'
+    '  assert.match(process.versions.node, /^22\\./);\n'
+    '});\n'
+)
 
 
 def make_snapshot(description, *, types=VALID_TYPES, build_digest="1" * 64,
@@ -484,6 +524,26 @@ class TypeScriptSemanticCheckTests(TypeScriptTestBase):
 
 
 class TypeScriptToolchainTests(TypeScriptTestBase):
+    def _write_fake_tool(self, path, output):
+        path.write_text(
+            f"#!{sys.executable}\nprint({output!r})\n", encoding="utf-8")
+        path.chmod(0o755)
+        return path
+
+    def _write_ts_project(self, root, *, broken=False):
+        (root / "src").mkdir(parents=True, exist_ok=True)
+        (root / "test").mkdir(parents=True, exist_ok=True)
+        (root / "tsconfig.json").write_text(
+            json.dumps(TS_TSCONFIG), encoding="utf-8")
+        (root / "package.json").write_text(
+            json.dumps({"type": "module"}), encoding="utf-8")
+        source = TS_SOURCE
+        if broken:
+            source += 'export const bad: number = "not a number";\n'
+        (root / "src" / "math.ts").write_text(source, encoding="utf-8")
+        (root / "test" / "math.test.js").write_text(TS_TEST_JS, encoding="utf-8")
+        return root / "tsconfig.json"
+
     def test_probe_available_with_injected_runner(self):
         calls = []
 
@@ -504,6 +564,10 @@ class TypeScriptToolchainTests(TypeScriptTestBase):
         missing = probe_typescript_toolchain(node_path=None, tsc_path="/no/such/tsc")
         self.assertEqual(missing["status"], "UNKNOWN")
         self.assertTrue(missing["degraded"])
+        self.assertEqual(missing["tools"]["typescript"]["binary"], "/no/such/tsc")
+        self.assertEqual(missing["tools"]["typescript"]["reason"], "TOOLCHAIN_MISSING")
+        self.assertIsNone(missing["toolchain_version"])
+        self.assertIn("typescript", {item["tool"] for item in missing["reasons"]})
 
         def old_node(argv, cwd=None, timeout=None):
             if argv[0] == "node":
@@ -514,6 +578,19 @@ class TypeScriptToolchainTests(TypeScriptTestBase):
         self.assertEqual(mismatch["status"], "UNKNOWN")
         reasons = {item["tool"]: item["reason"] for item in mismatch["reasons"]}
         self.assertEqual(reasons.get("node"), "TOOLCHAIN_VERSION_MISMATCH")
+        self.assertIsNone(mismatch["toolchain_version"])
+
+        def old_tsc(argv, cwd=None, timeout=None):
+            if argv[0] == "node":
+                return {"returncode": 0, "stdout": "v22.14.0\n", "stderr": ""}
+            return {"returncode": 0, "stdout": "Version 4.9.5\n", "stderr": ""}
+
+        tsc_mismatch = probe_typescript_toolchain(
+            node_path="node", tsc_path="tsc", runner=old_tsc)
+        self.assertEqual(tsc_mismatch["status"], "UNKNOWN")
+        reasons = {item["tool"]: item["reason"] for item in tsc_mismatch["reasons"]}
+        self.assertEqual(reasons.get("typescript"), "TOOLCHAIN_VERSION_MISMATCH")
+        self.assertEqual(tsc_mismatch["tools"]["typescript"]["actual"], "4.9.5")
 
         def failing(argv, cwd=None, timeout=None):
             return {"returncode": 1, "stdout": "", "stderr": "boom"}
@@ -620,24 +697,114 @@ class TypeScriptToolchainTests(TypeScriptTestBase):
             self.assertEqual(timed_out["status"], "UNKNOWN")
             self.assertEqual(timed_out["compile"]["reason"], "TIMEOUT")
 
-    def test_real_host_probe_never_fabricates_pass(self):
-        result = probe_typescript_toolchain()
-        self.assertIn(result["status"], {"AVAILABLE", "UNKNOWN"})
-        self.assertIs(result["training_eligible"], False)
-        if result["status"] == "UNKNOWN":
-            self.assertTrue(result["degraded"])
-            self.assertTrue(result["reasons"])
-            self.assertNotEqual(result["status"], "PASS")
-            with tempfile.TemporaryDirectory() as tmp:
-                root = Path(tmp)
-                config = root / "tsconfig.json"
-                config.write_text("{}", encoding="utf-8")
-                degraded = run_typescript_validation(
-                    project_root=root, tsconfig_path=config,
-                    test_command=["node", "--test", "dist/a.test.js"],
-                    out_dir=root / "dist", probe=result)
-                self.assertEqual(degraded["status"], "UNKNOWN")
-                self.assertEqual(degraded["commands"], [])
+    def test_real_host_probe_and_validation_actual_toolchain(self):
+        probe = probe_typescript_toolchain()
+        self.assertEqual(probe["status"], "AVAILABLE", probe)
+        self.assertIs(probe["degraded"], False)
+        node_version = probe["tools"]["node"]["version"]
+        tsc_version = probe["tools"]["typescript"]["version"]
+        self.assertRegex(node_version, r"^22\.\d+\.\d+$")
+        self.assertRegex(tsc_version, r"^5\.\d+\.\d+$")
+        self.assertEqual(probe["toolchain_version"],
+                         f"TypeScript {tsc_version} / Node {node_version}")
+        self.assertIs(probe["training_eligible"], False)
+        snapshot = make_snapshot(
+            self.description, toolchain_version=probe["toolchain_version"])
+        selected = select_typescript(
+            self.registry, snapshot, "web/a.ts", "web-test")
+        self.assertEqual(selected.toolchain_version, probe["toolchain_version"])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config = self._write_ts_project(root)
+            result = run_typescript_validation(
+                project_root=root, tsconfig_path=config,
+                test_command=["node", "--test", "test/math.test.js"],
+                out_dir=root / "dist", probe=probe, timeout=60)
+            self.assertEqual(result["status"], "PASS", result)
+            self.assertEqual(result["compile"]["status"], "PASS")
+            self.assertEqual(result["emit"]["status"], "PASS")
+            self.assertEqual(result["test"]["status"], "PASS")
+            self.assertEqual(len(result["commands"]), 3)
+            self.assertTrue((root / "dist" / "math.js").is_file())
+            self.assertIn("# fail 0", result["test"]["stdout"])
+            self.assertIs(result["training_eligible"], False)
+            self.assertIs(result["formal_export"], False)
+
+    def test_real_host_type_error_fails_typecheck(self):
+        probe = probe_typescript_toolchain()
+        self.assertEqual(probe["status"], "AVAILABLE", probe)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config = self._write_ts_project(root, broken=True)
+            result = run_typescript_validation(
+                project_root=root, tsconfig_path=config,
+                test_command=["node", "--test", "test/math.test.js"],
+                out_dir=root / "dist", probe=probe, timeout=60)
+            self.assertEqual(result["status"], "FAIL")
+            self.assertEqual(result["compile"]["status"], "FAIL")
+            self.assertEqual(result["emit"]["status"], "NOT_RUN")
+            self.assertEqual(result["test"]["status"], "NOT_RUN")
+            self.assertEqual(len(result["commands"]), 1)
+            self.assertIn("error TS2322", result["compile"]["stdout"])
+
+    def test_probe_scans_path_dirs_for_compatible_pair(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            v20 = root / "v20"
+            v22 = root / "v22"
+            home = root / "home"
+            v20.mkdir()
+            v22.mkdir()
+            home.mkdir()
+            self._write_fake_tool(v20 / "node", "v20.20.2")
+            self._write_fake_tool(v22 / "node", "v22.24.0")
+            self._write_fake_tool(v22 / "tsc", "Version 5.9.3")
+            env = {"PATH": os.pathsep.join([str(v20), str(v22)]),
+                   "HOME": str(home), "NVM_BIN": "",
+                   "NVM_DIR": str(home / ".nvm")}
+            with mock.patch.dict(os.environ, env, clear=False):
+                result = probe_typescript_toolchain()
+            self.assertEqual(result["status"], "AVAILABLE", result)
+            self.assertEqual(result["tools"]["node"]["version"], "22.24.0")
+            self.assertEqual(result["tools"]["node"]["attempts"], 2)
+            self.assertEqual(result["tools"]["typescript"]["version"], "5.9.3")
+            self.assertEqual(result["toolchain_version"],
+                             "TypeScript 5.9.3 / Node 22.24.0")
+            self.assertIs(result["training_eligible"], False)
+
+    def test_probe_finds_nvm_install_when_path_has_no_node(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            bin_dir = home / ".nvm" / "versions" / "node" / "v22.24.0" / "bin"
+            bin_dir.mkdir(parents=True)
+            self._write_fake_tool(bin_dir / "node", "v22.24.0")
+            self._write_fake_tool(bin_dir / "tsc", "Version 5.9.3")
+            env = {"PATH": str(root / "empty"), "HOME": str(home),
+                   "NVM_BIN": "", "NVM_DIR": str(home / ".nvm")}
+            with mock.patch.dict(os.environ, env, clear=False):
+                result = probe_typescript_toolchain()
+            self.assertEqual(result["status"], "AVAILABLE", result)
+            self.assertEqual(result["tools"]["node"]["source"], "nvm_versions")
+            self.assertEqual(result["toolchain_version"],
+                             "TypeScript 5.9.3 / Node 22.24.0")
+
+    def test_probe_records_missing_toolchain_explicitly(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env = {"PATH": str(root / "empty"), "HOME": str(root),
+                   "NVM_BIN": "", "NVM_DIR": str(root / ".nvm")}
+            with mock.patch.dict(os.environ, env, clear=False):
+                result = probe_typescript_toolchain()
+            self.assertEqual(result["status"], "UNKNOWN")
+            self.assertIs(result["degraded"], True)
+            self.assertIsNone(result["toolchain_version"])
+            self.assertEqual(result["tools"]["node"]["reason"], "TOOLCHAIN_MISSING")
+            self.assertEqual(
+                result["tools"]["typescript"]["reason"], "TOOLCHAIN_MISSING")
+            self.assertEqual({item["tool"] for item in result["reasons"]},
+                             {"node", "typescript"})
+            self.assertIs(result["training_eligible"], False)
 
 
 class TypeScriptBindingTests(TypeScriptTestBase):

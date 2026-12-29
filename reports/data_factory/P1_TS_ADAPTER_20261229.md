@@ -123,3 +123,61 @@
 - TS 语义检查针对显式结构化证据（tsconfig 解析结果、类型表、效果测试、分支用例、类型断言记录等），不是 TypeScript 源码解析器；没有引入 Tree-sitter/TS Compiler API，也不对仓库源码做静态推断。缺证据时返回 `UNKNOWN`/拒绝，不猜。
 - 未改 `lightweight.py` 的旧 Python 内置类型回落；本单只在 TypeScript 适配器边界禁止它。旧默认路径的冲突仍按提案 §6.1 留待后续接入项，不在本单擅改。
 - 未读 `.env`/密钥，未调用真实教师 API，未跑全量双模，未执行 `git add`/`commit`/`push`。
+
+---
+
+## 更正记录（2026-12-29，P1-04b 真实工具链切换）
+
+> 本节追加于 P1-04b。上文 P1-04a 阶段“本机 Node 为 v20.20.2、无 `tsc`、未执行真实编译”的记录是当时环境快照，保留不改；当前工具链与实测结果以本节为准。
+
+### 结论（先行）
+
+- 本单只修改允许的三个文件：`data_factory/language_adapters/typescript.py`、`tests/test_p1_typescript_adapter.py`、本报告。未改任何其他既有代码/测试/配置/`TODO.md`；未读 `.env`/密钥；未调用真实教师 API；未执行 `git add`/`commit`/`push`；`training_eligible=false`、正式导出关闭、冻结 BIR/BCS/Primitive/lw 未动。
+- **探测已切换为真实工具链配对**：`probe_typescript_toolchain()` 不再只取单个 `shutil.which("node")` / `shutil.which("tsc")` 结果，而是按「显式路径 → `NVM_BIN` → 全部 `PATH` 目录 → `NVM_DIR`/`~/.nvm/versions/node/*`」顺序收集候选，逐个执行 `--version` 并校验 Node 22.x + TypeScript 5.x；选中 Node 22 后优先在它的同目录查找 `tsc`，并在探测 `tsc --version` 时把该 Node 目录前置到子进程 `PATH`。找不到或不匹配时仍显式 `UNKNOWN`，逐工具记录 `TOOLCHAIN_MISSING` / `TOOLCHAIN_VERSION_MISMATCH` 等原因，永不返回 `PASS`。
+- **真实编译/类型检查/测试路径已实际跑通**：`run_typescript_validation` 使用 probe 返回的 `tsc` 与 `node`，通过 `_node_env(node_bin)` 把选中 Node 的 bin 目录前置到子进程 `PATH`（原文：`env["PATH"] = node_dir + (os.pathsep + current if current else "")`），随后依次执行 `tsc --noEmit -p <tsconfig>`、`tsc -p <tsconfig> --outDir <out_dir>`、显式测试命令（本单真实测试为 `node --test test/math.test.js`）。`tsc` 的 `#!/usr/bin/env node` shebang 与 `node --test` 都由同一个 Node 22 执行，避免非交互 shell 的旧 Node 抢先命中。仍只有 probe 为 `AVAILABLE` 且三步退出码全 0 才 `PASS`；probe 非 `AVAILABLE` 时保持显式降级 `UNKNOWN` 且零命令执行。
+- **本机工具链版本（实测）**：`~/.nvm/versions/node/v22.24.0/bin/node --version` 为 `v22.24.0`；同一目录 `tsc --version` 为 `Version 5.9.3`；`probe_typescript_toolchain()` 实测返回 `status="AVAILABLE"`、`degraded=false`、`toolchain_version="TypeScript 5.9.3 / Node 22.24.0"`。在非交互环境人为移除 `NVM_BIN`/`NVM_DIR` 且把 `PATH` 收窄为 `/usr/bin:/bin` 后，探测仍经 `~/.nvm/versions/node/v22.24.0/bin` 定位成功（`source="nvm_versions"`）；若上述位置均无匹配工具链，则返回 `UNKNOWN` 并在 `reasons` 中逐项记录缺失。
+- **真实实测结果**：本单新增/改写的真实工具链测试在常模与 `-O` 下均实际执行且为 `ok`（非 skip）：真实 `tsc --noEmit` 类型检查（PASS）、真实 `tsc` 发射到独立目录（PASS，生成 `dist/math.js`）、真实 `node --test`（PASS，`# fail 0`，测试内断言 `process.versions.node` 匹配 `^22\.`）；真实类型错误（`const bad: number = "not a number"`）由 `tsc` 报出 `error TS2322`，`compile=FAIL`、`emit=NOT_RUN`、`test=NOT_RUN`、命令数 1。
+- **降级路径保留注入/模拟覆盖**：缺失工具链、Node 版本不符、TypeScript 主版本不符、探测退出非 0、probe 非 `AVAILABLE` 零命令、编译/发射/测试失败与超时分支均由注入 `runner`/`probe`、临时 fake 可执行文件或 `mock.patch.dict` 环境覆盖；没有用 mock 冒充真实工具链通过。
+
+### 生产代码改动（`data_factory/language_adapters/typescript.py`）
+
+- 新增 `_node_env`、`_nvm_bin_dirs`、`_discovery_bin_dirs`、`_bin_dir_hint`、`_tool_candidates`、`_probe_tool_candidates` 辅助函数；`probe_typescript_toolchain` 在显式参数、`PATH` 各目录、`NVM_BIN`、`NVM_DIR` 默认 `~/.nvm` 中查找，并按 `NODE_MAJOR` / `TS_MAJOR` 选配对。关键原文：`key = os.path.normcase(os.path.normpath(found))`、`source` 记录 `"NVM_BIN"` / `"PATH"` / `"nvm_versions"` / `"explicit"` / `"sibling"`、成功条目含 `attempts`，失败条目含 `attempts` 或 `candidates` 列表及逐候选原因。
+- `_run_process` 增加可选 `env=None` 并传入 `subprocess.run(..., env=env)`；`run_typescript_validation` 增加 `node_bin` 必须存在检查，任何 probe `AVAILABLE` 但缺 Node/tsc 的伪造/不完整输入仍返回 `UNKNOWN`、`TOOLCHAIN_UNAVAILABLE`，不执行命令。
+- `probe_typescript_toolchain` 返回结构兼容旧字段（`status`/`degraded`/`tools`/`reasons`/`toolchain_version`/`training_eligible`），工具条目新增 `source`，失败时保留 `expected`、`actual`、`candidates` 以便显式记录；`training_eligible` 恒为 `False`。
+
+### 测试改动清单（`tests/test_p1_typescript_adapter.py`）
+
+- 测试总数从 26 增至 30；本单新增/改写的真实工具链项**没有 `skip`/`skipUnless`**，本机实测均执行并通过。
+- **改写** `test_real_host_probe_never_fabricates_pass` → `test_real_host_probe_and_validation_actual_toolchain`：原测试在 probe `UNKNOWN` 时允许仅断言降级，现按 P1-04b 要求改为无条件实测真实 probe 为 `AVAILABLE`、版本匹配 `22.x`/`5.x`、用真实 `toolchain_version` 走 `select_typescript`，并在临时 TS 工程真实执行 `tsc --noEmit`、`tsc --outDir`、`node --test`，断言整体/三步均 `PASS`、生成 `dist/math.js`、Node 测试输出 `# fail 0` 且 JS 内断言 Node 22。理由：本机已装 Node 22 + tsc 5.9，真实工具链项不得再用条件分支掩盖未实测。
+- **新增** `test_real_host_type_error_fails_typecheck`：真实类型错误必须 `compile=FAIL`、`emit/test=NOT_RUN`、仅执行 1 条命令，断言 `error TS2322`，证明没有伪造通过。
+- **新增** `test_probe_scans_path_dirs_for_compatible_pair`：在 `PATH` 中先放 v20 假 node、再放 v22+tsc 假工具，断言扫描继续到匹配候选（`attempts=2`）并返回 `AVAILABLE`；提供跨 PATH 目录定位的确定性覆盖。
+- **新增** `test_probe_finds_nvm_install_when_path_has_no_node`：`PATH` 无 node、`NVM_BIN` 为空时，从 `HOME/.nvm/versions/node/v22.24.0/bin` 找到 Node 22 + tsc 5.9.3，断言 `source="nvm_versions"`；覆盖非交互 shell 读不到 nvm PATH 的场景。
+- **新增** `test_probe_records_missing_toolchain_explicitly`：清空 `PATH`/`HOME`/nvm 变量后断言 probe `UNKNOWN`、`degraded=true`、两工具均 `TOOLCHAIN_MISSING`、`reasons` 明确记录 `node` 与 `typescript`。
+- **增强** `test_probe_missing_and_mismatched_degrade_to_unknown`：补充 `tsc` 主版本不符（4.9.5 vs TS 5.x）与显式缺失 `/no/such/tsc` 的记录断言；原有 Node 20 不符、探测退出非 0 用例保留。
+- **保留**注入 `runner`/`probe` 的其余工具链分支测试（可用注入、probe 不可用零命令、编译/发射/测试失败与超时），未跳过、未放宽任何断言；02b/02c 测试文件未改。
+
+### 实测记录（工具链与真实执行）
+
+- 本机有效工具链：`node v22.24.0`（`~/.nvm/versions/node/v22.24.0/bin/node`）、`tsc Version 5.9.3`（同目录 `tsc`）。当前非交互 shell 的 `PATH` 首个 `node` 仍是 `v20.20.2`，因此 `shutil.which("node")` 单点查找会误判；新 probe 通过 `NVM_BIN` / 全 `PATH` 目录 / nvm 版本目录扫描并按版本过滤后选中 Node 22。
+- `probe_typescript_toolchain()` 实测返回（节选）：`status="AVAILABLE"`、`degraded=false`、`toolchain_version="TypeScript 5.9.3 / Node 22.24.0"`、`tools.node={"binary": ".../v22.24.0/bin/node", "status": "OK", "version": "22.24.0", "source": "NVM_BIN"}`、`tools.typescript={"binary": ".../v22.24.0/bin/tsc", "status": "OK", "version": "5.9.3", "source": "sibling"}`、`training_eligible=false`。
+- 去 PATH 复测：`env -u NVM_BIN -u NVM_DIR -u NVM_INC PATH=/usr/bin:/bin .venv-df/bin/python -c '...probe_typescript_toolchain()...'` 返回 `status="AVAILABLE"`、`toolchain_version="TypeScript 5.9.3 / Node 22.24.0"`、`tools.node.source="nvm_versions"`；同一环境下不显式传 probe 调用 `run_typescript_validation(..., probe=None)`，仍返回整体/compile/emit/test 均 `PASS`、`commands` 长度 3。说明 `~/.nvm/versions/node/v22.24.0/bin` 在非交互 shell 读不到 PATH 时仍能稳健定位并真实执行。
+- 真实 TS 工程（临时目录，不使用网络）：`tsconfig.json` 开启 `strict`、`exactOptionalPropertyTypes`、`noUncheckedIndexedAccess`、`module/moduleResolution=NodeNext`、`lib=["ES2022"]`；`src/math.ts` 为无 JSX 纯函数；`test/math.test.js` 用 `node:test` 导入发射后的 `dist/math.js` 并断言 Node 主版本 22。`run_typescript_validation` 返回 `PASS`、`compile=PASS`、`emit=PASS`、`test=PASS`、`commands` 长度 3，`dist/math.js` 实际生成；类型错误版本由真实 `tsc` 报 `error TS2322`，返回 `FAIL` 且后续步骤 `NOT_RUN`。
+
+### 验收数据（定向，不跑全量）
+
+执行环境：仓库根目录，`.venv-df/bin/python`；按本单口径只跑本单 + 02b/02c 回归，**未跑全量 460 项、未跑 D1/D2、未跑冻结审计**；不把定向结果写成全量通过。
+
+| 命令 | 结果 |
+|---|---|
+| `.venv-df/bin/python -m unittest tests.test_p1_typescript_adapter tests.test_p0_02b_python_adapter_binding tests.test_p0_02c_four_rejections` | `Ran 57 tests in 1.351s`，`OK`（本单 30 + 02b 12 + 02c 15；真实工具链测试实际执行，无 skip） |
+| `.venv-df/bin/python -O -m unittest tests.test_p1_typescript_adapter tests.test_p0_02b_python_adapter_binding tests.test_p0_02c_four_rejections` | `Ran 57 tests in 1.686s`，`OK`（含真实工具链实测，无 skip） |
+
+### 对 BIR / BCS 机制的改动
+
+- **无**。冻结 BIR v0.2 / BCS v0.1 / Primitive v0.2 / lw 0.1 未改；未向冻结 wire 增加字段；未改 `behavior_proto/`、`lightweight.py`、`language_view.py`、`eight_views.py`、`protocol_assembly.py`、`scorer.py`、Validator、coverage 口径、认证或正式数据准入标准。`training_eligible=false` 与 `formal_export=false` 保持不变，正式导出仍关闭。
+
+### 边界与未覆盖项
+
+- 本单只改三文件；未改 `TODO.md`、`configs/`、`python.py`、Go/Java/Rust 适配器、02b/02c 测试或历史报告前文（仅在本报告末尾追加更正记录）。
+- 未读 `.env`/密钥，未调用真实教师/模型 API，无网络调用；未执行 `git add`/`commit`/`push`。
+- `tsc`/`node` 路径来自显式参数、`PATH`、`NVM_BIN`、`NVM_DIR`/`~/.nvm` 与同目录提示，不硬编码具体版本路径；若主机没有 Node 22 + TS 5.x，probe 显式返回 `UNKNOWN` 及逐工具原因，真实编译测试会在无工具链主机上失败（本机已实测非 skip；这是为避免把未实测误报为通过）。

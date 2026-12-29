@@ -9,14 +9,18 @@ toolchain state, and always emits ``training_eligible=False``.
 Rules come from ``DEFAULT_RULES`` (canonical-JSON SHA-256) unless an explicit
 ``rules_path`` or ``rules`` mapping is supplied. The TypeScript type table is
 never embedded here: it must come from the selected build target's explicit
-``types`` mapping. Toolchain checks call ``node``/``tsc`` only when both are
-present and match TS 5.x + Node 22; otherwise they degrade to UNKNOWN.
+``types`` mapping. Toolchain discovery checks explicit paths, PATH directories,
+``NVM_BIN`` and nvm version installs, then calls ``node``/``tsc`` only when
+both match TS 5.x + Node 22; otherwise it degrades to UNKNOWN. Validation pins
+the probed Node directory first on PATH so ``tsc`` and ``node --test`` use the
+same toolchain even in a non-interactive shell.
 """
 from __future__ import annotations
 
 import copy
 import hashlib
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -834,7 +838,7 @@ def _parse_version(text):
     return tuple(int(part) for part in match.groups()) if match else None
 
 
-def _run_process(argv, *, cwd=None, timeout=10, runner=None):
+def _run_process(argv, *, cwd=None, timeout=10, runner=None, env=None):
     if runner is not None:
         try:
             result = runner(list(argv), cwd=cwd, timeout=timeout)
@@ -853,7 +857,7 @@ def _run_process(argv, *, cwd=None, timeout=10, runner=None):
     try:
         completed = subprocess.run(
             list(argv), cwd=cwd, capture_output=True, text=True,
-            timeout=timeout, check=False, shell=False,
+            timeout=timeout, check=False, shell=False, env=env,
         )
     except FileNotFoundError:
         return {"returncode": None, "reason": "TOOLCHAIN_MISSING"}
@@ -867,49 +871,172 @@ def _run_process(argv, *, cwd=None, timeout=10, runner=None):
             "stderr": (completed.stderr or "")[-2000:]}
 
 
-def probe_typescript_toolchain(*, node_path=None, tsc_path=None, runner=None, timeout=10):
-    """Probe host node/tsc; missing or mismatched versions degrade to UNKNOWN."""
-    node_bin = node_path if node_path is not None else shutil.which("node")
-    tsc_bin = tsc_path if tsc_path is not None else shutil.which("tsc")
-    tools = {}
-    reasons = []
-    specs = (
-        ("node", node_bin, "--version", NODE_MAJOR, f"Node {NODE_MAJOR}.x"),
-        ("typescript", tsc_bin, "--version", TS_MAJOR, f"TypeScript {TS_MAJOR}.x"),
-    )
-    for name, binary, arg, major, expected in specs:
-        if not binary:
-            tools[name] = {"binary": None, "status": "UNKNOWN",
-                           "reason": "TOOLCHAIN_MISSING", "expected": expected}
-            reasons.append({"tool": name, "reason": "TOOLCHAIN_MISSING",
-                            "expected": expected})
+def _node_env(node_bin):
+    """Return an environment with the probed Node directory first on PATH."""
+    env = dict(os.environ)
+    if not isinstance(node_bin, (str, Path)) or not str(node_bin).strip():
+        return env
+    text = str(node_bin)
+    if os.sep in text or (os.altsep and os.altsep in text):
+        node_dir = str(Path(text).expanduser().parent)
+    else:
+        resolved = shutil.which(text)
+        if not resolved:
+            return env
+        node_dir = str(Path(resolved).parent)
+    current = env.get("PATH", "")
+    env["PATH"] = node_dir + (os.pathsep + current if current else "")
+    return env
+
+
+def _nvm_bin_dirs():
+    """Return active NVM_BIN and nvm version bin dirs, matching major first."""
+    candidates = []
+    nvm_bin = os.environ.get("NVM_BIN")
+    if nvm_bin:
+        candidates.append((nvm_bin, "NVM_BIN"))
+    nvm_dir = os.environ.get("NVM_DIR")
+    base = Path(nvm_dir).expanduser() if nvm_dir else Path.home() / ".nvm"
+    versions = base / "versions" / "node"
+    try:
+        entries = list(versions.iterdir()) if versions.is_dir() else []
+    except OSError:
+        entries = []
+    scored = []
+    for entry in entries:
+        match = _VERSION.search(entry.name)
+        if match is None:
             continue
-        run = _run_process([binary, arg], timeout=timeout, runner=runner)
+        numeric = tuple(int(part) for part in match.groups())
+        scored.append(((numeric[0] == NODE_MAJOR, numeric), entry / "bin"))
+    scored.sort(key=lambda item: item[0], reverse=True)
+    for _, path in scored:
+        candidates.append((str(path), "nvm_versions"))
+    return candidates
+
+
+def _discovery_bin_dirs(preferred=()):
+    """Ordered search dirs: explicit sibling, NVM_BIN, all PATH dirs, nvm."""
+    candidates = list(preferred)
+    candidates.extend(_nvm_bin_dirs())
+    for directory in os.environ.get("PATH", "").split(os.pathsep):
+        if directory:
+            candidates.append((directory, "PATH"))
+    ordered = []
+    seen = set()
+    for directory, source in candidates:
+        if not isinstance(directory, str) or not directory.strip():
+            continue
+        key = os.path.normcase(os.path.normpath(directory))
+        if key in seen:
+            continue
+        seen.add(key)
+        ordered.append((directory, source))
+    return ordered
+
+
+def _bin_dir_hint(binary):
+    """Return a sibling-dir hint only when the path has a directory component."""
+    if not isinstance(binary, (str, Path)) or not str(binary).strip():
+        return []
+    text = str(binary)
+    if os.sep in text or (os.altsep and os.altsep in text):
+        return [(str(Path(text).expanduser().parent), "sibling")]
+    return []
+
+
+def _tool_candidates(tool_name, explicit, preferred_dirs=()):
+    """Resolve explicit candidate verbatim or scan discovery dirs via which."""
+    if explicit is not None:
+        if not isinstance(explicit, (str, Path)) or not str(explicit).strip():
+            return []
+        return [(str(explicit), "explicit")]
+    candidates = []
+    seen = set()
+    for directory, source in _discovery_bin_dirs(preferred=preferred_dirs):
+        found = shutil.which(tool_name, path=directory)
+        if not found:
+            continue
+        key = os.path.normcase(os.path.normpath(found))
+        if key in seen:
+            continue
+        seen.add(key)
+        candidates.append((found, source))
+    return candidates
+
+
+def _probe_tool_candidates(name, candidates, arg, major, expected, *,
+                           runner, timeout, env=None):
+    attempts = []
+    for binary, source in candidates:
+        run = _run_process([binary, arg], timeout=timeout, runner=runner, env=env)
         if run.get("returncode") != 0:
             reason = run.get("reason") or "TOOLCHAIN_PROBE_FAILED"
-            tools[name] = {"binary": str(binary), "status": "UNKNOWN",
-                           "reason": reason, "returncode": run.get("returncode"),
-                           "expected": expected, "stderr": run.get("stderr", "")}
-            reasons.append({"tool": name, "reason": reason, "expected": expected})
+            attempts.append({"binary": str(binary), "source": source,
+                             "status": "UNKNOWN", "reason": reason,
+                             "expected": expected,
+                             "returncode": run.get("returncode"),
+                             "stderr": run.get("stderr", "")})
             continue
         parsed = _parse_version(run.get("stdout", ""))
         if parsed is None:
-            tools[name] = {"binary": str(binary), "status": "UNKNOWN",
-                           "reason": "TOOLCHAIN_VERSION_UNPARSEABLE",
-                           "expected": expected}
-            reasons.append({"tool": name, "reason": "TOOLCHAIN_VERSION_UNPARSEABLE",
-                            "expected": expected})
+            attempts.append({"binary": str(binary), "source": source,
+                             "status": "UNKNOWN",
+                             "reason": "TOOLCHAIN_VERSION_UNPARSEABLE",
+                             "expected": expected})
             continue
         actual = ".".join(str(part) for part in parsed)
-        ok = parsed[0] == major
-        tools[name] = {"binary": str(binary), "status": "OK" if ok else "UNKNOWN",
-                       "version": actual, "expected": expected}
-        if not ok:
-            tools[name]["reason"] = "TOOLCHAIN_VERSION_MISMATCH"
-            reasons.append({"tool": name, "reason": "TOOLCHAIN_VERSION_MISMATCH",
-                            "expected": expected, "actual": actual})
+        if parsed[0] == major:
+            return {"binary": str(binary), "status": "OK", "version": actual,
+                    "expected": expected, "source": source,
+                    "attempts": len(attempts) + 1}
+        attempts.append({"binary": str(binary), "source": source,
+                         "status": "UNKNOWN",
+                         "reason": "TOOLCHAIN_VERSION_MISMATCH",
+                         "expected": expected, "version": actual,
+                         "actual": actual})
+    if not attempts:
+        return {"binary": None, "status": "UNKNOWN",
+                "reason": "TOOLCHAIN_MISSING", "expected": expected,
+                "attempts": 0, "candidates": []}
+    chosen = next((item for item in attempts
+                   if item.get("reason") != "TOOLCHAIN_MISSING"), attempts[0])
+    result = dict(chosen)
+    result["status"] = "UNKNOWN"
+    result["candidates"] = attempts
+    return result
+
+
+def probe_typescript_toolchain(*, node_path=None, tsc_path=None, runner=None, timeout=10):
+    """Probe node/tsc via explicit paths, PATH and nvm; degrade to UNKNOWN."""
+    node_candidates = _tool_candidates(
+        "node", node_path, preferred_dirs=_bin_dir_hint(tsc_path))
+    node_tool = _probe_tool_candidates(
+        "node", node_candidates, "--version", NODE_MAJOR, f"Node {NODE_MAJOR}.x",
+        runner=runner, timeout=timeout)
+    node_env = (_node_env(node_tool.get("binary"))
+                if node_tool.get("status") == "OK" else None)
+    preferred = []
+    if node_tool.get("status") == "OK":
+        preferred.extend(_bin_dir_hint(node_tool.get("binary")))
+    preferred.extend(_bin_dir_hint(node_path))
+    tsc_candidates = _tool_candidates("tsc", tsc_path, preferred_dirs=preferred)
+    tsc_tool = _probe_tool_candidates(
+        "typescript", tsc_candidates, "--version", TS_MAJOR,
+        f"TypeScript {TS_MAJOR}.x", runner=runner, timeout=timeout, env=node_env)
+    tools = {"node": node_tool, "typescript": tsc_tool}
+    reasons = []
+    for name, tool in tools.items():
+        if tool.get("status") == "OK":
+            continue
+        entry = {"tool": name, "reason": tool.get("reason", "TOOLCHAIN_MISSING"),
+                 "expected": tool.get("expected")}
+        actual = tool.get("actual", tool.get("version"))
+        if actual is not None:
+            entry["actual"] = actual
+        reasons.append(entry)
     available = all(item.get("status") == "OK" for item in tools.values())
-    version = (f"TypeScript {tools['typescript']['version']} / Node {tools['node']['version']}"
+    version = (f"TypeScript {tsc_tool['version']} / Node {node_tool['version']}"
                if available else None)
     return {"status": "AVAILABLE" if available else "UNKNOWN",
             "degraded": not available, "tools": tools, "reasons": reasons,
@@ -978,7 +1105,17 @@ def run_typescript_validation(*, project_root, tsconfig_path, test_command, out_
     tools = probe.get("tools") if isinstance(probe.get("tools"), Mapping) else {}
     ts_tool = tools.get("typescript") if isinstance(tools.get("typescript"), Mapping) else {}
     tsc_bin = ts_tool.get("binary")
+    node_tool = tools.get("node") if isinstance(tools.get("node"), Mapping) else {}
+    node_bin = node_tool.get("binary")
     if not isinstance(tsc_bin, str) or not tsc_bin:
+        result.update({
+            "status": "UNKNOWN", "reason": "TOOLCHAIN_UNAVAILABLE",
+            "compile": {"status": "UNKNOWN", "reason": "TOOLCHAIN_UNAVAILABLE"},
+            "emit": {"status": "UNKNOWN", "reason": "TOOLCHAIN_UNAVAILABLE"},
+            "test": {"status": "UNKNOWN", "reason": "TOOLCHAIN_UNAVAILABLE"},
+        })
+        return result
+    if not isinstance(node_bin, str) or not node_bin:
         result.update({
             "status": "UNKNOWN", "reason": "TOOLCHAIN_UNAVAILABLE",
             "compile": {"status": "UNKNOWN", "reason": "TOOLCHAIN_UNAVAILABLE"},
@@ -997,9 +1134,11 @@ def run_typescript_validation(*, project_root, tsconfig_path, test_command, out_
             "test": {"status": "UNKNOWN", "reason": "OUTPUT_DIR_UNWRITABLE"},
         })
         return result
+    run_env = _node_env(node_bin)
     compile_argv = [tsc_bin, "--noEmit", "-p", str(config)]
     result["commands"].append(compile_argv)
-    compile_run = _run_process(compile_argv, cwd=str(root), timeout=timeout, runner=runner)
+    compile_run = _run_process(compile_argv, cwd=str(root), timeout=timeout,
+                               runner=runner, env=run_env)
     result["compile"] = _step_result(compile_run)
     if result["compile"]["status"] != "PASS":
         result["status"] = result["compile"]["status"]
@@ -1009,7 +1148,8 @@ def run_typescript_validation(*, project_root, tsconfig_path, test_command, out_
         return result
     emit_argv = [tsc_bin, "-p", str(config), "--outDir", str(out)]
     result["commands"].append(emit_argv)
-    emit_run = _run_process(emit_argv, cwd=str(root), timeout=timeout, runner=runner)
+    emit_run = _run_process(emit_argv, cwd=str(root), timeout=timeout,
+                            runner=runner, env=run_env)
     result["emit"] = _step_result(emit_run)
     if result["emit"]["status"] != "PASS":
         result["status"] = result["emit"]["status"]
@@ -1018,7 +1158,8 @@ def run_typescript_validation(*, project_root, tsconfig_path, test_command, out_
         return result
     test_argv = list(test_command)
     result["commands"].append(test_argv)
-    test_run = _run_process(test_argv, cwd=str(root), timeout=timeout, runner=runner)
+    test_run = _run_process(test_argv, cwd=str(root), timeout=timeout,
+                            runner=runner, env=run_env)
     result["test"] = _step_result(test_run)
     statuses = {result["compile"]["status"], result["emit"]["status"],
                 result["test"]["status"]}
