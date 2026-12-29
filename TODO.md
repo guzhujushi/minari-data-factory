@@ -300,3 +300,15 @@ Codex 在已批准工程范围内可自主连续开发/测试/诊断/修复，�
 - [x] P1-01b Go 真实工具链校验切换 — ds
 - [x] P1-03b Java 真实工具链校验切换 — ds
 - [x] P1-04b TS 真实工具链校验切换 — ds
+- [ ] P1-01c Go 拒绝测试 — ds
+- [ ] P1-02c Rust 拒绝测试 — ds
+- [ ] P1-03c Java 拒绝测试 — ds
+- [ ] P1-04c TS 拒绝测试 — ds
+- [ ] P1-01d Go G1-6 验收集 — sol6.2 medium
+- [ ] P1-02d Rust R1-6 验收集 — sol6.2 medium
+- [ ] P1-03d Java J1-6 验收集 — sol6.2 medium
+- [ ] P1-04d TS T1-6 验收集 — sol6.2 medium
+- [ ] P1-01e Go 首链+演练 — ds
+- [ ] P1-02e Rust 首链+演练 — ds
+- [ ] P1-03e Java 首链+演练 — ds
+- [ ] P1-04e TS 首链+演练 — ds
