@@ -153,3 +153,65 @@
 ## 对 BIR/BCS 机制的改动（P1-01b 复核）
 
 无。未修改 BIR v0.2、BCS v0.1、Primitive v0.2、lw 0.1 及任何冻结文件、配置或 `TODO.md`；`profile_binding` 与 `go_evidence` 仍为工厂内部旁表，不写入冻结 wire；`training_eligible` 恒为 `False`。
+
+---
+
+## 更正记录：P1-05a Go 1.26 版本口径与 ~/.local/go/bin 探测加固（2026-12-29）
+
+> 依 AGENTS.md「历史报告只追加、不重写」，以上 P1-01a / P1-01b 原文保留；本段记录 P1-05a 对 Go 适配器版本口径和工具链定位的更新与验收结果，取代上文「Go 1.22 profile / 仅 PATH+defpath+GOROOT 查找」的当时状态。
+
+### 改动清单
+
+1. `data_factory/language_adapters/go.py`
+   - 版本口径：`LANGUAGE_VERSION = "1.22"` → `"1.26"`；内嵌规则 `_EMBEDDED_GO_RULES_JSON` 的 `id="go-1.26"`、`language_version="1.26"`、`toolchain.pin_prefix="go1.26"`；模块 docstring 与 `GO_CGO_UNSUPPORTED` 文案同步为 Go 1.26。
+   - 搜索目录：新增 `_search_dirs(env_path=None)`。显式 `env_path` 仍只使用该值（保持隔离，不回退主机目录）；默认顺序为 `PATH` → `~/.local/go/bin`（`Path.home() / ".local" / "go" / "bin"`）→ `$GOROOT/bin` → `os.defpath` → 可选 `GO_TOOLCHAIN_PATH`，按规范路径去重。
+   - 探测候选：新增 `_go_binary_candidates(go_binary, env_path=...)`。显式 `go_binary` 只解析该二进制；未显式传入时逐目录 `shutil.which("go", path=dir)` 收集去重候选。
+   - 版本匹配：`probe_go_toolchain` 遍历候选并执行 `<candidate> version`，取第一个与 `expected_version` 精确匹配者返回 `READY`（记录实际 binary）；全部不匹配时返回首个 `GO_TOOLCHAIN_VERSION_MISMATCH`，否则返回首个超时/不可执行/不可读错误，无候选则 `GO_TOOLCHAIN_MISSING` 并在 reason 记录搜索路径。显式 `go_binary` 时行为仍是单候选精确比对，不静默改选其他 Go。
+   - `_tool_env` 的 PATH 保留上述回退；`verify_go_package` 仍只在 `verified=True` 时离线运行 `go test -json -count=1`，未放宽任何认证/证据门禁。
+2. `tests/test_p1_go_adapter.py`
+   - 同步版本断言：`go-1.22` → `go-1.26`，工具链夹具 `go1.22.5`/`go1.22.6` → `go1.26.0`/`go1.26.1`，`LANGUAGE_VERSION`/构造目标/选择/绑定断言统一为 `1.26`；错误工具链用例改为 `go1.25.0`、`go1.27.0`、`go1.260`、`1.26.5`，以及 fake `go1.25.0` 与 `go1.26.0` 不匹配。
+   - 真实工具链测试：新增 `GoToolchainTests.find_installed_go`，按 `~/.local/go/bin/go`、`PATH`、`os.defpath`、`$GOROOT/bin` 顺序找满足 `LANGUAGE_VERSION` 的真实 Go；`test_real_go_toolchain_when_installed` 断言本机 Go 1.26.0、probe `READY` 且解析到该二进制，并继续真实执行通过/断言失败/类型错误编译失败与版本不符降级。
+   - 新增 `test_probe_finds_user_local_go_when_path_points_elsewhere`：临时 `HOME/.local/go/bin/go=go1.26.0`、`PATH` 指向 fake `go1.22.2` 时，未传 `go_binary` 的 probe 必须选中 `~/.local/go/bin/go`；显式 `env_path=sysbin` 仍报版本不匹配（证明显式隔离生效）。
+   - `test_probe_uses_explicit_path_and_defpath_fallback` 用临时 `HOME` 隔离主机 `~/.local/go`，继续验证 `os.defpath` 回退与空目录缺失；`test_missing_toolchain_*` 继续覆盖显式不存在路径、`shutil.which` 返回 None、`env_path=""` 的 `GO_TOOLCHAIN_MISSING`，未跳过或放宽断言。
+3. `tests/test_p1_go_rejection.py`
+   - 同步版本断言：规则 id/版本、`go_build_facts`、`make_go_target`、fake `go` 默认版本改为 `go1.26.0` / `1.26`；拒绝列表改为 `go1.25.0`、`go1.27.0`、`go1.260`、`go1.2`、`1.26.5`；规则/快照错误版本改为 `1.27`/`go1.27.0`；真实工具链发现 `find_real_go` 增加 `~/.local/go/bin/go` 并按 `LANGUAGE_VERSION` 选择 Go 1.26。
+   - 所有原有拒绝断言保持：错误代码、类型错误、版本不符、非法输入、工具链缺失/不可读/超时/不可运行、永不伪造 PASS、永不回落 Python。未新增跳过、未放宽断言。
+4. `reports/data_factory/P1_GO_ADAPTER_20261229.md`（本追加段）
+
+### 工具链实测与探测结果
+
+- 本机有效 Go 1.26.0：`/home/guzhujushi/.local/go/bin/go`，`go version` 原文 `go version go1.26.0 linux/amd64`；系统 `/usr/bin/go` 仍为 `go version go1.22.2 linux/amd64`。
+- 在 `env -i PATH=/usr/bin:/bin` 下实测：
+  `probe_go_toolchain("go1.26.0")` →
+  `{"status": "READY", "available": true, "verified": true, "code": "GO_TOOLCHAIN_READY", "reason": "exact toolchain version match", "expected_version": "go1.26.0", "actual_version": "go1.26.0", "binary": "/home/guzhujushi/.local/go/bin/go"}`。
+  同一环境下 `probe_go_toolchain("go1.22.2")` 仍可精确匹配 `/usr/bin/go`（按候选版本匹配，不硬编码路径）。
+- `verify_go_package` 在真实 Go 1.26.0 下用临时 `go.mod`（`go 1.26`）与 `GOENV=off GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off CGO_ENABLED=0` 实测：通过样例 `PASS/GO_TEST_PASSED`、断言失败 `FAIL/GO_TEST_FAILED`、类型错误 `FAIL/GO_COMPILE_FAILED`，版本不符时不调用 `go test`（`command=(), event_count=0`）。
+- 探测仍拒绝缺失/不可读/非零退出/超时/不可运行工具链；`env_path=""`、`env_path=<empty>`、显式不存在 `go_binary` 均返回 `GO_TOOLCHAIN_MISSING`；未因 `~/.local/go/bin` 回退绕过显式隔离。
+
+### 验收数据（Go 定向双模，含 env -i PATH=/usr/bin:/bin）
+
+| 命令（仓库根目录） | 结果 |
+|---|---|
+| `.venv-df/bin/python -B -m unittest tests.test_p1_go_adapter tests.test_p1_go_rejection -q` | `Ran 60 tests in 40.343s` → `OK`（常模，0 fail/0 error/0 skip） |
+| `.venv-df/bin/python -B -O -m unittest tests.test_p1_go_adapter tests.test_p1_go_rejection -q` | `Ran 60 tests in 40.726s` → `OK`（`-O` 模，0 fail/0 error/0 skip） |
+| `env -i PATH=/usr/bin:/bin .venv-df/bin/python -B -m unittest tests.test_p1_go_adapter tests.test_p1_go_rejection -q` | `Ran 60 tests in 40.568s` → `OK`（无 HOME 环境、PATH 仅 /usr/bin:/bin，真实工具链项经 ~/.local/go/bin 定位 Go 1.26.0） |
+| `env -i PATH=/usr/bin:/bin .venv-df/bin/python -B -O -m unittest tests.test_p1_go_adapter tests.test_p1_go_rejection -q` | `Ran 60 tests in 40.766s` → `OK`（`-O` 模同场景） |
+| `.venv-df/bin/python -B -m unittest tests.test_p1_go_acceptance -q`（附加回归，非本单验收必需） | `Ran 22 tests in 5.496s` → `OK`（Go 1.26.0 跑 GO1–GO6 本地 fixture） |
+
+- 按本单用户验收口径只跑 Go 定向双模；未跑全量 460 项、D1/D2 与单独冻结审计，不宣称它们通过。定向套件从原 59 项增至 60 项（新增 `test_probe_finds_user_local_go_when_path_points_elsewhere`）。
+- `python -m py_compile data_factory/language_adapters/go.py tests/test_p1_go_adapter.py tests/test_p1_go_rejection.py` 通过；`grep -nE '\b(flatten|chain|from_iterable)\b' data_factory/language_adapters/go.py` 无命中。
+
+### 测试改动清单（改过/新增/跳过/放宽）
+
+- **改过**：`tests/test_p1_go_adapter.py`、`tests/test_p1_go_rejection.py`（均为本单允许改的测试文件）。
+  - 版本夹具/断言由 `1.22`、`go1.22.5`、`go-1.22` 同步为 `1.26`、`go1.26.0`、`go-1.26`；错误版本断言同步为 1.25/1.27/1.260/1.2/1.26.5 等不匹配值。
+  - `tests/test_p1_go_adapter.py` 新增 `find_installed_go` 与 `test_probe_finds_user_local_go_when_path_points_elsewhere`；`test_probe_uses_explicit_path_and_defpath_fallback` 增加临时 `HOME` 隔离，防止宿主 `~/.local/go` 干扰 defpath/缺失断言；`test_missing_toolchain_*` 保留原缺失断言，未放宽。
+  - `tests/test_p1_go_rejection.py` 的 `find_real_go` 增加 `~/.local/go/bin/go` 并只返回满足 `LANGUAGE_VERSION=1.26` 的真实 Go；原有拒绝/降级/不伪造 PASS 断言全部保留。
+- **未跳过**：两份测试文件均无 `skip`/条件跳过；真实工具链项无条件要求本机 Go 1.26。
+- **未放宽**：未放宽 Validator/认证/证据/准入；未改变任何错误码语义；未降低断言强度。
+- **已知未同步（按用户文件白名单，未改）**：`tests/test_p1_go_first_chain.py::make_profile` 仍硬编码 `"language_version": "1.22"`，与本单切换后的 Go 1.26 profile 不匹配；按用户「只允许改」清单本单未修改该文件，也未运行/宣称它通过。若后续跑全量，需要另单把该文件同步到 1.26（或按任务批准范围处理）。
+- **未改**：`TODO.md`、`python.py`/其他语言适配器、BIR/BCS/Primitive/lw 冻结文件、配置、`.env`/密钥、教师 API。
+
+## 对 BIR/BCS 机制的改动（P1-05a 复核）
+
+无。未修改 BIR v0.2、BCS v0.1、Primitive v0.2、lw 0.1 及任何冻结文件；`profile_binding` 与 `go_evidence` 仍是工厂内部旁表，不写入冻结 wire；`training_eligible` 恒为 `False`；生产权限与正式导出保持关闭；未执行 `git add`/`commit`/`push`。

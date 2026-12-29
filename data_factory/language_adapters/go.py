@@ -1,14 +1,15 @@
 """Go language adapter for the P1 multilingual profile registry boundary.
 
-The adapter registers an explicit Go 1.22 profile, binds Go build evidence into
+The adapter registers an explicit Go 1.26 profile, binds Go build evidence into
 factory sidecar rows, and evaluates Go-specific semantic facts from the proposal
 (``docs/MINARI_MULTILINGUAL_PROFILE_PRODUCTION_PROPOSAL.md`` Go section and
 §5 toolchain table).  It never imports repository modules, never loads arbitrary
 callables, and never falls back to Python rules or an unknown type table.
 
-Toolchain lookup uses an explicit binary when supplied, otherwise PATH with a
-standard-path and GOROOT fallback; absence or a version mismatch is an explicit
-UNKNOWN degradation with a recorded reason (including the searched PATH).
+Toolchain lookup uses an explicit binary when supplied, otherwise PATH with
+~/.local/go/bin, GOROOT, and standard-path fallbacks; candidates are scanned for
+the exact pinned version, and absence or mismatch is an explicit UNKNOWN
+degradation with a recorded reason (including the searched paths).
 Compilation and tests are run only when the exact pinned Go toolchain is
 present.  No result is reported as passed without an explicit Go test pass
 event.
@@ -37,7 +38,7 @@ from ..profile_registry import (
 )
 
 LANGUAGE = "Go"
-LANGUAGE_VERSION = "1.22"
+LANGUAGE_VERSION = "1.26"
 ADAPTER_ID = "GoAdapter"
 CAPABILITIES = ("types", "scope", "build", "toolchain")
 DEFAULT_TOOLCHAIN_TIMEOUT = 10.0
@@ -68,12 +69,12 @@ _GO_VERSION = re.compile(r"go version\s+(go\S+)")
 _LANG_VERSION = re.compile(r"\d+\.\d+\Z")
 
 _EMBEDDED_GO_RULES_JSON = """{
-  "id": "go-1.22",
+  "id": "go-1.26",
   "revision": 1,
   "language": "Go",
-  "language_version": "1.22",
+  "language_version": "1.26",
   "toolchain": {
-    "pin_prefix": "go1.22",
+    "pin_prefix": "go1.26",
     "auto_download": false,
     "network": false,
     "cgo": false,
@@ -393,7 +394,7 @@ def validate_go_build_target(row):
         _reject("INVALID_FIELD", "cgo_enabled must be boolean",
                 field="go_build_target.cgo_enabled")
     if cgo:
-        _reject("GO_CGO_UNSUPPORTED", "CGO is outside the Go 1.22 profile",
+        _reject("GO_CGO_UNSUPPORTED", "CGO is outside the Go 1.26 profile",
                 field="go_build_target.cgo_enabled")
     replace_locked = row["replace_locked"]
     if type(replace_locked) is not bool:
@@ -854,28 +855,45 @@ class GoVerification:
         return result
 
 
-def _search_path(env_path=None):
-    """Build a search PATH from explicit input or host defaults (no cwd)."""
+def _search_dirs(env_path=None):
+    """Ordered search directories: explicit env_path, else PATH + Go fallbacks."""
     if env_path is not None:
         if not isinstance(env_path, str):
             _reject("INVALID_FIELD", "env_path must be text", field="env_path")
-        raw = env_path
+        raw_parts = env_path.split(os.pathsep)
     else:
-        parts = []
+        raw_parts = []
         current = os.environ.get("PATH", "")
         if current:
-            parts.append(current)
-        if os.defpath:
-            parts.append(os.defpath)
+            raw_parts.extend(current.split(os.pathsep))
+        try:
+            raw_parts.append(str(Path.home() / ".local" / "go" / "bin"))
+        except (KeyError, RuntimeError):
+            pass
         goroot = os.environ.get("GOROOT", "")
         if goroot:
-            parts.append(str(Path(goroot) / "bin"))
-        raw = os.pathsep.join(parts)
+            raw_parts.append(str(Path(goroot) / "bin"))
+        if os.defpath:
+            raw_parts.extend(os.defpath.split(os.pathsep))
+        extra = os.environ.get("GO_TOOLCHAIN_PATH", "")
+        if extra:
+            raw_parts.extend(extra.split(os.pathsep))
     ordered = []
-    for part in raw.split(os.pathsep):
-        if part and part not in ordered:
-            ordered.append(part)
-    return os.pathsep.join(ordered)
+    seen = set()
+    for part in raw_parts:
+        if not part:
+            continue
+        key = os.path.normcase(os.path.normpath(part))
+        if key in seen:
+            continue
+        seen.add(key)
+        ordered.append(part)
+    return ordered
+
+
+def _search_path(env_path=None):
+    """Build a search PATH from explicit input or host defaults (no cwd)."""
+    return os.pathsep.join(_search_dirs(env_path))
 
 
 def _tool_env(extra=None, *, env_path=None):
@@ -900,7 +918,7 @@ def _tool_env(extra=None, *, env_path=None):
     return env
 
 
-def _resolve_go_binary(go_binary, *, env_path=None):
+def _go_binary_candidates(go_binary, *, env_path=None):
     search_path = _search_path(env_path)
     if go_binary is not None:
         if (not isinstance(go_binary, str) or not go_binary.strip()
@@ -911,8 +929,24 @@ def _resolve_go_binary(go_binary, *, env_path=None):
         resolved = shutil.which(go_binary, path=search_path)
         if resolved is None and Path(go_binary).is_file():
             resolved = go_binary
-        return resolved
-    return shutil.which("go", path=search_path)
+        return [resolved] if resolved is not None else []
+    candidates = []
+    seen = set()
+    for directory in _search_dirs(env_path):
+        resolved = shutil.which("go", path=directory)
+        if resolved is None:
+            continue
+        key = os.path.normcase(os.path.abspath(resolved))
+        if key in seen:
+            continue
+        seen.add(key)
+        candidates.append(resolved)
+    return candidates
+
+
+def _resolve_go_binary(go_binary, *, env_path=None):
+    candidates = _go_binary_candidates(go_binary, env_path=env_path)
+    return candidates[0] if candidates else None
 
 
 def _require_positive_finite_timeout(timeout):
@@ -924,7 +958,11 @@ def _require_positive_finite_timeout(timeout):
 
 def probe_go_toolchain(expected_version, *, go_binary=None, env_path=None,
                        timeout=DEFAULT_TOOLCHAIN_TIMEOUT):
-    """Probe the pinned Go toolchain; absence or mismatch degrades UNKNOWN."""
+    """Probe the pinned Go toolchain across PATH, ~/.local/go/bin and fallbacks.
+
+    Candidates are tried in order and the first exact version match wins.  If
+    none match, a recorded mismatch or execution error degrades to UNKNOWN.
+    """
     if (not isinstance(expected_version, str) or not expected_version.strip()
             or expected_version != expected_version.strip()):
         _reject("INVALID_FIELD",
@@ -932,11 +970,11 @@ def probe_go_toolchain(expected_version, *, go_binary=None, env_path=None,
                 field="expected_version")
     _require_positive_finite_timeout(timeout)
     attempted = go_binary if go_binary is not None else "go"
-    resolved = _resolve_go_binary(go_binary, env_path=env_path)
-    if resolved is None:
-        searched = _search_path(env_path)
-        basis = (f"go_binary={go_binary!r}" if go_binary is not None
-                 else f"PATH={searched or '<empty>'}")
+    searched = _search_path(env_path)
+    basis = (f"go_binary={go_binary!r}" if go_binary is not None
+             else f"PATH={searched or '<empty>'}")
+    candidates = _go_binary_candidates(go_binary, env_path=env_path)
+    if not candidates:
         return GoToolchainStatus(
             status="UNKNOWN", available=False, verified=False,
             code="GO_TOOLCHAIN_MISSING",
@@ -944,56 +982,79 @@ def probe_go_toolchain(expected_version, *, go_binary=None, env_path=None,
                     "no compile or test was run"),
             expected_version=expected_version, actual_version=None,
             binary=None)
-    try:
-        completed = subprocess.run(
-            [resolved, "version"], capture_output=True, text=True,
-            timeout=timeout, env=_tool_env(env_path=env_path), check=False)
-    except subprocess.TimeoutExpired:
+    first_mismatch = None
+    first_error = None
+    for resolved in candidates:
+        try:
+            completed = subprocess.run(
+                [resolved, "version"], capture_output=True, text=True,
+                timeout=timeout, env=_tool_env(env_path=env_path), check=False)
+        except subprocess.TimeoutExpired:
+            if first_error is None:
+                first_error = GoToolchainStatus(
+                    status="UNKNOWN", available=True, verified=False,
+                    code="GO_TOOLCHAIN_TIMEOUT",
+                    reason=f"go version timed out after {timeout}s",
+                    expected_version=expected_version, actual_version=None,
+                    binary=resolved)
+            continue
+        except OSError as exc:
+            if first_error is None:
+                first_error = GoToolchainStatus(
+                    status="UNKNOWN", available=False, verified=False,
+                    code="GO_TOOLCHAIN_UNRUNNABLE",
+                    reason=f"go binary could not be executed: {type(exc).__name__}",
+                    expected_version=expected_version, actual_version=None,
+                    binary=resolved)
+            continue
+        output = (completed.stdout or "") + "\n" + (completed.stderr or "")
+        if completed.returncode != 0:
+            if first_error is None:
+                first_error = GoToolchainStatus(
+                    status="UNKNOWN", available=True, verified=False,
+                    code="GO_TOOLCHAIN_UNRUNNABLE",
+                    reason=f"go version exited {completed.returncode}",
+                    expected_version=expected_version, actual_version=None,
+                    binary=resolved)
+            continue
+        match = _GO_VERSION.search(output)
+        if match is None:
+            if first_error is None:
+                first_error = GoToolchainStatus(
+                    status="UNKNOWN", available=True, verified=False,
+                    code="GO_TOOLCHAIN_UNREADABLE",
+                    reason="could not parse go version output",
+                    expected_version=expected_version, actual_version=None,
+                    binary=resolved)
+            continue
+        actual = match.group(1)
+        if actual != expected_version:
+            if first_mismatch is None:
+                first_mismatch = GoToolchainStatus(
+                    status="UNKNOWN", available=True, verified=False,
+                    code="GO_TOOLCHAIN_VERSION_MISMATCH",
+                    reason=(f"expected {expected_version}, got {actual}; "
+                            "refusing to compile or test"),
+                    expected_version=expected_version, actual_version=actual,
+                    binary=resolved)
+            continue
         return GoToolchainStatus(
-            status="UNKNOWN", available=True, verified=False,
-            code="GO_TOOLCHAIN_TIMEOUT",
-            reason=f"go version timed out after {timeout}s",
-            expected_version=expected_version, actual_version=None,
-            binary=resolved)
-    except OSError as exc:
-        return GoToolchainStatus(
-            status="UNKNOWN", available=False, verified=False,
-            code="GO_TOOLCHAIN_UNRUNNABLE",
-            reason=f"go binary could not be executed: {type(exc).__name__}",
-            expected_version=expected_version, actual_version=None,
-            binary=resolved)
-    output = (completed.stdout or "") + "\n" + (completed.stderr or "")
-    if completed.returncode != 0:
-        return GoToolchainStatus(
-            status="UNKNOWN", available=True, verified=False,
-            code="GO_TOOLCHAIN_UNRUNNABLE",
-            reason=f"go version exited {completed.returncode}",
-            expected_version=expected_version, actual_version=None,
-            binary=resolved)
-    match = _GO_VERSION.search(output)
-    if match is None:
-        return GoToolchainStatus(
-            status="UNKNOWN", available=True, verified=False,
-            code="GO_TOOLCHAIN_UNREADABLE",
-            reason="could not parse go version output",
-            expected_version=expected_version, actual_version=None,
-            binary=resolved)
-    actual = match.group(1)
-    if actual != expected_version:
-        return GoToolchainStatus(
-            status="UNKNOWN", available=True, verified=False,
-            code="GO_TOOLCHAIN_VERSION_MISMATCH",
-            reason=(f"expected {expected_version}, got {actual}; "
-                    "refusing to compile or test"),
+            status="READY", available=True, verified=True,
+            code="GO_TOOLCHAIN_READY",
+            reason="exact toolchain version match",
             expected_version=expected_version, actual_version=actual,
             binary=resolved)
+    if first_mismatch is not None:
+        return first_mismatch
+    if first_error is not None:
+        return first_error
     return GoToolchainStatus(
-        status="READY", available=True, verified=True,
-        code="GO_TOOLCHAIN_READY",
-        reason="exact toolchain version match",
-        expected_version=expected_version, actual_version=actual,
-        binary=resolved)
-
+        status="UNKNOWN", available=False, verified=False,
+        code="GO_TOOLCHAIN_MISSING",
+        reason=(f"go toolchain not found ({attempted}; searched {basis}); "
+                "no compile or test was run"),
+        expected_version=expected_version, actual_version=None,
+        binary=None)
 
 def _positive_limit(value, default, field):
     if value is None:

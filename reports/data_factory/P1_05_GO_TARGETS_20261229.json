@@ -1,0 +1,1034 @@
+{
+  "schema_version": "p1-05-go-targets/1",
+  "task": "P1-05a",
+  "language": "Go",
+  "generated_date": "2026-12-29",
+  "timezone": "Asia/Shanghai",
+  "approved_sources_file": "docs/REAL_REPO_APPROVED_SOURCES.md",
+  "policy": {
+    "training_eligible": false,
+    "production_permissions": "closed",
+    "formal_export": "closed",
+    "freeze_untouched": true,
+    "teacher_api_called": false,
+    "env_or_secrets_read": false,
+    "unapproved_sources_used": false,
+    "git_add_commit_push_performed": false,
+    "full_unittest_suite_run": false,
+    "full_unittest_suite_note": "本单按验收口径只跑 Go 定向双模（tests.test_p1_go_adapter + tests.test_p1_go_rejection，含 env -i PATH=/usr/bin:/bin），未跑全量 460 项、D1/D2 或冻结审计；不宣称全量通过。",
+    "allowed_repo_files_modified": [
+      "data_factory/language_adapters/go.py",
+      "tests/test_p1_go_adapter.py",
+      "tests/test_p1_go_rejection.py",
+      "reports/data_factory/P1_05_GO_SAMPLING_20261229.md",
+      "reports/data_factory/P1_05_GO_TARGETS_20261229.json",
+      "reports/data_factory/P1_GO_ADAPTER_20261229.md"
+    ]
+  },
+  "toolchain": {
+    "go_version": "go version go1.26.0 linux/amd64",
+    "go_binary": "/home/guzhujushi/.local/go/bin/go",
+    "system_go_version": "go version go1.22.2 linux/amd64",
+    "system_go_binary": "/usr/bin/go",
+    "probe_under_env_i_path_usr_bin_bin": {
+      "status": "READY",
+      "available": true,
+      "verified": true,
+      "code": "GO_TOOLCHAIN_READY",
+      "expected_version": "go1.26.0",
+      "actual_version": "go1.26.0",
+      "binary": "/home/guzhujushi/.local/go/bin/go",
+      "command": "env -i PATH=/usr/bin:/bin .venv-df/bin/python -B -c probe_go_toolchain(\"go1.26.0\")"
+    },
+    "git_version": "git version 2.43.0",
+    "python_version": "Python 3.12.3",
+    "goos": "linux",
+    "goarch": "amd64",
+    "gomodcache": "/home/guzhujushi/go/pkg/mod",
+    "relevant_module_cache_found": false,
+    "network_clone": {
+      "status": "FAILED",
+      "reason": "Could not resolve host: github.com",
+      "sandbox_exit_code": 128,
+      "escalation_attempted": true,
+      "escalation_result": "Rejected: approval request failed",
+      "attempt_history": "首跑与重跑均在沙箱内 DNS 失败（exit 128）；提权重试未获放行。"
+    }
+  },
+  "clone_attempts": [
+    {
+      "repo": "spf13/cobra",
+      "command": "git clone --depth 1 https://github.com/spf13/cobra.git /tmp/p1_05_go_sampling_20261229/rerun/clone_attempts/cobra",
+      "status": "FAILED",
+      "exit_code": 128,
+      "stderr": "fatal: unable to access 'https://github.com/spf13/cobra.git/': Could not resolve host: github.com",
+      "escalation_result": "approval request failed"
+    },
+    {
+      "repo": "gin-gonic/gin",
+      "command": "git clone --depth 1 https://github.com/gin-gonic/gin.git /tmp/p1_05_go_sampling_20261229/rerun/clone_attempts/gin",
+      "status": "FAILED",
+      "exit_code": 128,
+      "stderr": "fatal: unable to access 'https://github.com/gin-gonic/gin.git/': Could not resolve host: github.com",
+      "escalation_result": "approval request failed"
+    },
+    {
+      "repo": "labstack/echo",
+      "command": "git clone --depth 1 https://github.com/labstack/echo.git /tmp/p1_05_go_sampling_20261229/rerun/clone_attempts/echo",
+      "status": "FAILED",
+      "exit_code": 128,
+      "stderr": "fatal: unable to access 'https://github.com/labstack/echo.git/': Could not resolve host: github.com",
+      "escalation_result": "approval request failed"
+    }
+  ],
+  "repositories": [
+    {
+      "id": "cobra",
+      "full_name": "spf13/cobra",
+      "clone_url": "https://github.com/spf13/cobra.git",
+      "default_branch": "main",
+      "head_commit": "7e347144575b042e329f09a3d14110197f6d293a",
+      "head_commit_date": "2026-12-19T18:12:34Z",
+      "head_commit_subject": "docs: replace CLA instructions with DCO 1.1 sign-off (#2607)",
+      "license": "Apache-2.0",
+      "license_file": "LICENSE.txt",
+      "license_blob_sha": "298f0e2665e512a7d5053faf2ce4793c281efe6a",
+      "go_mod_go": "1.15",
+      "go_mod_blob_sha": "206c6fdd3469080006cdd1baa677571b33efb634",
+      "go_mod_sha256": "cc6098fd1118fb3bb349c72bcd6e9c665d3a1b2a516ea9807ee24521ad2ddf8c",
+      "go_mod_blob_match": true,
+      "go_sum_blob_sha": "ce3d22d8d7d72c9146538f34aa5f1ba495b9b9cb",
+      "go_sum_blob_match": true,
+      "clone": {
+        "status": "FAILED",
+        "exit_code": 128,
+        "reason": "fatal: unable to access 'https://github.com/spf13/cobra.git/': Could not resolve host: github.com",
+        "escalation_result": "approval request failed"
+      },
+      "go_test_probe": {
+        "command": "GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off GOENV=off /home/guzhujushi/.local/go/bin/go test ./...",
+        "exit_code": 1,
+        "stderr": "go: github.com/cpuguy83/go-md2man/v2@v2.0.6: module lookup disabled by GOPROXY=off",
+        "scope": "go.mod/go.sum gate only, no source files materialized; Go 1.26.0 version gate passes for go 1.15, dependency cache offline blocks"
+      },
+      "build_test_conclusion": "BLOCKED",
+      "build_test_reason": "重跑浅克隆仍被 DNS 阻断（Could not resolve host: github.com）；仅按固定 go.mod/go.sum 做门禁探针，Go 1.26.0 因依赖模块未缓存且 GOPROXY=off 退出 1；原仓 go test/build/vet 未执行。",
+      "isolated_go126_harness": {
+        "status": "PASS",
+        "kind": "isolated_target_harness_not_upstream_suite",
+        "module": "isolated-cobra-args",
+        "packages": 1,
+        "top_level_tests": 5,
+        "subtests": 0,
+        "exit_code": 0,
+        "go_version": "go1.26.0",
+        "command": "go test -json -count=1 -run '^(TestNoArgs|TestOnlyValidArgs|TestMaximumNArgs|TestExactArgs|TestMatchAll)$' .",
+        "note": "从固定提交 args.go 提取目标函数原文，Command/stringInSlice 为最小 stub；测试按上游 args_test.go 名称与用例用 stdlib 重写，不是原仓 go test。"
+      }
+    },
+    {
+      "id": "gin",
+      "full_name": "gin-gonic/gin",
+      "clone_url": "https://github.com/gin-gonic/gin.git",
+      "default_branch": "master",
+      "head_commit": "83c3daf63456e7c05774e27678c345cad2f11a8d",
+      "head_commit_date": "2026-12-27T04:00:25Z",
+      "head_commit_subject": "fix(render): keep the DataFromReader headers map read-only (fixes #4899) (#4905)",
+      "license": "MIT",
+      "license_file": "LICENSE",
+      "license_blob_sha": "49770f0c691c81759f6eae748f4ceb4b36997c0d",
+      "go_mod_go": "1.26.0",
+      "go_mod_blob_sha": "1e2d8577fd1d75a362931c6fa6d0725e86727e8c",
+      "go_mod_sha256": "153f0f0eef80ab23e878013b7df305fc90314fa979aadfefe51d6801992025e6",
+      "go_mod_blob_match": true,
+      "go_sum_blob_sha": "72ea7969679f5a743790a084f1535b25b468bbf6",
+      "clone": {
+        "status": "FAILED",
+        "exit_code": 128,
+        "reason": "fatal: unable to access 'https://github.com/gin-gonic/gin.git/': Could not resolve host: github.com",
+        "escalation_result": "approval request failed"
+      },
+      "go_test_probe": {
+        "command": "GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off GOENV=off /home/guzhujushi/.local/go/bin/go test ./...",
+        "exit_code": 1,
+        "stderr": "go: warning: \"./...\" matched no packages\nno packages to test",
+        "scope": "go.mod gate only, no source files materialized; Go 1.26.0 no longer rejects go.mod go >= 1.26.0"
+      },
+      "build_test_conclusion": "BLOCKED",
+      "build_test_reason": "重跑浅克隆仍被 DNS 阻断；Go 1.26.0 已满足 go.mod >= 1.26.0 版本门禁，但无源码包，原仓 go test/build/vet 未执行。",
+      "isolated_go126_harness": {
+        "status": "PASS",
+        "kind": "isolated_target_harness_not_upstream_suite",
+        "module": "isolated-gin-targets",
+        "packages": 2,
+        "top_level_tests": 11,
+        "subtests": 5,
+        "exit_code": 0,
+        "go_version": "go1.26.0",
+        "command": "go test -json -count=1 ./...",
+        "note": "从固定提交提取 reader.go/path.go/utils.go 目标函数原文，writeContentType 按 render.go 原文，测试按上游 reader_test.go/path_test.go/utils_test.go 名称与用例用 stdlib 重写；不是原仓 go test。"
+      }
+    },
+    {
+      "id": "echo",
+      "full_name": "labstack/echo",
+      "clone_url": "https://github.com/labstack/echo.git",
+      "default_branch": "master",
+      "head_commit": "207d69645f7c30977d507021d4cf68d604fdaca1",
+      "head_commit_date": "2026-12-20T16:50:07Z",
+      "head_commit_subject": "fix: bind valid slices after earlier errors (#3183)",
+      "license": "MIT",
+      "license_file": "LICENSE",
+      "license_blob_sha": "2f18411bdd4fc90de8d862932db048200841e56c",
+      "go_mod_go": "1.25.0",
+      "go_mod_blob_sha": "fba64636425b4349c300fbb8b45ea0bc09c74964",
+      "go_mod_sha256": "acef9bb94eb85d33067291d9b8d69f03b937abbcdcf59b771e0465cf8600af4d",
+      "go_mod_blob_match": true,
+      "go_sum_blob_sha": null,
+      "clone": {
+        "status": "FAILED",
+        "exit_code": 128,
+        "reason": "fatal: unable to access 'https://github.com/labstack/echo.git/': Could not resolve host: github.com",
+        "escalation_result": "approval request failed"
+      },
+      "go_test_probe": {
+        "command": "GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off GOENV=off /home/guzhujushi/.local/go/bin/go test ./...",
+        "exit_code": 1,
+        "stderr": "go: warning: \"./...\" matched no packages\nno packages to test",
+        "scope": "go.mod gate only, no source files materialized; Go 1.26.0 no longer rejects go.mod go >= 1.25.0"
+      },
+      "build_test_conclusion": "BLOCKED",
+      "build_test_reason": "重跑浅克隆仍被 DNS 阻断；Go 1.26.0 已满足 go.mod >= 1.25.0 版本门禁，但无源码包，原仓 go test/build/vet 未执行。",
+      "isolated_go126_harness": {
+        "status": "PASS",
+        "kind": "isolated_target_harness_not_upstream_suite",
+        "module": "isolated-echo-targets",
+        "packages": 1,
+        "top_level_tests": 8,
+        "subtests": 14,
+        "exit_code": 0,
+        "go_version": "go1.26.0",
+        "command": "go test -json -count=1 ./...",
+        "note": "从固定提交提取 scheme.go/response.go/binder.go/rfc9457.go 目标函数原文，ipChecker/Context/HTTPError 等为最小 stub；测试按上游名称与行为用 stdlib 重写；不是原仓 go test。"
+      }
+    }
+  ],
+  "target_summary": {
+    "total": 12,
+    "per_repo": {
+      "spf13/cobra": 4,
+      "gin-gonic/gin": 4,
+      "labstack/echo": 4
+    },
+    "by_path_type": {
+      "normal": 4,
+      "boundary": 4,
+      "error": 4
+    },
+    "all_targets_candidate_only": true,
+    "all_training_eligible": false,
+    "candidate_human_review_status": "pending",
+    "upstream_go_test_executed": 0,
+    "upstream_go_test_status": "NOT_EXECUTED",
+    "isolated_go126_harness_targets_passed": 12,
+    "isolated_go126_harness_kind": "isolated_target_harness_not_upstream_suite"
+  },
+  "targets": [
+    {
+      "id": "GO-01",
+      "repo": "spf13/cobra",
+      "commit": "7e347144575b042e329f09a3d14110197f6d293a",
+      "path_type": "normal",
+      "locator": "args.go::ExactArgs",
+      "file": "args.go",
+      "symbol": "ExactArgs",
+      "source_blob_sha": "7bf8c389f1f5db19216a265d23b5b21c9e12cfec",
+      "source_quote": [
+        "func ExactArgs(n int) PositionalArgs {",
+        "return fmt.Errorf(\"accepts %d arg(s), received %d\", n, len(args))"
+      ],
+      "behavior": "ExactArgs(3) 接受恰好 3 个位置参数；数量不符时返回包含期望/实际计数的 error。",
+      "upstream_test_file": "args_test.go",
+      "upstream_test_blob_sha": "7d75e16c4f2a9e3e9f9218b5b637773e40467f77",
+      "upstream_tests": [
+        "TestExactArgs",
+        "TestExactArgs_WithInvalidCount"
+      ],
+      "upstream_test_quote": [
+        "output, err := executeCommand(c, \"a\", \"b\", \"c\")",
+        "exactArgsWithInvalidCount(err, t)"
+      ],
+      "upstream_test_command": "go test -count=1 -run '^(TestExactArgs|TestExactArgs_WithInvalidCount)$' .",
+      "execution": {
+        "status": "NOT_EXECUTED",
+        "repo_go_test_executed": false,
+        "blockers": [
+          "CLONE_DNS_FAILURE",
+          "MODULE_CACHE_OFFLINE"
+        ],
+        "reason": "重跑 git clone --depth 1 仍被沙箱 DNS 阻断（exit 128，Could not resolve host: github.com），无本地 clone，无法在原仓执行上游 go test；仅提供下列 Go 1.26.0 目标级隔离实测。",
+        "upstream_test_status": "NOT_EXECUTED",
+        "isolated_go126_harness": {
+          "status": "PASS",
+          "kind": "isolated_target_harness_not_upstream_suite",
+          "go_version": "go1.26.0",
+          "go_binary": "/home/guzhujushi/.local/go/bin/go",
+          "exit_code": 0,
+          "env": "GOENV=off GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off CGO_ENABLED=0",
+          "note": "固定提交目标函数原文 + 最小 stub + stdlib 断言，Go 1.26.0 离线实测；不是原仓 go test，不冒充上游测试通过。",
+          "module": "isolated-cobra-args",
+          "command": "go test -json -count=1 -run '^(TestNoArgs|TestOnlyValidArgs|TestMaximumNArgs|TestExactArgs|TestMatchAll)$' .",
+          "tests_run": [
+            "TestExactArgs"
+          ],
+          "tests_passed": 1,
+          "subtests_passed": 0
+        }
+      },
+      "training_eligible": false
+    },
+    {
+      "id": "GO-02",
+      "repo": "spf13/cobra",
+      "commit": "7e347144575b042e329f09a3d14110197f6d293a",
+      "path_type": "boundary",
+      "locator": "args.go::MaximumNArgs",
+      "file": "args.go",
+      "symbol": "MaximumNArgs",
+      "source_blob_sha": "7bf8c389f1f5db19216a265d23b5b21c9e12cfec",
+      "source_quote": [
+        "func MaximumNArgs(n int) PositionalArgs {",
+        "if len(args) > n {",
+        "return fmt.Errorf(\"accepts at most %d arg(s), received %d\", n, len(args))"
+      ],
+      "behavior": "MaximumNArgs(2) 在参数数等于上限 2 时通过，超过上限（3）时拒绝；覆盖上界包含/排除。",
+      "upstream_test_file": "args_test.go",
+      "upstream_test_blob_sha": "7d75e16c4f2a9e3e9f9218b5b637773e40467f77",
+      "upstream_tests": [
+        "TestMaximumNArgs_WithValid",
+        "TestMaximumNArgs_WithMoreArgs"
+      ],
+      "upstream_test_quote": [
+        "c := getCommand(MaximumNArgs(2), true)",
+        "maximumNArgsWithMoreArgs(err, t)"
+      ],
+      "upstream_test_command": "go test -count=1 -run '^(TestMaximumNArgs_WithValid|TestMaximumNArgs_WithMoreArgs)$' .",
+      "execution": {
+        "status": "NOT_EXECUTED",
+        "repo_go_test_executed": false,
+        "blockers": [
+          "CLONE_DNS_FAILURE",
+          "MODULE_CACHE_OFFLINE"
+        ],
+        "reason": "重跑 git clone --depth 1 仍被沙箱 DNS 阻断（exit 128，Could not resolve host: github.com），无本地 clone，无法在原仓执行上游 go test；仅提供下列 Go 1.26.0 目标级隔离实测。",
+        "upstream_test_status": "NOT_EXECUTED",
+        "isolated_go126_harness": {
+          "status": "PASS",
+          "kind": "isolated_target_harness_not_upstream_suite",
+          "go_version": "go1.26.0",
+          "go_binary": "/home/guzhujushi/.local/go/bin/go",
+          "exit_code": 0,
+          "env": "GOENV=off GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off CGO_ENABLED=0",
+          "note": "固定提交目标函数原文 + 最小 stub + stdlib 断言，Go 1.26.0 离线实测；不是原仓 go test，不冒充上游测试通过。",
+          "module": "isolated-cobra-args",
+          "command": "go test -json -count=1 -run '^(TestNoArgs|TestOnlyValidArgs|TestMaximumNArgs|TestExactArgs|TestMatchAll)$' .",
+          "tests_run": [
+            "TestMaximumNArgs"
+          ],
+          "tests_passed": 1,
+          "subtests_passed": 0
+        }
+      },
+      "training_eligible": false
+    },
+    {
+      "id": "GO-03",
+      "repo": "spf13/cobra",
+      "commit": "7e347144575b042e329f09a3d14110197f6d293a",
+      "path_type": "error",
+      "locator": "args.go::NoArgs",
+      "file": "args.go",
+      "symbol": "NoArgs",
+      "source_blob_sha": "7bf8c389f1f5db19216a265d23b5b21c9e12cfec",
+      "source_quote": [
+        "func NoArgs(cmd *Command, args []string) error {",
+        "return fmt.Errorf(\"unknown command %q for %q\", args[0], cmd.CommandPath())"
+      ],
+      "behavior": "NoArgs 在 0 个位置参数时通过，任一传入位置参数（包括带 ValidArgs 的命令）返回 unknown command 错误。",
+      "upstream_test_file": "args_test.go",
+      "upstream_test_blob_sha": "7d75e16c4f2a9e3e9f9218b5b637773e40467f77",
+      "upstream_tests": [
+        "TestNoArgs",
+        "TestNoArgs_WithArgs",
+        "TestNoArgs_WithValid_WithArgs"
+      ],
+      "upstream_test_quote": [
+        "c := getCommand(NoArgs, false)",
+        "noArgsWithArgs(err, t, \"one\")"
+      ],
+      "upstream_test_command": "go test -count=1 -run '^(TestNoArgs|TestNoArgs_WithArgs|TestNoArgs_WithValid_WithArgs)$' .",
+      "execution": {
+        "status": "NOT_EXECUTED",
+        "repo_go_test_executed": false,
+        "blockers": [
+          "CLONE_DNS_FAILURE",
+          "MODULE_CACHE_OFFLINE"
+        ],
+        "reason": "重跑 git clone --depth 1 仍被沙箱 DNS 阻断（exit 128，Could not resolve host: github.com），无本地 clone，无法在原仓执行上游 go test；仅提供下列 Go 1.26.0 目标级隔离实测。",
+        "upstream_test_status": "NOT_EXECUTED",
+        "isolated_go126_harness": {
+          "status": "PASS",
+          "kind": "isolated_target_harness_not_upstream_suite",
+          "go_version": "go1.26.0",
+          "go_binary": "/home/guzhujushi/.local/go/bin/go",
+          "exit_code": 0,
+          "env": "GOENV=off GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off CGO_ENABLED=0",
+          "note": "固定提交目标函数原文 + 最小 stub + stdlib 断言，Go 1.26.0 离线实测；不是原仓 go test，不冒充上游测试通过。",
+          "module": "isolated-cobra-args",
+          "command": "go test -json -count=1 -run '^(TestNoArgs|TestOnlyValidArgs|TestMaximumNArgs|TestExactArgs|TestMatchAll)$' .",
+          "tests_run": [
+            "TestNoArgs"
+          ],
+          "tests_passed": 1,
+          "subtests_passed": 0
+        }
+      },
+      "training_eligible": false
+    },
+    {
+      "id": "GO-04",
+      "repo": "spf13/cobra",
+      "commit": "7e347144575b042e329f09a3d14110197f6d293a",
+      "path_type": "normal",
+      "locator": "args.go::OnlyValidArgs",
+      "file": "args.go",
+      "symbol": "OnlyValidArgs",
+      "source_blob_sha": "7bf8c389f1f5db19216a265d23b5b21c9e12cfec",
+      "source_quote": [
+        "func OnlyValidArgs(cmd *Command, args []string) error {",
+        "validArgs = append(validArgs, strings.SplitN(v, \"\\t\", 2)[0])",
+        "return fmt.Errorf(\"invalid argument %q for %q%s\", v, cmd.CommandPath(), cmd.findSuggestions(args[0]))"
+      ],
+      "behavior": "OnlyValidArgs 接受 ValidArgs 中声明的参数（支持 tab 后的描述文本）；非法参数返回带建议后缀的错误（伴随错误路径测试）。",
+      "upstream_test_file": "args_test.go",
+      "upstream_test_blob_sha": "7d75e16c4f2a9e3e9f9218b5b637773e40467f77",
+      "upstream_tests": [
+        "TestOnlyValidArgs",
+        "TestOnlyValidArgs_WithInvalidArgs"
+      ],
+      "upstream_test_quote": [
+        "output, err := executeCommand(c, \"one\", \"two\")",
+        "validOnlyWithInvalidArgs(err, t)"
+      ],
+      "upstream_test_command": "go test -count=1 -run '^(TestOnlyValidArgs|TestOnlyValidArgs_WithInvalidArgs)$' .",
+      "execution": {
+        "status": "NOT_EXECUTED",
+        "repo_go_test_executed": false,
+        "blockers": [
+          "CLONE_DNS_FAILURE",
+          "MODULE_CACHE_OFFLINE"
+        ],
+        "reason": "重跑 git clone --depth 1 仍被沙箱 DNS 阻断（exit 128，Could not resolve host: github.com），无本地 clone，无法在原仓执行上游 go test；仅提供下列 Go 1.26.0 目标级隔离实测。",
+        "upstream_test_status": "NOT_EXECUTED",
+        "isolated_go126_harness": {
+          "status": "PASS",
+          "kind": "isolated_target_harness_not_upstream_suite",
+          "go_version": "go1.26.0",
+          "go_binary": "/home/guzhujushi/.local/go/bin/go",
+          "exit_code": 0,
+          "env": "GOENV=off GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off CGO_ENABLED=0",
+          "note": "固定提交目标函数原文 + 最小 stub + stdlib 断言，Go 1.26.0 离线实测；不是原仓 go test，不冒充上游测试通过。",
+          "module": "isolated-cobra-args",
+          "command": "go test -json -count=1 -run '^(TestNoArgs|TestOnlyValidArgs|TestMaximumNArgs|TestExactArgs|TestMatchAll)$' .",
+          "tests_run": [
+            "TestOnlyValidArgs",
+            "TestMatchAll"
+          ],
+          "tests_passed": 2,
+          "subtests_passed": 0
+        }
+      },
+      "training_eligible": false
+    },
+    {
+      "id": "GO-05",
+      "repo": "gin-gonic/gin",
+      "commit": "83c3daf63456e7c05774e27678c345cad2f11a8d",
+      "path_type": "normal",
+      "locator": "render/reader.go::(Reader).Render",
+      "file": "render/reader.go",
+      "symbol": "(Reader).Render",
+      "source_blob_sha": "bc34a59620ba797a58ad73bfef7f897297316925",
+      "source_quote": [
+        "func (r Reader) Render(w http.ResponseWriter) (err error) {",
+        "maps.Copy(headers, r.Headers)",
+        "headers[\"Content-Length\"] = strconv.FormatInt(r.ContentLength, 10)",
+        "_, err = io.Copy(w, r.Reader)"
+      ],
+      "related_symbols": [
+        "maps.Copy",
+        "writeHeaders",
+        "WriteContentType"
+      ],
+      "behavior": "Reader.Render 写入 Content-Type/自定义 headers 与正文；ContentLength>=0 时先复制调用方 headers 再添加 Content-Length，避免修改调用方 map 或泄漏旧长度。",
+      "upstream_test_file": "render/reader_test.go",
+      "upstream_test_blob_sha": "366aee114b11454b04a328eab178c979930c3a14",
+      "upstream_tests": [
+        "TestReaderRenderNoHeaders",
+        "TestReaderRenderDoesNotMutateHeaders",
+        "TestReaderRenderNoStaleContentLengthOnMapReuse"
+      ],
+      "upstream_test_quote": [
+        "require.NoError(t, err)",
+        "require.NotContains(t, headers, \"Content-Length\", \"caller's headers map must stay read-only\")"
+      ],
+      "upstream_test_command": "go test -count=1 -run '^(TestReaderRenderNoHeaders|TestReaderRenderDoesNotMutateHeaders|TestReaderRenderNoStaleContentLengthOnMapReuse)$' ./render",
+      "execution": {
+        "status": "NOT_EXECUTED",
+        "repo_go_test_executed": false,
+        "blockers": [
+          "CLONE_DNS_FAILURE",
+          "MODULE_CACHE_OFFLINE"
+        ],
+        "reason": "重跑 git clone --depth 1 仍被沙箱 DNS 阻断（exit 128，Could not resolve host: github.com），无本地 clone，无法在原仓执行上游 go test；仅提供下列 Go 1.26.0 目标级隔离实测。",
+        "upstream_test_status": "NOT_EXECUTED",
+        "isolated_go126_harness": {
+          "status": "PASS",
+          "kind": "isolated_target_harness_not_upstream_suite",
+          "go_version": "go1.26.0",
+          "go_binary": "/home/guzhujushi/.local/go/bin/go",
+          "exit_code": 0,
+          "env": "GOENV=off GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off CGO_ENABLED=0",
+          "note": "固定提交目标函数原文 + 最小 stub + stdlib 断言，Go 1.26.0 离线实测；不是原仓 go test，不冒充上游测试通过。",
+          "module": "isolated-gin-targets",
+          "command": "go test -json -count=1 ./...",
+          "tests_run": [
+            "TestReaderRenderNoHeaders",
+            "TestReaderRenderDoesNotMutateHeaders",
+            "TestReaderRenderNoStaleContentLengthOnMapReuse",
+            "TestReaderRenderConcurrentSharedHeaders"
+          ],
+          "tests_passed": 4,
+          "subtests_passed": 0
+        }
+      },
+      "training_eligible": false
+    },
+    {
+      "id": "GO-06",
+      "repo": "gin-gonic/gin",
+      "commit": "83c3daf63456e7c05774e27678c345cad2f11a8d",
+      "path_type": "boundary",
+      "locator": "path.go::cleanPath",
+      "file": "path.go",
+      "symbol": "cleanPath",
+      "related_symbols": [
+        "bufApp"
+      ],
+      "source_blob_sha": "672213d114d1b7d0198149228e5035001e0ecb22",
+      "source_quote": [
+        "func cleanPath(p string) string {",
+        "if p == \"\" {",
+        "return string(buf[:w])"
+      ],
+      "behavior": "cleanPath 将空路径规范为 \"/\"，合并重复斜杠、消除 \".\" 与 \"..\"、保留尾斜杠，并覆盖 1234 长度级长路径边界。",
+      "upstream_test_file": "path_test.go",
+      "upstream_test_blob_sha": "ad3b7a1b4d1c98d4834dc56cd5336dba454bfba6",
+      "upstream_tests": [
+        "TestPathClean",
+        "TestPathCleanLong"
+      ],
+      "related_tests": [
+        "TestRemoveRepeatedChar"
+      ],
+      "upstream_test_quote": [
+        "assert.Equal(t, test.result, cleanPath(test.path))",
+        "cleanTests := genLongPaths()"
+      ],
+      "upstream_test_command": "go test -count=1 -run '^(TestPathClean|TestPathCleanLong)$' .",
+      "execution": {
+        "status": "NOT_EXECUTED",
+        "repo_go_test_executed": false,
+        "blockers": [
+          "CLONE_DNS_FAILURE",
+          "MODULE_CACHE_OFFLINE"
+        ],
+        "reason": "重跑 git clone --depth 1 仍被沙箱 DNS 阻断（exit 128，Could not resolve host: github.com），无本地 clone，无法在原仓执行上游 go test；仅提供下列 Go 1.26.0 目标级隔离实测。",
+        "upstream_test_status": "NOT_EXECUTED",
+        "isolated_go126_harness": {
+          "status": "PASS",
+          "kind": "isolated_target_harness_not_upstream_suite",
+          "go_version": "go1.26.0",
+          "go_binary": "/home/guzhujushi/.local/go/bin/go",
+          "exit_code": 0,
+          "env": "GOENV=off GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off CGO_ENABLED=0",
+          "note": "固定提交目标函数原文 + 最小 stub + stdlib 断言，Go 1.26.0 离线实测；不是原仓 go test，不冒充上游测试通过。",
+          "module": "isolated-gin-targets",
+          "command": "go test -json -count=1 ./...",
+          "tests_run": [
+            "TestPathClean",
+            "TestPathCleanLong",
+            "TestRemoveRepeatedChar"
+          ],
+          "tests_passed": 3,
+          "subtests_passed": 5
+        }
+      },
+      "training_eligible": false
+    },
+    {
+      "id": "GO-07",
+      "repo": "gin-gonic/gin",
+      "commit": "83c3daf63456e7c05774e27678c345cad2f11a8d",
+      "path_type": "boundary",
+      "locator": "utils.go::safeInt8",
+      "file": "utils.go",
+      "symbol": "safeInt8",
+      "source_blob_sha": "372c700a22ab1e7b6dd48711466811c4088c148f",
+      "source_quote": [
+        "func safeInt8(n int) int8 {",
+        "return int8(min(n, math.MaxInt8))"
+      ],
+      "behavior": "safeInt8 将 int 饱和转换到 int8 上限，覆盖 0、普通正值与超出 MaxInt8 的边界。",
+      "upstream_test_file": "utils_test.go",
+      "upstream_test_blob_sha": "fa3f233d808e1165015eac319f7244cf6349c17d",
+      "upstream_tests": [
+        "TestSafeInt8"
+      ],
+      "upstream_test_quote": [
+        "assert.Equal(t, int8(math.MaxInt8), safeInt8(int(math.MaxInt8)+123))"
+      ],
+      "upstream_test_command": "go test -count=1 -run '^TestSafeInt8$' .",
+      "execution": {
+        "status": "NOT_EXECUTED",
+        "repo_go_test_executed": false,
+        "blockers": [
+          "CLONE_DNS_FAILURE",
+          "MODULE_CACHE_OFFLINE"
+        ],
+        "reason": "重跑 git clone --depth 1 仍被沙箱 DNS 阻断（exit 128，Could not resolve host: github.com），无本地 clone，无法在原仓执行上游 go test；仅提供下列 Go 1.26.0 目标级隔离实测。",
+        "upstream_test_status": "NOT_EXECUTED",
+        "isolated_go126_harness": {
+          "status": "PASS",
+          "kind": "isolated_target_harness_not_upstream_suite",
+          "go_version": "go1.26.0",
+          "go_binary": "/home/guzhujushi/.local/go/bin/go",
+          "exit_code": 0,
+          "env": "GOENV=off GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off CGO_ENABLED=0",
+          "note": "固定提交目标函数原文 + 最小 stub + stdlib 断言，Go 1.26.0 离线实测；不是原仓 go test，不冒充上游测试通过。",
+          "module": "isolated-gin-targets",
+          "command": "go test -json -count=1 ./...",
+          "tests_run": [
+            "TestSafeInt8"
+          ],
+          "tests_passed": 1,
+          "subtests_passed": 0
+        }
+      },
+      "training_eligible": false
+    },
+    {
+      "id": "GO-08",
+      "repo": "gin-gonic/gin",
+      "commit": "83c3daf63456e7c05774e27678c345cad2f11a8d",
+      "path_type": "error",
+      "locator": "utils.go::(H).MarshalXML",
+      "file": "utils.go",
+      "symbol": "(H).MarshalXML",
+      "source_blob_sha": "372c700a22ab1e7b6dd48711466811c4088c148f",
+      "source_quote": [
+        "func (h H) MarshalXML(e *xml.Encoder, start xml.StartElement) error {",
+        "if err := e.EncodeToken(start); err != nil {",
+        "if err := e.EncodeElement(value, elem); err != nil {"
+      ],
+      "behavior": "H.MarshalXML 将 map 编码为 <map> 子元素；空 key 导致 xml 编码错误，writer 失败通过 EncodeToken/EncodeElement 错误返回。",
+      "upstream_test_file": "utils_test.go",
+      "upstream_test_blob_sha": "fa3f233d808e1165015eac319f7244cf6349c17d",
+      "upstream_tests": [
+        "TestMarshalXMLforH",
+        "TestMarshalXMLEncodeTokenError",
+        "TestMarshalXMLforHSuccess"
+      ],
+      "upstream_test_quote": [
+        "assert.Error(t, e)",
+        "err := H{\"key\": \"value\"}.MarshalXML(enc, xml.StartElement{})"
+      ],
+      "upstream_test_command": "go test -count=1 -run '^(TestMarshalXMLforH|TestMarshalXMLEncodeTokenError|TestMarshalXMLforHSuccess)$' .",
+      "execution": {
+        "status": "NOT_EXECUTED",
+        "repo_go_test_executed": false,
+        "blockers": [
+          "CLONE_DNS_FAILURE",
+          "MODULE_CACHE_OFFLINE"
+        ],
+        "reason": "重跑 git clone --depth 1 仍被沙箱 DNS 阻断（exit 128，Could not resolve host: github.com），无本地 clone，无法在原仓执行上游 go test；仅提供下列 Go 1.26.0 目标级隔离实测。",
+        "upstream_test_status": "NOT_EXECUTED",
+        "isolated_go126_harness": {
+          "status": "PASS",
+          "kind": "isolated_target_harness_not_upstream_suite",
+          "go_version": "go1.26.0",
+          "go_binary": "/home/guzhujushi/.local/go/bin/go",
+          "exit_code": 0,
+          "env": "GOENV=off GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off CGO_ENABLED=0",
+          "note": "固定提交目标函数原文 + 最小 stub + stdlib 断言，Go 1.26.0 离线实测；不是原仓 go test，不冒充上游测试通过。",
+          "module": "isolated-gin-targets",
+          "command": "go test -json -count=1 ./...",
+          "tests_run": [
+            "TestMarshalXMLforH",
+            "TestMarshalXMLforHSuccess",
+            "TestMarshalXMLEncodeTokenError"
+          ],
+          "tests_passed": 3,
+          "subtests_passed": 0
+        }
+      },
+      "training_eligible": false
+    },
+    {
+      "id": "GO-09",
+      "repo": "labstack/echo",
+      "commit": "207d69645f7c30977d507021d4cf68d604fdaca1",
+      "path_type": "normal",
+      "locator": "scheme.go::ExtractSchemeFromHeaders",
+      "file": "scheme.go",
+      "symbol": "ExtractSchemeFromHeaders",
+      "related_symbols": [
+        "extractScheme",
+        "isTrustedPeer",
+        "schemeFromHeaders",
+        "canonicalProto"
+      ],
+      "source_blob_sha": "1ba4d642b3875399114a3fb35c7f2885c924a2f1",
+      "source_quote": [
+        "func ExtractSchemeFromHeaders(options ...TrustOption) SchemeExtractor {",
+        "func extractScheme(req *http.Request, checker *ipChecker) string {",
+        "if !isTrustedPeer(req.RemoteAddr, checker) {",
+        "return schemeFromHeaders(req)"
+      ],
+      "behavior": "ExtractSchemeFromHeaders 在 TLS 时返回 https；仅在直连 peer 受信时读取转发头；不受信 peer 一律 http；canonicalProto 拒绝非法协议值。",
+      "upstream_test_file": "scheme_test.go",
+      "upstream_test_blob_sha": "07298ec02916a3f87323dbf108cf86d368ebb42f",
+      "upstream_tests": [
+        "TestExtractSchemeFromHeaders"
+      ],
+      "related_tests": [
+        "TestExtractSchemeDirect",
+        "TestLegacySchemeExtractor"
+      ],
+      "upstream_test_quote": [
+        "assert.Equal(t, tc.expect, ExtractSchemeFromHeaders(tc.givenOptions...)(req))",
+        "assert.Equal(t, tc.expect, ExtractSchemeDirect()(req))"
+      ],
+      "upstream_test_command": "go test -count=1 -run '^(TestExtractSchemeFromHeaders|TestExtractSchemeDirect|TestLegacySchemeExtractor)$' .",
+      "execution": {
+        "status": "NOT_EXECUTED",
+        "repo_go_test_executed": false,
+        "blockers": [
+          "CLONE_DNS_FAILURE",
+          "MODULE_CACHE_OFFLINE"
+        ],
+        "reason": "重跑 git clone --depth 1 仍被沙箱 DNS 阻断（exit 128，Could not resolve host: github.com），无本地 clone，无法在原仓执行上游 go test；仅提供下列 Go 1.26.0 目标级隔离实测。",
+        "upstream_test_status": "NOT_EXECUTED",
+        "isolated_go126_harness": {
+          "status": "PASS",
+          "kind": "isolated_target_harness_not_upstream_suite",
+          "go_version": "go1.26.0",
+          "go_binary": "/home/guzhujushi/.local/go/bin/go",
+          "exit_code": 0,
+          "env": "GOENV=off GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off CGO_ENABLED=0",
+          "note": "固定提交目标函数原文 + 最小 stub + stdlib 断言，Go 1.26.0 离线实测；不是原仓 go test，不冒充上游测试通过。",
+          "module": "isolated-echo-targets",
+          "command": "go test -json -count=1 ./...",
+          "tests_run": [
+            "TestExtractSchemeFromHeaders",
+            "TestExtractSchemeDirect"
+          ],
+          "tests_passed": 2,
+          "subtests_passed": 14
+        }
+      },
+      "training_eligible": false
+    },
+    {
+      "id": "GO-10",
+      "repo": "labstack/echo",
+      "commit": "207d69645f7c30977d507021d4cf68d604fdaca1",
+      "path_type": "boundary",
+      "locator": "response.go::(Response).WriteHeader",
+      "file": "response.go",
+      "symbol": "(Response).WriteHeader",
+      "related_symbols": [
+        "isInformationalStatus"
+      ],
+      "source_blob_sha": "01970a7d208b6593ecb12ad053d02aed07b7f4bc",
+      "source_quote": [
+        "func (r *Response) WriteHeader(code int) {",
+        "if isInformationalStatus(code) {",
+        "return code >= 100 && code < 200 && code != http.StatusSwitchingProtocols"
+      ],
+      "behavior": "Response.WriteHeader 将 1xx（101 除外）信息状态直接透传且不提交；随后 201 最终状态正常提交，覆盖状态码边界 100/101/199/200。",
+      "upstream_test_file": "response_test.go",
+      "upstream_test_blob_sha": "41117d1478fa15b183360c29bf4a8f1f3952d891",
+      "upstream_tests": [
+        "TestResponse_WriteHeader_Informational"
+      ],
+      "related_tests": [
+        "TestHeadResponseWriter_WriteHeader_Informational"
+      ],
+      "upstream_test_quote": [
+        "c.Response().WriteHeader(http.StatusEarlyHints)",
+        "assert.False(t, committedAfter1xx)",
+        "assert.Equal(t, []int{http.StatusEarlyHints}, informational)"
+      ],
+      "upstream_test_command": "go test -count=1 -run '^(TestResponse_WriteHeader_Informational|TestHeadResponseWriter_WriteHeader_Informational)$' .",
+      "execution": {
+        "status": "NOT_EXECUTED",
+        "repo_go_test_executed": false,
+        "blockers": [
+          "CLONE_DNS_FAILURE",
+          "MODULE_CACHE_OFFLINE"
+        ],
+        "reason": "重跑 git clone --depth 1 仍被沙箱 DNS 阻断（exit 128，Could not resolve host: github.com），无本地 clone，无法在原仓执行上游 go test；仅提供下列 Go 1.26.0 目标级隔离实测。",
+        "upstream_test_status": "NOT_EXECUTED",
+        "isolated_go126_harness": {
+          "status": "PASS",
+          "kind": "isolated_target_harness_not_upstream_suite",
+          "go_version": "go1.26.0",
+          "go_binary": "/home/guzhujushi/.local/go/bin/go",
+          "exit_code": 0,
+          "env": "GOENV=off GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off CGO_ENABLED=0",
+          "note": "固定提交目标函数原文 + 最小 stub + stdlib 断言，Go 1.26.0 离线实测；不是原仓 go test，不冒充上游测试通过。",
+          "module": "isolated-echo-targets",
+          "command": "go test -json -count=1 ./...",
+          "tests_run": [
+            "TestResponse_WriteHeader_Informational"
+          ],
+          "tests_passed": 1,
+          "subtests_passed": 0
+        }
+      },
+      "training_eligible": false
+    },
+    {
+      "id": "GO-11",
+      "repo": "labstack/echo",
+      "commit": "207d69645f7c30977d507021d4cf68d604fdaca1",
+      "path_type": "error",
+      "locator": "rfc9457.go::ProblemDetailsHTTPErrorHandler",
+      "file": "rfc9457.go",
+      "symbol": "ProblemDetailsHTTPErrorHandler",
+      "source_blob_sha": "a4df58a7182e4664672fb140ce72d1602337a950",
+      "source_quote": [
+        "func ProblemDetailsHTTPErrorHandler(exposeError bool) HTTPErrorHandler {",
+        "case errors.As(err, &pe):",
+        "case errors.As(err, &pder):",
+        "problem := *pe",
+        "problem.Status = http.StatusInternalServerError"
+      ],
+      "behavior": "ProblemDetailsHTTPErrorHandler 按 *ProblemError、ProblemErrorer、HTTPStatusCoder/HTTPError、普通 error 的优先级映射为 RFC 9457 JSON；在副本上补默认值，处理 HEAD/已提交响应。",
+      "upstream_test_file": "rfc9457_test.go",
+      "upstream_test_blob_sha": "aa871e82c0ab0b6399f7662dab724c2c864a2f7c",
+      "upstream_tests": [
+        "TestProblemDetailsHTTPErrorHandler",
+        "TestProblemDetailsHTTPErrorHandler_CommittedResponse",
+        "TestProblemDetailsHTTPErrorHandler_DoesNotMutateSharedProblem"
+      ],
+      "upstream_test_quote": [
+        "e.HTTPErrorHandler = ProblemDetailsHTTPErrorHandler(tc.givenExposeError)",
+        "errHandler(c, errors.New(\"my_error\"))",
+        "assert.Equal(t, original, *sentinel)"
+      ],
+      "upstream_test_command": "go test -count=1 -run '^(TestProblemDetailsHTTPErrorHandler|TestProblemDetailsHTTPErrorHandler_CommittedResponse|TestProblemDetailsHTTPErrorHandler_DoesNotMutateSharedProblem)$' .",
+      "execution": {
+        "status": "NOT_EXECUTED",
+        "repo_go_test_executed": false,
+        "blockers": [
+          "CLONE_DNS_FAILURE",
+          "MODULE_CACHE_OFFLINE"
+        ],
+        "reason": "重跑 git clone --depth 1 仍被沙箱 DNS 阻断（exit 128，Could not resolve host: github.com），无本地 clone，无法在原仓执行上游 go test；仅提供下列 Go 1.26.0 目标级隔离实测。",
+        "upstream_test_status": "NOT_EXECUTED",
+        "isolated_go126_harness": {
+          "status": "PASS",
+          "kind": "isolated_target_harness_not_upstream_suite",
+          "go_version": "go1.26.0",
+          "go_binary": "/home/guzhujushi/.local/go/bin/go",
+          "exit_code": 0,
+          "env": "GOENV=off GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off CGO_ENABLED=0",
+          "note": "固定提交目标函数原文 + 最小 stub + stdlib 断言，Go 1.26.0 离线实测；不是原仓 go test，不冒充上游测试通过。",
+          "module": "isolated-echo-targets",
+          "command": "go test -json -count=1 ./...",
+          "tests_run": [
+            "TestProblemDetailsHTTPErrorHandler",
+            "TestProblemDetailsHTTPErrorHandler_CommittedResponse",
+            "TestProblemDetailsHTTPErrorHandler_DoesNotMutateSharedProblem",
+            "TestProblemDetailsHTTPErrorHandler_WrappedHTTPErrorHEAD"
+          ],
+          "tests_passed": 4,
+          "subtests_passed": 0
+        }
+      },
+      "training_eligible": false
+    },
+    {
+      "id": "GO-12",
+      "repo": "labstack/echo",
+      "commit": "207d69645f7c30977d507021d4cf68d604fdaca1",
+      "path_type": "error",
+      "locator": "binder.go::(ValueBinder).ints",
+      "file": "binder.go",
+      "symbol": "(ValueBinder).ints",
+      "related_symbols": [
+        "intsValue",
+        "uints",
+        "floats"
+      ],
+      "source_blob_sha": "f158e3ea787b1c0bbee4737f1070ded952508f18",
+      "source_quote": [
+        "func (b *ValueBinder) ints(sourceParam string, values []string, dest any) *ValueBinder {",
+        "errorsBefore := len(b.errors)",
+        "if len(b.errors) == errorsBefore {",
+        "*d = tmp"
+      ],
+      "behavior": "ValueBinder.ints 在 FailFast(false) 且先前已有错误时，仍按调用前错误数决定是否写入合法 int 切片；同模板覆盖 uints/floats，错误时不覆盖调用方切片。",
+      "upstream_test_file": "binder_test.go",
+      "upstream_test_blob_sha": "01f047baf2c77ab1cee88d592e5addf22578745d",
+      "upstream_tests": [
+        "TestValueBinder_FailFastFalseBindsValidSlicesAfterError"
+      ],
+      "upstream_test_quote": [
+        "errs := QueryParamsBinder(c).FailFast(false).",
+        "assert.Equal(t, []int{1, 2}, ints)",
+        "assert.Len(t, errs, 1)"
+      ],
+      "upstream_test_command": "go test -count=1 -run '^TestValueBinder_FailFastFalseBindsValidSlicesAfterError$' .",
+      "execution": {
+        "status": "NOT_EXECUTED",
+        "repo_go_test_executed": false,
+        "blockers": [
+          "CLONE_DNS_FAILURE",
+          "MODULE_CACHE_OFFLINE"
+        ],
+        "reason": "重跑 git clone --depth 1 仍被沙箱 DNS 阻断（exit 128，Could not resolve host: github.com），无本地 clone，无法在原仓执行上游 go test；仅提供下列 Go 1.26.0 目标级隔离实测。",
+        "upstream_test_status": "NOT_EXECUTED",
+        "isolated_go126_harness": {
+          "status": "PASS",
+          "kind": "isolated_target_harness_not_upstream_suite",
+          "go_version": "go1.26.0",
+          "go_binary": "/home/guzhujushi/.local/go/bin/go",
+          "exit_code": 0,
+          "env": "GOENV=off GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off CGO_ENABLED=0",
+          "note": "固定提交目标函数原文 + 最小 stub + stdlib 断言，Go 1.26.0 离线实测；不是原仓 go test，不冒充上游测试通过。",
+          "module": "isolated-echo-targets",
+          "command": "go test -json -count=1 ./...",
+          "tests_run": [
+            "TestValueBinder_FailFastFalseBindsValidSlicesAfterError"
+          ],
+          "tests_passed": 1,
+          "subtests_passed": 0
+        }
+      },
+      "training_eligible": false
+    }
+  ],
+  "duplicate_fragment_index": {
+    "status": "initial_sampled_index_only",
+    "coverage": "12 target source fragments plus immediate helper blocks at pinned commits; repo-wide scan not run because shallow clones still fail under sandbox DNS",
+    "method": "去除空行与行首注释、折叠空白后，对 3~10 行模板做类型/转换/接收者占位规范化；计算 SHA-256。exact 表示规范化后完全一致，structural 仅表示控制流/消息骨架相同。",
+    "min_normalized_lines": 3,
+    "cross_repo_substantive_exact_duplicates_found": false,
+    "excluded": [
+      "通用测试循环 for/t.Run 脚手架",
+      "单关键字/单行 import 与断言"
+    ],
+    "clusters": [
+      {
+        "id": "DUP-GO-01",
+        "kind": "exact_after_type_and_conversion_normalization",
+        "priority": "high",
+        "normalized_sha256": "3de9449c95394eb1111e30e29d43195d3c7a5fbb28c7ddf13d75e1cf138cc8f4",
+        "normalized_lines": 10,
+        "occurrences": 12,
+        "repo": "labstack/echo",
+        "members": [
+          "binder.go::(ValueBinder).ints cases *[]int64/*[]int32/*[]int16/*[]int8/*[]int (5)",
+          "binder.go::(ValueBinder).uints cases *[]uint64/*[]uint32/*[]uint16/*[]uint8/*[]uint (5)",
+          "binder.go::(ValueBinder).floats cases *[]float64/*[]float32 (2)"
+        ],
+        "normalized_template": "tmp := make([]<T>, len(values))\nfor i, v := range values {\n    b.<CONVERT>(sourceParam, v, &tmp[i], <BITS>)\n    if b.failFast && b.errors != nil {\n        return b\n    }\n}\nif len(b.errors) == errorsBefore {\n    *d = tmp\n}",
+        "note": "同一 failFast/errorsBefore 切片写入模板在 3 个方法 12 个分支重复；候选抽象/表驱动重构点，但本轮不得改源码。"
+      },
+      {
+        "id": "DUP-GO-02",
+        "kind": "exact_after_source_variable_normalization",
+        "priority": "medium",
+        "normalized_sha256": "3a0ff4035d500bb78fee12919e85ed510e112d9bbe691cdb6086e4c6c0f96cbe",
+        "normalized_lines": 4,
+        "occurrences": 2,
+        "repo": "gin-gonic/gin",
+        "members": [
+          "path.go::cleanPath",
+          "path.go::removeRepeatedChar"
+        ],
+        "normalized_template": "if len(buf) == 0 {\n    return <SRC>[:w]\n}\nreturn string(buf[:w])",
+        "note": "两函数共享相同的懒分配缓冲区收尾返回块（仅源变量 p/s 不同）。"
+      },
+      {
+        "id": "DUP-GO-03",
+        "kind": "trivial_type_substituted_duplicate",
+        "priority": "low",
+        "normalized_sha256": "5efeb76a137053291b9a3a20c00d3f92fa71feddb327d373f150e93c9b7de488",
+        "normalized_lines": 3,
+        "occurrences": 2,
+        "repo": "gin-gonic/gin",
+        "members": [
+          "utils.go::safeInt8",
+          "utils.go::safeUint16"
+        ],
+        "normalized_template": "func safe<T>(n int) <T> {\n    return <T>(min(n, math.Max<T>))\n}",
+        "note": "单表达式 clamp 包装；体积过小，仅登记不构成高价值重复。"
+      },
+      {
+        "id": "DUP-GO-04",
+        "kind": "structural_template_not_exact_clone",
+        "priority": "medium",
+        "normalized_sha256": "29e2df91376b57523100c627fa4ec8c5a6b4e721036f118e951abe1f0a085e2b",
+        "normalized_lines": 6,
+        "occurrences": 4,
+        "repo": "spf13/cobra",
+        "members": [
+          "args.go::MinimumNArgs",
+          "args.go::MaximumNArgs",
+          "args.go::ExactArgs",
+          "args.go::RangeArgs"
+        ],
+        "normalized_template": "return func(cmd *Command, args []string) error {\n    if <LEN_PREDICATE> {\n        return fmt.Errorf(<FORMAT>, <ARGS>)\n    }\n    return nil\n}",
+        "note": "比较运算符与 fmt.Errorf 参数不同；属结构模板，不冒充逐字克隆。"
+      },
+      {
+        "id": "DUP-GO-05",
+        "kind": "structural_template_not_exact_clone",
+        "priority": "medium",
+        "normalized_sha256": "4ac1a20d96046d274569b02c8988335cff1c839973bd93f46e220420480bc0a1",
+        "normalized_lines": 4,
+        "occurrences": 2,
+        "repo": "labstack/echo",
+        "members": [
+          "response.go::(Response).Flush",
+          "response.go::(delayedStatusWriter).Flush"
+        ],
+        "normalized_template": "err := http.NewResponseController(<RW>).Flush()\nif err != nil && errors.Is(err, http.ErrNotSupported) {\n    panic(<ERR>)\n}",
+        "note": "相同 ResponseController.Flush 错误处理骨架；panic 表达式不同。"
+      }
+    ]
+  },
+  "limitations": [
+    "三仓 git clone --depth 1 在沙箱内均因 DNS 失败（exit 128，Could not resolve host: github.com），提权重试返回 approval request failed；未在 /tmp 得到可编译 clone。",
+    "候选源码、测试名与 blob SHA 通过 GitHub 只读连接器在固定 HEAD 读取；未替换/新增未批准源，也未把连接器读取冒充 git clone。",
+    "Go 1.26.0 安装于 ~/.local/go/bin/go，/usr/bin/go 仍为 1.22.2；gin/echo 的 go.mod 版本门禁在 Go 1.26.0 下不再报版本不足，但缺少源码与离线模块缓存，原仓 go test/build/vet 未执行。",
+    "12 个目标的上游测试状态均为 NOT_EXECUTED（无 clone）；另以固定提交目标函数原文 + 最小 stub 在 Go 1.26.0 离线运行 isolated target harness，共 12/12 目标通过，结果仅作目标级实测证据，不冒充原仓测试通过。",
+    "未执行原仓 go build ./...、go test ./...、go vet、race、CGO/build-tag 组合或全仓重复率扫描；相关状态未证实。",
+    "12 个目标仅为候选取样，未经人工复审，不得视为 Verified/Reusable/正式安装或训练合格。"
+  ],
+  "execution_semantics": "execution.status / upstream_test_status 仅指原仓上游 go test；isolated_go126_harness 是固定提交目标函数原文 + 最小 stub + stdlib 断言在真实 Go 1.26.0 下的隔离实测，不是原仓 go test，也不冒充上游测试通过。"
+}
