@@ -31,6 +31,7 @@ from .language_adapters.go import (
     LANGUAGE,
     bind_go_row,
     go_profile_description,
+    probe_go_toolchain,
     register_go_profile,
     select_go,
     validate_go_row_binding,
@@ -532,13 +533,44 @@ def _evaluate_go_acceptance(parsed, runner):
                  {"case_results": summaries})
 
 
-def _go_acceptance_gate(candidate, *, runner=None):
+class _PinnedGoAcceptance(g16.GoAcceptance):
+    """Enter the Go1-GO6 fixture with a pre-discovered Go binary."""
+
+    def __init__(self, binary):
+        self._preferred_go = binary
+
+    def __enter__(self):
+        original = g16.which
+        g16.which = (
+            lambda name: self._preferred_go if name == "go" else original(name)
+        )
+        try:
+            return super().__enter__()
+        finally:
+            g16.which = original
+
+
+def _acceptance_runner(candidate, selection):
+    expected = (selection.toolchain_version if selection is not None
+                else _attempted_profile(candidate).get("toolchain_version"))
+    if (isinstance(expected, str) and expected
+            and expected == expected.strip()):
+        try:
+            discovered = probe_go_toolchain(expected)
+        except ProfileRegistryError:
+            discovered = None
+        if discovered is not None and discovered.verified and discovered.binary:
+            return _PinnedGoAcceptance(discovered.binary)
+    return g16.GoAcceptance()
+
+
+def _go_acceptance_gate(candidate, *, runner=None, selection=None):
     parsed, problem = _go_acceptance_inputs(candidate)
     if problem is not None:
         return problem
     try:
         if runner is None:
-            with g16.GoAcceptance() as active:
+            with _acceptance_runner(candidate, selection) as active:
                 return _evaluate_go_acceptance(parsed, active)
         return _evaluate_go_acceptance(parsed, runner)
     except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
@@ -1094,7 +1126,9 @@ def run_chain(chain, candidate, *, exclusion_table=None, go_binary=None,
     if criterion_gate.status != PASS:
         _append_not_run(gates, 2, f"criterion gate {criterion_gate.code}")
         return _decision(chain, profile_identity, gates)
-    go_gate = _go_acceptance_gate(candidate, runner=acceptance_runner)
+    go_gate = _go_acceptance_gate(
+        candidate, runner=acceptance_runner, selection=selection,
+    )
     gates.append(go_gate)
     if go_gate.status != PASS:
         _append_not_run(gates, 3, f"GO acceptance gate {go_gate.code}")

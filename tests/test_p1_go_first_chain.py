@@ -1,5 +1,7 @@
 """P1-01e tests against local Go source and detached release fixtures."""
 import json
+import os
+import re
 import shutil
 import subprocess
 import unittest
@@ -12,7 +14,12 @@ from unittest.mock import patch
 from data_factory import go_first_chain as go
 from data_factory.contamination import ExclusionTable
 from data_factory.go1_6_acceptance import GoAcceptance
-from data_factory.language_adapters.go import go_profile_description, register_go_profile, select_go
+from data_factory.language_adapters.go import (
+    go_profile_description,
+    probe_go_toolchain,
+    register_go_profile,
+    select_go,
+)
 from data_factory.profile_registry import Registry
 from data_factory.real_repo_fim import sha256_text
 
@@ -40,20 +47,57 @@ func TestAward(t *testing.T) {
 }
 
 
+_GO_VERSION = re.compile(r"go version\s+(go\S+)\s+(\S+)/(\S+)")
+
+
+def find_go_toolchain(description):
+    candidates = [
+        Path.home() / ".local" / "go" / "bin" / "go",
+        shutil.which("go"),
+        shutil.which("go", path=os.defpath),
+    ]
+    goroot = os.environ.get("GOROOT")
+    if goroot:
+        candidates.append(Path(goroot) / "bin" / "go")
+    for directory in (os.environ.get("GO_TOOLCHAIN_PATH") or "").split(os.pathsep):
+        if directory:
+            candidates.append(Path(directory) / "go")
+    seen = set()
+    for candidate in candidates:
+        if not candidate or not Path(candidate).is_file():
+            continue
+        resolved = Path(candidate).resolve()
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        completed = subprocess.run(
+            [str(candidate), "version"], capture_output=True, text=True,
+            env={"GOTOOLCHAIN": "local", "GOENV": "off"}, check=False, timeout=10,
+        )
+        match = _GO_VERSION.search(
+            (completed.stdout or "") + "\n" + (completed.stderr or ""))
+        if completed.returncode != 0 or match is None:
+            continue
+        version, goos, goarch = match.groups()
+        language = ".".join(version[2:].split(".")[:2])
+        if language != description.language_version:
+            continue
+        status = probe_go_toolchain(version)
+        if status.verified:
+            return status.binary, version, goos, goarch
+    raise RuntimeError(
+        f"P1-01e tests require an installed Go {description.language_version} toolchain"
+    )
+
+
 def make_profile():
-    binary = shutil.which("go")
-    if binary is None:
-        raise RuntimeError("P1-01e tests require an installed Go 1.22 toolchain")
-    version = subprocess.check_output(
-        [binary, "version"], text=True, env={"GOTOOLCHAIN": "local", "GOENV": "off"},
-        timeout=10,
-    ).split()
-    goos, goarch = version[3].split("/")
     description = go_profile_description()
+    binary, toolchain_version, goos, goarch = find_go_toolchain(description)
     target = {
-        "paths": [PATH], "profile_id": description.profile_id, "revision": 1,
-        "language": "Go", "language_version": "1.22", "rules_digest": description.rules_digest,
-        "toolchain_version": version[2], "dependency_digest": "d" * 64,
+        "paths": [PATH], "profile_id": description.profile_id, "revision": description.revision,
+        "language": description.language, "language_version": description.language_version,
+        "rules_digest": description.rules_digest,
+        "toolchain_version": toolchain_version, "dependency_digest": "d" * 64,
         "build_digest": "a" * 64, "scope_ref": "fixture:scope", "build_ref": "fixture:build",
         "evidence_refs": ["fixture:build"], "goos": goos, "goarch": goarch,
         "build_tags": [], "cgo_enabled": False, "replace_locked": True,
@@ -65,7 +109,7 @@ def make_profile():
     registry = Registry()
     register_go_profile(registry)
     selection = select_go(registry, snapshot, PATH, BUILD)
-    return {"snapshot": snapshot, "target_path": PATH, "build_target": BUILD}, selection
+    return {"snapshot": snapshot, "target_path": PATH, "build_target": BUILD}, selection, binary
 
 
 def make_candidate(profile):
@@ -84,8 +128,12 @@ def make_candidate(profile):
 class FirstChainTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.profile, cls.selection = make_profile()
-        cls.runner = cls.enterClassContext(GoAcceptance())
+        cls.profile, cls.selection, cls.go_binary = make_profile()
+        go_dir = str(Path(cls.go_binary).parent)
+        current_path = os.environ.get("PATH", "")
+        pinned_path = go_dir + (os.pathsep + current_path if current_path else "")
+        with patch.dict(os.environ, {"PATH": pinned_path}):
+            cls.runner = cls.enterClassContext(GoAcceptance())
 
     def setUp(self):
         self.candidate = make_candidate(self.profile)
@@ -120,7 +168,12 @@ class FirstChainTests(unittest.TestCase):
         verification = result["gates"][3]["details"]["verification"]
         self.assertEqual(verification["code"], "GO_TEST_PASSED")
         self.assertEqual(verification["test_name"], "TestAward")
-        self.assertEqual(result["profile"]["profile_id"], "go-1.22")
+        self.assertEqual(result["profile"]["profile_id"], "go-1.26")
+        self.assertEqual(result["profile"]["language_version"], "1.26")
+        self.assertEqual(
+            result["profile"]["toolchain_version"],
+            self.profile["snapshot"]["build_targets"][BUILD]["toolchain_version"],
+        )
         self.assertEqual(result["profile"]["binding"]["selection_digest"], self.selection.selection_digest)
         check_closed(self, result)
         self.assertEqual((result["network_calls"], result["teacher_calls"]), (0, 0))
@@ -258,6 +311,22 @@ class FirstChainTests(unittest.TestCase):
                 self.candidate["go"] = evidence
                 self.check_gate(self.run_candidate(), 2, "REJECT", code)
 
+    def test_toolchain_discovery_outside_path(self):
+        with TemporaryDirectory() as directory, patch.dict(
+                os.environ, {"PATH": directory}, clear=False):
+            result = go.run_completion_chain(
+                self.candidate, acceptance_runner=None, timeout=240,
+            ).to_dict()
+        self.assertEqual(result["terminal"], "PASS", result)
+        self.assertEqual(result["gates"][2]["status"], "PASS")
+        self.assertEqual(result["gates"][3]["status"], "PASS")
+        verification = result["gates"][3]["details"]["verification"]
+        self.assertEqual(
+            Path(verification["toolchain"]["binary"]).resolve(),
+            Path(self.go_binary).resolve(),
+        )
+        check_closed(self, result)
+
 
 def check_closed(test, result):
     test.assertIs(result["training_eligible"], False)
@@ -285,7 +354,7 @@ REVIEW = {"decision": "APPROVED", "rehearsal_only": True, "reviewer": "fixture-r
 class RehearsalTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        _, cls.selection = make_profile()
+        _, cls.selection, _ = make_profile()
 
     def setUp(self):
         self.rows = [
