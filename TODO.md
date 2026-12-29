@@ -278,15 +278,15 @@ Codex 在已批准工程范围内可自主连续开发/测试/诊断/修复，�
 
 ## 多语言 Profile 生产前定型（2026-12-28 提案，docs/MINARI_MULTILINGUAL_PROFILE_PRODUCTION_PROPOSAL.md）
 验收口径：每单定向测试；全部完成后 Muse 脚本串行跑一遍全量双模（常模→-O）。
-- [ ] P0-01a 旧证据库存清单与分桶（只读）— qwen
-- [ ] P0-01b 金样抽取与回放基线 — ds
-- [ ] P0-02a Registry 骨架+Selection 绑定 — sol medium
-- [ ] P0-02b Python 适配器接 Registry+逐行绑定 — ds
-- [ ] P0-02c 四组拒绝测试 — qwen
-- [ ] P0-03a receipt 结构+证据分域 — ds
-- [ ] P0-03b 正式策略入口 — ds
-- [ ] P0-04a L0 工具边界+L1 引用回填审计 — ds
-- [ ] P0-04b L2 类型方向/状态/权限检查 — sol medium
-- [ ] P0-05a PY1-6 验收集落地 — qwen
-- [ ] P0-05b Python completion/repair 首链接入 — ds
-- [ ] P0-06 发布前演练 — ds
+- [x] P0-01a 旧证据库存清单与分桶（只读）— qwen
+- [x] P0-01b 金样抽取与回放基线 — ds
+- [x] P0-02a Registry 骨架+Selection 绑定 — sol medium
+- [x] P0-02b Python 适配器接 Registry+逐行绑定 — ds
+- [x] P0-02c 四组拒绝测试 — qwen
+- [x] P0-03a receipt 结构+证据分域 — ds
+- [x] P0-03b 正式策略入口 — ds
+- [x] P0-04a L0 工具边界+L1 引用回填审计 — ds
+- [x] P0-04b L2 类型方向/状态/权限检查 — sol medium
+- [x] P0-05a PY1-6 验收集落地 — qwen
+- [x] P0-05b Python completion/repair 首链接入 — ds
+- [x] P0-06 发布前演练 — ds
