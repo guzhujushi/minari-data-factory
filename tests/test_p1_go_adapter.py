@@ -2,14 +2,17 @@
 
 Basis: docs/MINARI_MULTILINGUAL_PROFILE_PRODUCTION_PROPOSAL.md Go section and
 §5 toolchain table. These tests never touch the network, teacher APIs, ``.env``,
-secrets, or ``reports/data_factory/runs/``. Fake `go` scripts only exercise
-subprocess/JSON plumbing; the real-toolchain test runs only when `go` exists.
+secrets, or ``reports/data_factory/runs/``. Fake `go` scripts exercise injected
+degradation and subprocess/JSON plumbing; the real-toolchain test runs
+unconditionally against an installed Go 1.22 and never skips.
 """
 from __future__ import annotations
 
 import copy
 import hashlib
 import json
+import os
+import re
 import shutil
 import stat
 import subprocess
@@ -697,6 +700,10 @@ GO_FAIL_FILES = {
         "}\n"
     ),
 }
+GO_TYPE_ERROR_FILES = {
+    "add.go": "package fixture\n\nfunc Add(a, b int) int { return a + \"bad\" }\n",
+    "add_test.go": GO_PASS_FILES["add_test.go"],
+}
 
 
 def go_build_facts(**overrides):
@@ -765,6 +772,11 @@ class GoToolchainTests(GoAdapterTestBase):
         self.assertEqual(status.status, "UNKNOWN")
         self.assertEqual(status.code, "GO_TOOLCHAIN_MISSING")
         self.assertIn("go", status.reason)
+        empty_path = probe_go_toolchain("go1.22.5", env_path="")
+        self.assertEqual(empty_path.status, "UNKNOWN")
+        self.assertEqual(empty_path.code, "GO_TOOLCHAIN_MISSING")
+        self.assertIn("PATH=<empty>", empty_path.reason)
+        self.assertIn("no compile or test", empty_path.reason)
 
         result = verify_go_package(
             GO_PASS_FILES, package="fixture", test_name="TestAdd",
@@ -776,6 +788,35 @@ class GoToolchainTests(GoAdapterTestBase):
         self.assertEqual(result.command, ())
         self.assertEqual(result.event_count, 0)
         self.assertIn("no compile or test", result.reason)
+
+    def test_probe_uses_explicit_path_and_defpath_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            empty = Path(tmp) / "empty"
+            defbin = Path(tmp) / "defbin"
+            empty.mkdir()
+            defbin.mkdir()
+            fake, _ = make_fake_go(defbin, version="go1.22.5", mode="pass")
+            link = defbin / "go"
+            link.symlink_to(fake)
+            with mock.patch.dict(
+                    os.environ, {"PATH": str(empty), "GOROOT": ""},
+                    clear=False), mock.patch.object(
+                    go_adapter.os, "defpath", str(defbin)):
+                status = probe_go_toolchain("go1.22.5")
+                self.assertEqual(status.status, "READY")
+                self.assertEqual(status.binary, str(link))
+            with mock.patch.dict(
+                    os.environ, {"PATH": str(empty), "GOROOT": ""},
+                    clear=False), mock.patch.object(
+                    go_adapter.os, "defpath", str(empty)):
+                missing = probe_go_toolchain("go1.22.5")
+                self.assertEqual(missing.status, "UNKNOWN")
+                self.assertEqual(missing.code, "GO_TOOLCHAIN_MISSING")
+                self.assertIn("no compile or test", missing.reason)
+                self.assertIn(str(empty), missing.reason)
+                explicit = probe_go_toolchain("go1.22.5", env_path=str(empty))
+                self.assertEqual(explicit.code, "GO_TOOLCHAIN_MISSING")
+                self.assertIn(str(empty), explicit.reason)
 
     def test_version_mismatch_degrades_unknown_and_skips_test(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -883,43 +924,105 @@ class GoToolchainTests(GoAdapterTestBase):
             lambda: verify_go_package(
                 GO_PASS_FILES, package="fixture", test_name="TestAdd",
                 build_facts=go_build_facts(), timeout=0),
+            lambda: probe_go_toolchain("go1.22.5", env_path=123),
         ]
         for index, call in enumerate(invalid_calls):
             with self.subTest(index=index):
                 self.assert_code("INVALID_FIELD", call)
 
-    @unittest.skipUnless(shutil.which("go"), "go toolchain not installed")
     def test_real_go_toolchain_when_installed(self):
-        go = shutil.which("go")
+        candidates = [shutil.which("go"), shutil.which("go", path=os.defpath)]
+        goroot = os.environ.get("GOROOT")
+        if goroot:
+            candidates.append(str(Path(goroot) / "bin" / "go"))
+        go = next((path for path in candidates
+                   if path and Path(path).is_file()), None)
+        if go is None:
+            self.fail("real Go 1.22 toolchain is required; "
+                      "degradation paths are covered by injected fakes")
         version_output = subprocess.run(
             [go, "version"], capture_output=True, text=True, check=False)
+        self.assertEqual(version_output.returncode, 0, version_output.stderr)
         text = version_output.stdout + version_output.stderr
-        parts = text.split()
-        if len(parts) < 3 or not parts[2].startswith("go"):
-            self.skipTest("unrecognized go version output: " + text.strip())
-        actual = parts[2]
+        match = re.search(r"go version\s+(go\S+)", text)
+        if match is None:
+            self.fail("unrecognized go version output: " + text.strip())
+        actual = match.group(1)
         language = ".".join(actual[2:].split(".")[:2])
-        status = probe_go_toolchain(actual, go_binary=go)
+        self.assertEqual(
+            language, LANGUAGE_VERSION,
+            f"installed Go {actual} does not match profile Go {LANGUAGE_VERSION}")
+        status = probe_go_toolchain(actual)
         self.assertEqual(status.status, "READY")
+        self.assertTrue(status.available)
+        self.assertTrue(status.verified)
+        self.assertEqual(status.code, "GO_TOOLCHAIN_READY")
+        self.assertEqual(status.expected_version, actual)
+        self.assertEqual(status.actual_version, actual)
+        self.assertIsNotNone(status.binary)
+        go = status.binary
+        self.assertTrue(Path(go).is_file())
+        mismatch_version = ("go1.22.99" if actual != "go1.22.99"
+                            else "go1.22.98")
+        mismatch = probe_go_toolchain(mismatch_version, go_binary=go)
+        self.assertEqual(mismatch.status, "UNKNOWN")
+        self.assertTrue(mismatch.available)
+        self.assertFalse(mismatch.verified)
+        self.assertEqual(mismatch.code, "GO_TOOLCHAIN_VERSION_MISMATCH")
+        self.assertEqual(mismatch.actual_version, actual)
         goos = subprocess.run(
             [go, "env", "GOOS"], capture_output=True, text=True,
-            check=False).stdout.strip()
+            check=False)
         goarch = subprocess.run(
             [go, "env", "GOARCH"], capture_output=True, text=True,
-            check=False).stdout.strip()
+            check=False)
+        self.assertEqual(goos.returncode, 0, goos.stderr)
+        self.assertEqual(goarch.returncode, 0, goarch.stderr)
+        goos, goarch = goos.stdout.strip(), goarch.stdout.strip()
+        self.assertTrue(goos)
+        self.assertTrue(goarch)
         facts = go_build_facts(
             goos=goos, goarch=goarch, build_tags=[], toolchain_version=actual,
             language_version=language)
+        refused = verify_go_package(
+            GO_PASS_FILES, package="fixture", test_name="TestAdd",
+            build_facts=go_build_facts(
+                goos=goos, goarch=goarch, build_tags=[],
+                toolchain_version=mismatch_version,
+                language_version=language),
+            go_binary=go)
+        self.assertEqual(refused.status, "UNKNOWN")
+        self.assertFalse(refused.passed)
+        self.assertEqual(refused.code, "GO_TOOLCHAIN_VERSION_MISMATCH")
+        self.assertEqual(refused.command, ())
+        self.assertEqual(refused.event_count, 0)
         passed = verify_go_package(
             GO_PASS_FILES, package="fixture", test_name="TestAdd",
             build_facts=facts, go_binary=go)
         self.assertEqual(passed.status, "PASS")
         self.assertTrue(passed.passed)
+        self.assertEqual(passed.code, "GO_TEST_PASSED")
+        self.assertGreater(passed.event_count, 0)
+        self.assertEqual(passed.toolchain.actual_version, actual)
+        self.assertEqual(passed.command[0], go)
+        self.assertIn("-json", passed.command)
+        self.assertIn("-count=1", passed.command)
+        self.assertIn("^TestAdd$", passed.command)
+        self.assertEqual(passed.command[-1], ".")
         failed = verify_go_package(
             GO_FAIL_FILES, package="fixture", test_name="TestAdd",
             build_facts=facts, go_binary=go)
         self.assertEqual(failed.status, "FAIL")
         self.assertFalse(failed.passed)
+        self.assertEqual(failed.code, "GO_TEST_FAILED")
+        self.assertGreater(failed.event_count, 0)
+        compile_failed = verify_go_package(
+            GO_TYPE_ERROR_FILES, package="fixture", test_name="TestAdd",
+            build_facts=facts, go_binary=go)
+        self.assertEqual(compile_failed.status, "FAIL")
+        self.assertFalse(compile_failed.passed)
+        self.assertEqual(compile_failed.code, "GO_COMPILE_FAILED")
+        self.assertTrue(compile_failed.toolchain.verified)
 
 
 class GoBindingTests(GoAdapterTestBase):

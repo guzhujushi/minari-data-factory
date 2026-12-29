@@ -115,3 +115,41 @@
 - 未执行全量套件、D1/D2 与冻结审计（本单明确只跑定向 + 02b/02c 回归）；不以定向结果冒充全量结果。
 - `python -m py_compile data_factory/language_adapters/go.py tests/test_p1_go_adapter.py` 通过；`grep -nE '\b(flatten|chain|from_iterable)\b' data_factory/language_adapters/go.py` 无命中。
 - `git status --short` 显示本单三文件为未跟踪新增；无已跟踪文件修改；未执行 `git add`/`commit`/`push`；未读 `.env`/密钥；未调用教师 API。仓库中其他未跟踪 P1 适配器/测试文件为并行备料产物，本单未触碰。
+
+
+---
+
+## 更正记录：P1-01b 真实工具链切换实测（2026-12-29）
+
+> 依 AGENTS.md「历史报告只追加、不重写」，以上 P1-01a 原文保留；本段记录 Go 1.22 工具链安装后的复核与切换结果，并取代上文「本机 `go` 未安装、真实工具链项跳过」的当时状态。
+
+### 真实工具链版本与实测结果
+
+- **本机真实工具链**：`command -v go` / `shutil.which("go")` → `/usr/bin/go`（`readlink -f /usr/bin/go` → `/usr/lib/go-1.22/bin/go`）；`go version` 原文：`go version go1.22.2 linux/amd64`；`go env GOOS/GOARCH` → `linux` / `amd64`。
+- **真实 probe**：`.venv-df/bin/python -B` 调用 `probe_go_toolchain("go1.22.2")`（未显式传 `go_binary`）返回原文：
+  `{"status": "READY", "available": true, "verified": true, "code": "GO_TOOLCHAIN_READY", "reason": "exact toolchain version match", "expected_version": "go1.22.2", "actual_version": "go1.22.2", "binary": "/usr/bin/go"}`。
+- **真实编译/类型检查/测试**：`verify_go_package` 在临时目录写 `go.mod` 与源码后真实调用 `go test -json -count=1 -run ^TestAdd$ .`（`GOTOOLCHAIN=local`、`GOPROXY=off`、`GOSUMDB=off`、`CGO_ENABLED=0`、`GOOS=linux`、`GOARCH=amd64`）。实测结果：
+  - 通过样例 `GO_PASS_FILES` → `status="PASS", passed=true, code="GO_TEST_PASSED", event_count=8`（仅出现显式 `{"Action":"pass","Test":"TestAdd"}` 才判通过）。
+  - 断言失败样例 `GO_FAIL_FILES` → `status="FAIL", passed=false, code="GO_TEST_FAILED", event_count=9`。
+  - 类型错误样例 `GO_TYPE_ERROR_FILES`（`return a + "bad"`）→ `status="FAIL", passed=false, code="GO_COMPILE_FAILED", event_count=3`；实测真实编译与类型检查失败不会进入测试通过判定。
+- **版本不符降级（真实二进制）**：`probe_go_toolchain("go1.22.99", go_binary="/usr/bin/go")` 返回 `status="UNKNOWN", available=true, verified=false, code="GO_TOOLCHAIN_VERSION_MISMATCH", actual_version="go1.22.2", reason="expected go1.22.99, got go1.22.2; refusing to compile or test"`；`verify_go_package` 同样返回 `UNKNOWN/GO_TOOLCHAIN_VERSION_MISMATCH`，`command=(), event_count=0`，不执行 `go test`。
+- **缺失降级（注入/模拟保留）**：`go_binary="/nonexistent/p1-go-toolchain"`、`mock.patch.object(go_adapter.shutil, "which", return_value=None)`、`env_path=""` 与空搜索目录均返回 `UNKNOWN/GO_TOOLCHAIN_MISSING`，`reason` 含 `no compile or test was run`；`reason` 同时记录 `searched go_binary=...` 或 `searched PATH=...`（空路径为 `PATH=<empty>`），不伪造通过。
+- **PATH 稳健定位**：`_resolve_go_binary`/`probe_go_toolchain` 在未传 `go_binary` 时按当前 `PATH` → `os.defpath` → `$GOROOT/bin` 合并查找（过滤空项），并支持显式 `env_path` 参数；`_tool_env` 给子进程 `PATH` 保留该回退并固定 `GOENV=off`、`GOTOOLCHAIN=local`、`GOPROXY=off`、`GOSUMDB=off`。在仅设置 `PATH=~/.nvm/versions/node/v22.24.0/bin` 的非交互环境中实测：
+  `probe_go_toolchain("go1.22.2")` → `status="READY", binary="/bin/go"`（`/bin` 指向 `/usr/bin`，同一 `/usr/lib/go-1.22/bin/go`），不依赖 node。
+- **测试切换**：`tests/test_p1_go_adapter.py` 的 `test_real_go_toolchain_when_installed` 已移除 `@unittest.skipUnless` 与 `self.skipTest`，本机有 Go 时强制实测真实版本、真实通过/断言失败/类型错误编译失败与真实版本不符降级；若本机无 Go 1.22 则明确 `self.fail`，不再静默跳过。新增 `test_probe_uses_explicit_path_and_defpath_fallback` 覆盖 `env_path` 与 `os.defpath` 回退；缺失/不可读/版本不符/离线参数/防伪造路径继续由 fake `go` 与 mock 注入覆盖。
+
+### 验收数据（定向，双模；不跑全量）
+
+| 命令（仓库根目录） | 结果 |
+|---|---|
+| `.venv-df/bin/python -B -m unittest tests.test_p1_go_adapter tests.test_p0_02b_python_adapter_binding tests.test_p0_02c_four_rejections -v` | `Ran 55 tests in 11.561s` → `OK`（`test_real_go_toolchain_when_installed ... ok`，`skipped=0`；P1-01 28 项 + 02b/02c 27 项）。 |
+| `.venv-df/bin/python -B -O -m unittest tests.test_p1_go_adapter tests.test_p0_02b_python_adapter_binding tests.test_p0_02c_four_rejections -v` | `Ran 55 tests in 12.078s` → `OK`（`test_real_go_toolchain_when_installed ... ok`，`skipped=0`）。 |
+| `env -i HOME="$HOME" PATH="$HOME/.nvm/versions/node/v22.24.0/bin" .venv-df/bin/python -B -m unittest tests.test_p1_go_adapter -v` | `Ran 28 tests in 11.428s` → `OK`（纯 nvm PATH 下真实工具链项仍 `ok`）。 |
+
+- 按本单口径未跑全量 460 项、D1/D2 与冻结审计；不以定向结果冒充全量结果。
+- `python -m py_compile data_factory/language_adapters/go.py tests/test_p1_go_adapter.py` 通过；`grep -nE '\b(flatten|chain|from_iterable)\b' data_factory/language_adapters/go.py` 无命中。
+- 本单只修改 `data_factory/language_adapters/go.py`、`tests/test_p1_go_adapter.py` 与 `reports/data_factory/P1_GO_ADAPTER_20261229.md` 本追加段；未执行 `git add`/`commit`/`push`；未读 `.env`/密钥；未调用真实教师 API；`training_eligible` 保持 `false`，正式导出保持关闭。
+
+## 对 BIR/BCS 机制的改动（P1-01b 复核）
+
+无。未修改 BIR v0.2、BCS v0.1、Primitive v0.2、lw 0.1 及任何冻结文件、配置或 `TODO.md`；`profile_binding` 与 `go_evidence` 仍为工厂内部旁表，不写入冻结 wire；`training_eligible` 恒为 `False`。

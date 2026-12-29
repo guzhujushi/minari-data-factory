@@ -6,10 +6,12 @@ factory sidecar rows, and evaluates Go-specific semantic facts from the proposal
 §5 toolchain table).  It never imports repository modules, never loads arbitrary
 callables, and never falls back to Python rules or an unknown type table.
 
-Toolchain absence or a version mismatch is an explicit UNKNOWN degradation with
-a recorded reason; compilation and tests are run only when the exact pinned Go
-toolchain is present.  No result is reported as passed without an explicit Go
-test pass event.
+Toolchain lookup uses an explicit binary when supplied, otherwise PATH with a
+standard-path and GOROOT fallback; absence or a version mismatch is an explicit
+UNKNOWN degradation with a recorded reason (including the searched PATH).
+Compilation and tests are run only when the exact pinned Go toolchain is
+present.  No result is reported as passed without an explicit Go test pass
+event.
 """
 from __future__ import annotations
 
@@ -785,10 +787,44 @@ class GoVerification:
         return result
 
 
-def _tool_env(extra=None):
+def _search_path(env_path=None):
+    """Build a search PATH from explicit input or host defaults (no cwd)."""
+    if env_path is not None:
+        if not isinstance(env_path, str):
+            _reject("INVALID_FIELD", "env_path must be text", field="env_path")
+        raw = env_path
+    else:
+        parts = []
+        current = os.environ.get("PATH", "")
+        if current:
+            parts.append(current)
+        if os.defpath:
+            parts.append(os.defpath)
+        goroot = os.environ.get("GOROOT", "")
+        if goroot:
+            parts.append(str(Path(goroot) / "bin"))
+        raw = os.pathsep.join(parts)
+    ordered = []
+    for part in raw.split(os.pathsep):
+        if part and part not in ordered:
+            ordered.append(part)
+    return os.pathsep.join(ordered)
+
+
+def _tool_env(extra=None, *, env_path=None):
     env = {"GOENV": "off", "GOTOOLCHAIN": "local",
            "GOPROXY": "off", "GOSUMDB": "off"}
-    for key in ("PATH", "SYSTEMROOT", "WINDIR"):
+    path_parts = []
+    if env_path is not None:
+        path_parts.extend(_search_path(env_path).split(os.pathsep))
+    default_path = _search_path(None)
+    if default_path:
+        path_parts.extend(default_path.split(os.pathsep))
+    path_value = os.pathsep.join(
+        dict.fromkeys(part for part in path_parts if part))
+    if path_value:
+        env["PATH"] = path_value
+    for key in ("SYSTEMROOT", "WINDIR"):
         value = os.environ.get(key)
         if value:
             env[key] = value
@@ -797,21 +833,22 @@ def _tool_env(extra=None):
     return env
 
 
-def _resolve_go_binary(go_binary):
+def _resolve_go_binary(go_binary, *, env_path=None):
+    search_path = _search_path(env_path)
     if go_binary is not None:
         if (not isinstance(go_binary, str) or not go_binary.strip()
                 or go_binary != go_binary.strip()):
             _reject("INVALID_FIELD",
                     "go_binary must be nonempty, unpadded text",
                     field="go_binary")
-        resolved = shutil.which(go_binary)
+        resolved = shutil.which(go_binary, path=search_path)
         if resolved is None and Path(go_binary).is_file():
             resolved = go_binary
         return resolved
-    return shutil.which("go")
+    return shutil.which("go", path=search_path)
 
 
-def probe_go_toolchain(expected_version, *, go_binary=None,
+def probe_go_toolchain(expected_version, *, go_binary=None, env_path=None,
                        timeout=DEFAULT_TOOLCHAIN_TIMEOUT):
     """Probe the pinned Go toolchain; absence or mismatch degrades UNKNOWN."""
     if (not isinstance(expected_version, str) or not expected_version.strip()
@@ -822,18 +859,22 @@ def probe_go_toolchain(expected_version, *, go_binary=None,
     if (type(timeout) not in (int, float) or timeout <= 0):
         _reject("INVALID_FIELD", "timeout must be positive", field="timeout")
     attempted = go_binary if go_binary is not None else "go"
-    resolved = _resolve_go_binary(go_binary)
+    resolved = _resolve_go_binary(go_binary, env_path=env_path)
     if resolved is None:
+        searched = _search_path(env_path)
+        basis = (f"go_binary={go_binary!r}" if go_binary is not None
+                 else f"PATH={searched or '<empty>'}")
         return GoToolchainStatus(
             status="UNKNOWN", available=False, verified=False,
             code="GO_TOOLCHAIN_MISSING",
-            reason=f"go toolchain not found ({attempted}); no compile or test was run",
+            reason=(f"go toolchain not found ({attempted}; searched {basis}); "
+                    "no compile or test was run"),
             expected_version=expected_version, actual_version=None,
             binary=None)
     try:
         completed = subprocess.run(
             [resolved, "version"], capture_output=True, text=True,
-            timeout=timeout, env=_tool_env(), check=False)
+            timeout=timeout, env=_tool_env(env_path=env_path), check=False)
     except subprocess.TimeoutExpired:
         return GoToolchainStatus(
             status="UNKNOWN", available=True, verified=False,
@@ -899,7 +940,8 @@ def _validate_go_sources(files):
 
 
 def verify_go_package(files, *, package, test_name, build_facts,
-                      go_binary=None, timeout=DEFAULT_TEST_TIMEOUT):
+                      go_binary=None, env_path=None,
+                      timeout=DEFAULT_TEST_TIMEOUT):
     """Run offline go test only with the exact pinned toolchain; never fake pass."""
     if not isinstance(package, str) or not _PACKAGE_NAME.fullmatch(package):
         _reject("INVALID_FIELD", "package must be a Go identifier",
@@ -912,7 +954,8 @@ def verify_go_package(files, *, package, test_name, build_facts,
     facts = validate_go_build_target(build_facts)
     sources = _validate_go_sources(files)
     toolchain = probe_go_toolchain(
-        facts["toolchain_version"], go_binary=go_binary)
+        facts["toolchain_version"], go_binary=go_binary,
+        env_path=env_path)
     if not toolchain.verified:
         return GoVerification(
             status="UNKNOWN", passed=False, code=toolchain.code,
@@ -941,7 +984,7 @@ def verify_go_package(files, *, package, test_name, build_facts,
             "GOPATH": str(root / "gopath"),
             "GOMODCACHE": str(root / ".modcache"),
             "HOME": str(root / "home"),
-        })
+        }, env_path=env_path)
         try:
             completed = subprocess.run(
                 command, cwd=tmp, capture_output=True, text=True,
