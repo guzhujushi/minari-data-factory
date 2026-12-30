@@ -1,15 +1,21 @@
 """Shared canonical serialization and authoritative envelope validation."""
 import hashlib
 import json
+import re
 from pathlib import Path
 
 from jsonschema import Draft202012Validator
 
 ROOT = Path(__file__).resolve().parents[2]
+_SURROGATE = re.compile(r"[\ud800-\udfff]")
 
 
-def canonical(value):
-    return json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+def canonical(value, *, escape_surrogates=True):
+    text = json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    if not escape_surrogates:
+        return text
+    # Escape surrogate code units without changing UTF-8 bytes for existing Unicode text.
+    return _SURROGATE.sub(lambda match: f"\\u{ord(match[0]):04x}", text)
 
 
 def digest(value):

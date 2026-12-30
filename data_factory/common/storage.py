@@ -20,7 +20,8 @@ def safe(value):
             for child in item:
                 inspect(child)
     inspect(value)
-    serialized = canonical(value)
+    # Preserve the match boundaries used by the sensitive payload check.
+    serialized = canonical(value, escape_surrogates=False)
     if SECRET.search(serialized):
         raise ValueError("sensitive payload quarantined before persistence")
     return value
