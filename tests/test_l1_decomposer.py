@@ -11,7 +11,8 @@ from data_factory.l1_decomposer import (
     DecompositionRejected,
     L1Decomposer,
 )
-from data_factory.node_graph import Atomicity, Node, NodeEvidence, Obligation, Scope
+from data_factory.l2_reasoner import L2Reasoner
+from data_factory.node_graph import Atomicity, Node, NodeEvidence, Obligation, Port, Scope
 from data_factory.node_queue import NodeQueue
 from data_factory.node_rounds import RoundBudget
 
@@ -90,11 +91,18 @@ class L1DecomposerTests(unittest.TestCase):
     def reject(self, value, reason, *, invocation, **options):
         with self.assertRaisesRegex(DecompositionRejected, reason):
             self.submit(value, invocation=invocation, **options)
-        event = (options.get("l1") or self.l1).get(invocation)
+        engine = options.get("l1") or self.l1
+        event = engine.get(invocation)
         self.assertEqual(event["status"], "REJECTED")
         self.assertRegex(event["reason"], reason)
-        self.assertNotIn("proposal", event)
-        self.assertIsNone(self.l1.rounds.get_by_invocation(invocation))
+        self.assertEqual(event["task_id"], options.get("task", "task"))
+        self.assertEqual(event["node_id"], options.get("node", "root"))
+        self.assertEqual(event["invocation_id"], invocation)
+        self.assertEqual(event["candidate_id"], f"candidate-{invocation}")
+        self.assertEqual(event["input_revision"], options.get("revision", 1))
+        self.assertFalse(event["training_eligible"])
+        self.assertFalse(event["production_enabled"])
+        self.assertIsNone(engine.rounds.get_by_invocation(invocation))
 
     def test_lost_obligation_fake_node_and_missing_acceptance_are_rejected(self):
         left = child("left", "Collect the sample")
@@ -127,6 +135,10 @@ class L1DecomposerTests(unittest.TestCase):
                 self.reject(proposal(producer, invalid), reason, invocation=field)
         self.reject(proposal(producer, {**reader, "dependencies": []}), "unbound child input",
                     invocation="unbound")
+        wrong_kind = deepcopy(reader)
+        wrong_kind["inputs"][0]["kind"] = "different"
+        self.reject(proposal(producer, wrong_kind), "dependency ports",
+                    invocation="wrong-kind")
         unused_input = deepcopy(reader)
         unused_input["acceptance"][0]["input_ports"] = []
         self.reject(proposal(producer, unused_input), "exercised by its acceptance check",
@@ -245,6 +257,12 @@ class L1DecomposerTests(unittest.TestCase):
         graph = self.l1.graphs.load("alternative")
         self.assertEqual(graph.nodes[0].obligations, (alternatives,))
         self.assertEqual(graph.evidence_for("root"), None)
+        self.l1.record_feedback(task_id="alternative", node_id="root", expected_revision=2,
+                                ref="or-single-review", summary="Only one alternative remains")
+        self.reject(proposal(left, mode="OR"), "at least two alternatives",
+                    invocation="or-single", task="alternative", revision=2,
+                    feedback="or-single-review")
+        self.assertEqual(self.l1.graphs.load("alternative").revision, 2)
 
     def test_depth_and_node_counts_reject_with_durable_events(self):
         bounded = L1Decomposer(self.store, run_id="run", max_depth=1, max_children=1, max_nodes=2)
@@ -282,6 +300,7 @@ class L1DecomposerTests(unittest.TestCase):
             self.submit(proposal({**left, "goal": "Count records"}), l1=reopened)
         self.reject(proposal({**left, "acceptance": []}), "independent acceptance",
                     invocation="bad", l1=reopened)
+        self.assertEqual(reopened.rounds.budget("task")["used_invocations"], 1)
         with closing(reopened.store.connect()) as db:
             self.assertEqual(db.execute(
                 "SELECT name, sql FROM sqlite_master WHERE name LIKE 'node_%' ORDER BY name",
@@ -306,3 +325,513 @@ class L1DecomposerTests(unittest.TestCase):
         self.assertEqual(limited.graphs.load("task"), before)
         self.assertIsNone(limited.graphs.load("task", revision=3))
         self.assertEqual(len(limited.rounds.rounds("task")), 1)
+        budget = limited.rounds.budget("task")
+        self.assertEqual(budget["used_invocations"], 1)
+        self.assertEqual(budget["remaining_invocations"], 0)
+
+    def test_proposal_and_nested_contract_shapes_are_rejected(self):
+        left = child("left", "Collect the sample")
+        cases = (
+            ("non-object", [], "unsupported fields"),
+            ("missing-assignments", {"children": [left]}, "unsupported fields"),
+            ("empty-children", {"children": [], "assignments": []}, "must have children"),
+            ("children-not-array", {"children": {"left": left}, "assignments": []},
+             "children must be an array"),
+            ("child-missing-field", proposal({k: v for k, v in left.items() if k != "scope"}),
+             "child has missing or unsupported fields"),
+            ("outputs-duplicate", proposal({**left, "outputs": [
+                {"name": "value", "kind": "sample"}, {"name": "value", "kind": "sample"},
+            ]}), "duplicate identifier"),
+            ("inputs-duplicate", proposal(child(
+                "left", "Collect the sample",
+                inputs=[{"name": "source", "kind": "sample"}, {"name": "source", "kind": "sample"}],
+            )), "duplicate identifier"),
+            ("acceptance-duplicate", proposal({**left, "acceptance": [
+                left["acceptance"][0], left["acceptance"][0],
+            ]}), "unique IDs"),
+            ("acceptance-undeclared-port", proposal({**left, "acceptance": [
+                {**left["acceptance"][0], "input_ports": ["unknown"]},
+            ]}), "declared input ports"),
+            ("acceptance-blank-method", proposal({**left, "acceptance": [
+                {**left["acceptance"][0], "method": "   "},
+            ]}), "acceptance method"),
+            ("obligations-empty", proposal({**left, "obligations": []}),
+             "child obligations must have declared acceptance checks"),
+            ("obligation-unknown-check", proposal({**left, "obligations": [{
+                "obligation_id": "local", "requirement": left["goal"], "checks": ["other"],
+            }]}), "child obligations must have declared acceptance checks"),
+            ("obligation-blank-id", proposal({**left, "obligations": [{
+                **left["obligations"][0], "obligation_id": " ",
+            }]}), "identifiers must be nonempty strings"),
+            ("scope-blank-read", proposal({**left, "scope": {"reads": [" "], "writes": []}}),
+             "reads must be a nonempty string"),
+            ("constraints-blank", proposal({**left, "constraints": [" "]}),
+             "constraints must be a nonempty string"),
+            ("atomicity-blank", proposal({**left, "atomicity": {
+                **left["atomicity"], "bounded_context": " ",
+            }}), "bounded_context must be a nonempty string"),
+            ("atomicity-boolean-false", proposal({**left, "atomicity": {
+                **left["atomicity"], "local_responsibility": False,
+            }}), "local_responsibility must be a nonempty string"),
+            ("goal-whitespace", proposal({**left, "goal": "   "}),
+             "identifiers must be nonempty strings"),
+            ("sibling-goal-normalized-duplicate", proposal(
+                child("first", "Read the sample"), child("second", "  READ   the   SAMPLE "),
+            ), "distinct local goal"),
+            ("duplicate-child-ids", proposal(
+                child("same", "First work"), child("same", "Second work"),
+            ), "duplicate child ID"),
+        )
+        for name, value, reason in cases:
+            with self.subTest(case=name):
+                self.reject(value, reason, invocation=name)
+        self.assertEqual(self.l1.graphs.load("task").revision, 1)
+
+    def test_inherited_ports_constraints_and_scope_are_conserved(self):
+        scoped_root = Node(
+            "root", "Produce the scoped sample",
+            Scope(("source", "auxiliary"), ("target",)), ("root-check",), COMPOSITE,
+            constraints=("Global rule A", "Global rule B"),
+            inputs=(Port("source", "integer"),),
+            outputs=(Port("result", "integer"),),
+            obligations=(Obligation("root-duty", "Produce a scoped result",
+                                    checks=("root-check",)),),
+        )
+        self.l1.graphs.create("scoped", (scoped_root,))
+        valid = child("work", "Compute the integer result",
+                      inputs=[{"name": "source", "kind": "integer"}])
+        valid["outputs"] = [{"name": "result", "kind": "integer"}]
+        valid["scope"] = {"reads": ["source"], "writes": []}
+        valid["constraints"] = ["Global rule A", "Global rule B", "Local rule"]
+
+        over_read = deepcopy(valid)
+        over_read["scope"]["reads"].append("outside")
+        self.reject(proposal(over_read), "stay within parent scope",
+                    invocation="scope-read", task="scoped")
+        over_write = deepcopy(valid)
+        over_write["scope"]["writes"] = ["other-target"]
+        self.reject(proposal(over_write), "stay within parent scope",
+                    invocation="scope-write", task="scoped")
+        dropped = deepcopy(valid)
+        dropped["constraints"] = ["Global rule A"]
+        self.reject(proposal(dropped), "inherit constraints",
+                    invocation="drop-constraint", task="scoped")
+        wrong_kind = deepcopy(valid)
+        wrong_kind["inputs"][0]["kind"] = "string"
+        self.reject(proposal(wrong_kind), "unbound child input",
+                    invocation="wrong-kind", task="scoped")
+        unknown_port = deepcopy(valid)
+        unknown_port["inputs"] = [{"name": "auxiliary", "kind": "integer"}]
+        unknown_port["acceptance"][0]["input_ports"] = ["auxiliary"]
+        self.reject(proposal(unknown_port), "unbound child input",
+                    invocation="unknown-port", task="scoped")
+
+        self.submit(proposal(valid), task="scoped")
+        graph = self.l1.graphs.load("scoped")
+        work = next(node for node in graph.nodes if node.node_id == "work")
+        self.assertEqual(work.constraints, ("Global rule A", "Global rule B", "Local rule"))
+        self.assertEqual(work.scope, Scope(("source",), ()))
+        self.assertEqual(work.inputs, (Port("source", "integer"),))
+        self.assertEqual(work.outputs, (Port("result", "integer"),))
+        self.assertEqual(graph.revision, 2)
+
+    def test_multi_obligation_assignments_are_complete_and_order_independent(self):
+        first = Obligation("first", "Complete the first duty", checks=("root-first",))
+        second = Obligation("second", "Complete the second duty", checks=("root-second",))
+        multi_root = Node(
+            "root", "Produce two checked results", Scope(("source",)),
+            ("root-first", "root-second"), COMPOSITE, constraints=(CONSTRAINT,),
+            obligations=(first, second),
+        )
+        self.l1.graphs.create("multi", (multi_root,))
+        left = child("left", "Do the left work")
+        right = child("right", "Do the right work")
+
+        def with_assignments(*assignments):
+            return {"children": [left, right], "assignments": list(assignments)}
+
+        invalid = (
+            ("duplicate-parent", with_assignments(
+                {"obligation_id": "first", "mode": "AND", "children": ["left"]},
+                {"obligation_id": "first", "mode": "AND", "children": ["right"]},
+                {"obligation_id": "second", "mode": "AND", "children": ["right"]},
+            ), "unknown or duplicate parent obligation"),
+            ("unknown-parent", with_assignments(
+                {"obligation_id": "other", "mode": "AND", "children": ["left"]},
+                {"obligation_id": "second", "mode": "AND", "children": ["right"]},
+            ), "unknown or duplicate parent obligation"),
+            ("missing-parent", with_assignments(
+                {"obligation_id": "first", "mode": "AND", "children": ["left", "right"]},
+            ), "every original parent obligation"),
+            ("empty-children", with_assignments(
+                {"obligation_id": "first", "mode": "AND", "children": ["left", "right"]},
+                {"obligation_id": "second", "mode": "AND", "children": []},
+            ), "responsible children"),
+            ("unknown-child", with_assignments(
+                {"obligation_id": "first", "mode": "AND", "children": ["left", "right"]},
+                {"obligation_id": "second", "mode": "AND", "children": ["ghost"]},
+            ), "responsible children"),
+            ("uncovered-child", with_assignments(
+                {"obligation_id": "first", "mode": "AND", "children": ["left"]},
+                {"obligation_id": "second", "mode": "AND", "children": ["left"]},
+            ), "every child must own"),
+        )
+        for name, value, reason in invalid:
+            with self.subTest(case=name):
+                self.reject(value, reason, invocation=name, task="multi")
+
+        valid = with_assignments(
+            {"obligation_id": "second", "mode": "AND", "children": ["right"]},
+            {"obligation_id": "first", "mode": "AND", "children": ["left", "right"]},
+        )
+        self.submit(valid, invocation="multi-valid", task="multi")
+        graph = self.l1.graphs.load("multi")
+        self.assertEqual(graph.nodes[0].obligations, (
+            Obligation("first", "Complete the first duty", ("left", "right"), "AND",
+                       ("root-first",)),
+            Obligation("second", "Complete the second duty", ("right",), "AND",
+                       ("root-second",)),
+        ))
+        self.assertCountEqual(graph.children_of("root"), ("left", "right"))
+
+    def test_child_identity_retired_ids_removal_and_obligation_preservation(self):
+        branch = child("branch", "Inspect the branch", atomic=False)
+        side = child("side", "Count the side sample")
+        self.submit(proposal(branch, side), invocation="first")
+        self.submit(proposal(child("leaf", "Inspect one leaf"), obligation="local"),
+                    invocation="nested", node="branch", revision=2)
+        for node_id in ("leaf", "branch", "side"):
+            self.l1.graphs.record_evidence("task", NodeEvidence(
+                "task", node_id, 3, (("value", f"out:{node_id}"),),
+                ((f"check-{node_id}", f"verified:{node_id}"),),
+            ))
+        before = self.l1.graphs.load("task")
+        self.assertEqual(before.revision, 3)
+        self.assertEqual(before.status("side"), "VERIFIED")
+        self.assertEqual(before.status("branch"), "VERIFIED")
+        self.l1.record_feedback(task_id="task", node_id="root", expected_revision=3,
+                                ref="fb-remove", summary="Remove the obsolete branch")
+
+        self.reject(proposal(branch, branch, side), "duplicate child ID",
+                    invocation="duplicate", revision=3, feedback="fb-remove")
+        self.reject(proposal(branch, side, child("leaf", "Another leaf")),
+                    "duplicate child ID or ID belongs to another branch",
+                    invocation="branch-theft", revision=3, feedback="fb-remove")
+        self.reject(proposal(branch, side, child("root", "Another root")),
+                    "duplicate child ID or ID belongs to another branch",
+                    invocation="root-steal", revision=3, feedback="fb-remove")
+        changed_side = deepcopy(side)
+        changed_side["obligations"][0]["requirement"] = "Changed side obligation"
+        self.reject(proposal(branch, changed_side), "preserve its original obligations",
+                    invocation="changed-obligation", revision=3, feedback="fb-remove")
+
+        replacement = child("replacement", "Replace the obsolete branch")
+        self.submit(proposal(replacement, side), invocation="remove", revision=3,
+                    feedback="fb-remove")
+        after = self.l1.graphs.load("task")
+        self.assertEqual(after.revision, 4)
+        self.assertEqual({node.node_id for node in after.nodes}, {"root", "side", "replacement"})
+        self.assertEqual(after.status("side"), "VERIFIED")
+        self.assertEqual(after.evidence_for("side"), before.evidence_for("side"))
+        self.assertEqual(after.status("root"), "STALE")
+        old = self.l1.graphs.load("task", revision=3)
+        self.assertIn("branch", {node.node_id for node in old.nodes})
+        self.assertIn("leaf", {node.node_id for node in old.nodes})
+
+        self.l1.record_feedback(task_id="task", node_id="root", expected_revision=4,
+                                ref="fb-retired", summary="Try the retired identity")
+        self.reject(proposal(child("branch", "Reintroduce branch"), side),
+                    "retired node ID cannot be reused", invocation="retired",
+                    revision=4, feedback="fb-retired")
+        self.assertEqual(self.l1.graphs.load("task").revision, 4)
+
+    def test_revision_requires_real_change_and_historical_replay_is_stable(self):
+        left = child("left", "Do the left work")
+        original = proposal(left)
+        first = self.submit(original, invocation="first")
+        self.assertEqual(first["output_revision"], 2)
+        self.l1.record_feedback(task_id="task", node_id="root", expected_revision=2,
+                                ref="fb-change", summary="Require a genuinely new split")
+        self.reject(original, "decomposition has no graph changes", invocation="same",
+                    revision=2, feedback="fb-change")
+        changed = deepcopy(original)
+        changed["children"][0]["goal"] = "Do the left work differently"
+        revised = self.submit(changed, invocation="change", revision=2, feedback="fb-change")
+        self.assertEqual(revised["output_revision"], 3)
+
+        replay = self.submit(original, invocation="first")
+        self.assertEqual(replay, first)
+        self.assertEqual(self.l1.get("first"), first)
+        graph = self.l1.graphs.load("task")
+        self.assertEqual(graph.revision, 3)
+        self.assertEqual(len(self.l1.rounds.rounds("task", "root")), 2)
+        self.assertEqual(self.l1.rounds.budget("task")["used_invocations"], 2)
+
+    def test_invocation_replay_is_canonical_conflict_safe_and_cross_task_isolated(self):
+        def reorder(value):
+            if isinstance(value, dict):
+                return {key: reorder(value[key]) for key in reversed(list(value))}
+            if isinstance(value, list):
+                return [reorder(item) for item in value]
+            return value
+
+        value = proposal(child("left", "Read the sample"))
+        accepted = self.submit(value, invocation="accepted")
+        replayed = self.submit(reorder(value), invocation="accepted")
+        self.assertEqual(replayed, accepted)
+        with self.assertRaises(DecompositionConflict):
+            self.l1.submit(task_id="task", node_id="root", expected_revision=1,
+                           invocation_id="accepted", candidate_id="other-candidate",
+                           proposal=value)
+        self.l1.graphs.create("other-task", (root(),))
+        with self.assertRaises(DecompositionConflict):
+            self.l1.submit(task_id="other-task", node_id="root", expected_revision=1,
+                           invocation_id="accepted", candidate_id="candidate-accepted",
+                           proposal=value)
+
+        self.l1.graphs.create("reject-task", (root(),))
+        bad = proposal({**child("bad", "Rejected child"), "acceptance": []})
+        self.reject(bad, "independent acceptance", invocation="rejected", task="reject-task")
+        with self.assertRaisesRegex(DecompositionRejected, "independent acceptance"):
+            self.submit(bad, invocation="rejected", task="reject-task")
+        with self.assertRaises(DecompositionConflict):
+            self.submit(proposal(child("other", "Other child")), invocation="rejected",
+                        task="reject-task")
+        with closing(self.store.connect()) as db:
+            count = db.execute(
+                "SELECT COUNT(*) FROM l1_decomp_events WHERE run_id=? AND invocation_id=?",
+                ("run", "rejected"),
+            ).fetchone()[0]
+        self.assertEqual(count, 1)
+        self.assertEqual(self.l1.graphs.load("task").revision, 2)
+        self.assertEqual(self.l1.graphs.load("other-task").revision, 1)
+        self.assertEqual(self.l1.graphs.load("reject-task").revision, 1)
+        self.assertEqual(len(self.l1.rounds.rounds("task", "root")), 1)
+        self.assertEqual(self.l1.rounds.rounds("other-task"), [])
+        self.assertEqual(self.l1.rounds.budget("task")["used_invocations"], 1)
+
+    def test_stale_revision_unknown_target_and_invalid_request_fields_are_rejected(self):
+        self.submit(proposal(child("left", "Read the sample")))
+        self.reject(proposal(child("other", "Other work")), "graph revision has advanced",
+                    invocation="stale", revision=1)
+        self.reject(proposal(child("other", "Other work")), "target node is not in the graph",
+                    invocation="no-node", node="ghost", revision=2)
+        self.reject(proposal(child("other", "Other work")), "missing-task",
+                    invocation="no-task", task="missing-task", revision=1)
+
+        for index, invalid_revision in enumerate((0, -1, True, 1.5, "2", None)):
+            with self.subTest(case="revision", value=invalid_revision):
+                with self.assertRaisesRegex(ValueError, "positive integer"):
+                    self.submit(proposal(child("other", "Other work")),
+                                invocation=f"invalid-revision-{index}",
+                                revision=invalid_revision)
+        invalid_identity = (
+            ("task", {"task_id": " ", "node_id": "root", "invocation_id": "blank-task",
+                      "candidate_id": "candidate"}),
+            ("node", {"task_id": "task", "node_id": " ", "invocation_id": "blank-node",
+                      "candidate_id": "candidate"}),
+            ("invocation", {"task_id": "task", "node_id": "root", "invocation_id": " ",
+                            "candidate_id": "candidate"}),
+            ("candidate", {"task_id": "task", "node_id": "root", "invocation_id": "blank-candidate",
+                           "candidate_id": " "}),
+        )
+        for name, fields in invalid_identity:
+            with self.subTest(case=name):
+                with self.assertRaisesRegex(ValueError, "nonempty string"):
+                    self.l1.submit(
+                        **fields, expected_revision=2,
+                        proposal=proposal(child("other", "Other work")),
+                    )
+        with self.assertRaisesRegex(ValueError, "feedback reference"):
+            self.submit(proposal(child("other", "Other work")), invocation="blank-feedback",
+                        revision=2, feedback=" ")
+        self.assertEqual(self.l1.graphs.load("task").revision, 2)
+        self.assertEqual(len(self.l1.rounds.rounds("task")), 1)
+        self.assertEqual(self.l1.rounds.budget("task")["used_invocations"], 1)
+
+    def test_feedback_binding_idempotency_conflict_and_cross_task_binding(self):
+        for index, invalid_revision in enumerate((0, -1, True, 1.5, "1")):
+            with self.subTest(case="revision", value=invalid_revision):
+                with self.assertRaisesRegex(ValueError, "positive integer"):
+                    self.l1.record_feedback(
+                        task_id="task", node_id="root", expected_revision=invalid_revision,
+                        ref=f"bad-revision-{index}", summary="Observe",
+                    )
+        for field, expected in (
+            ("task_id", "feedback field"), ("node_id", "feedback field"),
+            ("ref", "feedback field"), ("summary", "feedback field"),
+        ):
+            values = {"task_id": "task", "node_id": "root", "ref": "bad-field",
+                      "summary": "Observe"}
+            values[field] = " "
+            with self.subTest(case="blank", field=field):
+                with self.assertRaisesRegex(ValueError, expected):
+                    self.l1.record_feedback(expected_revision=1, **values)
+
+        self.l1.record_feedback(task_id="task", node_id="root", expected_revision=1,
+                                ref="fb-one", summary="Observe the constraint")
+        self.l1.record_feedback(task_id="task", node_id="root", expected_revision=1,
+                                ref="fb-one", summary="Observe the constraint")
+        with self.assertRaisesRegex(ValueError, "different binding"):
+            self.l1.record_feedback(task_id="task", node_id="root", expected_revision=1,
+                                    ref="fb-one", summary="Conflicting summary")
+        self.l1.graphs.create("feedback-other", (root(),))
+        with self.assertRaisesRegex(ValueError, "different binding"):
+            self.l1.record_feedback(task_id="feedback-other", node_id="root",
+                                    expected_revision=1, ref="fb-one",
+                                    summary="Observe the constraint")
+        self.l1.record_feedback(task_id="task", node_id="root", expected_revision=1,
+                                ref="fb-two", summary="Observe the constraint")
+        self.l1.record_feedback(task_id="feedback-other", node_id="root",
+                                expected_revision=1, ref="fb-task2",
+                                summary="Observe another task")
+
+        self.l1.record_feedback(task_id="task", node_id="root", expected_revision=1,
+                                ref="fb-rev", summary="Revise the graph")
+        self.submit(proposal(child("left", "Read the sample")), feedback="fb-rev")
+        self.reject(proposal(child("next", "Next sample")), "feedback must bind",
+                    invocation="cross-task-feedback", revision=2, feedback="fb-task2")
+        with closing(self.store.connect()) as db:
+            count = db.execute(
+                "SELECT COUNT(*) FROM l1_decomp_feedback WHERE run_id=?",
+                ("run",),
+            ).fetchone()[0]
+        self.assertEqual(count, 4)
+
+    def test_shared_task_budget_across_recursive_l1_rounds(self):
+        limited = L1Decomposer(
+            self.store, run_id="run",
+            round_budget=RoundBudget(
+                max_invocations=2, max_tokens=100,
+                max_node_rounds=5, max_no_progress_rounds=3,
+            ),
+        )
+        left = child("left", "Analyze the left sample", atomic=False)
+        right = child("right", "Analyze the right sample", atomic=False)
+        self.submit(proposal(left, right), invocation="root-split", l1=limited)
+        self.submit(proposal(child("leaf", "Refine the left sample"), obligation="local"),
+                    invocation="left-split", node="left", revision=2, l1=limited)
+        self.reject(proposal(child("other", "Refine the right sample"), obligation="local"),
+                    "root_invocation_budget", invocation="right-over-budget",
+                    node="right", revision=3, l1=limited)
+        graph = limited.graphs.load("task")
+        self.assertEqual(graph.revision, 3)
+        self.assertEqual(graph.children_of("right"), ())
+        self.assertEqual({node.node_id for node in graph.nodes},
+                         {"root", "left", "right", "leaf"})
+        self.assertEqual(len(limited.rounds.rounds("task")), 2)
+        budget = limited.rounds.budget("task")
+        self.assertEqual(budget["used_invocations"], 2)
+        self.assertEqual(budget["max_invocations"], 2)
+        self.assertEqual(budget["remaining_invocations"], 0)
+
+    def test_sensitive_rejection_is_quarantined_without_echo(self):
+        value = proposal(child("left", "Read the sample"))
+        value["children"][0]["constraints"] = ["bearer fixture-token"]
+        with self.assertRaisesRegex(DecompositionRejected, "sensitive payload"):
+            self.submit(value, invocation="quarantine")
+        event = self.l1.get("quarantine")
+        self.assertEqual(event["status"], "REJECTED")
+        self.assertRegex(event["reason"], "sensitive payload")
+        self.assertNotIn("fixture-token", str(event))
+        self.assertIsNone(self.l1.rounds.get_by_invocation("quarantine"))
+        self.assertEqual(self.l1.graphs.load("task").revision, 1)
+
+    def test_apply_local_requires_current_proposed_l2_round_and_rolls_back(self):
+        self.l1.graphs.create("local", (root(),))
+        alpha = child("alpha", "Analyze the alpha sample", atomic=False)
+        beta = child("beta", "Analyze the beta sample", atomic=False)
+        self.submit(proposal(alpha, beta), invocation="l1-root", task="local")
+
+        def checker(visible, _output):
+            return {check: {"verdict": "PASS", "evidence_ref": "fixture:" + check}
+                    for check in visible["goal"]["checks"]}
+
+        l2 = L2Reasoner(self.l1.rounds, checker=checker)
+        projected = l2.project("local", "alpha")
+        proposal_output = {
+            "target": projected["input"]["target"], "kind": "child_proposal",
+            "payload": {
+                "goal": "Refine the alpha sample",
+                "scope": {"reads": [], "writes": []},
+                "checks": ["Verify the refined alpha sample"],
+            },
+        }
+        receipt = l2.submit(
+            "local", "alpha", projection_ref=projected["projection_ref"],
+            invocation_id="l2-alpha", candidate_id="l2-candidate", output=proposal_output,
+        )
+        self.assertEqual(receipt["proposal"]["status"], "PROPOSED")
+        valid = proposal(child("leaf", "Recompute the alpha sample"), obligation="local")
+        with self.assertRaisesRegex(ValueError, "current L2 proposal round"):
+            self.l1.apply_local(task_id="local", node_id="alpha", expected_revision=2,
+                                invocation_id="l1-root", proposal=valid)
+        with self.assertRaisesRegex(ValueError, "every original parent obligation"):
+            self.l1.apply_local(task_id="local", node_id="alpha", expected_revision=2,
+                                invocation_id="l2-alpha",
+                                proposal={**valid, "assignments": []})
+        self.assertEqual(self.l1.graphs.load("local").revision, 2)
+        updated = self.l1.apply_local(task_id="local", node_id="alpha", expected_revision=2,
+                                      invocation_id="l2-alpha", proposal=valid)
+        self.assertEqual(updated.revision, 3)
+        self.assertEqual(updated.children_of("alpha"), ("leaf",))
+        self.assertEqual([row["role"] for row in self.l1.rounds.rounds("local", "alpha")],
+                         ["L2"])
+        self.assertEqual(self.l1.graphs.load("local", revision=2).revision, 2)
+
+        with self.assertRaisesRegex(ValueError, "current L2 proposal round"):
+            self.l1.apply_local(task_id="local", node_id="beta", expected_revision=3,
+                                invocation_id="not-a-round",
+                                proposal=proposal(child("leaf-b", "Recompute beta"),
+                                                  obligation="local"))
+        projected_beta = l2.project("local", "beta")
+        contract_output = {
+            "target": projected_beta["input"]["target"], "kind": "child_proposal",
+            "payload": {
+                "goal": "Change the beta contract",
+                "scope": {"reads": [], "writes": []},
+                "checks": ["Verify the beta contract"],
+                "contract_change": "Widen the beta responsibility",
+            },
+        }
+        contract_receipt = l2.submit(
+            "local", "beta", projection_ref=projected_beta["projection_ref"],
+            invocation_id="l2-beta-contract", candidate_id="l2-beta-contract-candidate",
+            output=contract_output,
+        )
+        self.assertEqual(contract_receipt["proposal"]["status"], "NEEDS_L1_CONFIRMATION")
+        with self.assertRaisesRegex(ValueError, "admitted L2 proposal"):
+            self.l1.apply_local(task_id="local", node_id="beta", expected_revision=3,
+                                invocation_id="l2-beta-contract",
+                                proposal=proposal(child("leaf-b", "Recompute beta"),
+                                                  obligation="local"))
+        self.assertEqual(self.l1.graphs.load("local").revision, 3)
+
+        atomic_root = Node(
+            "root", "Run the trusted atomic root", Scope(("source",)), ("root-check",),
+            Atomicity(True, True, True, True, "Trusted atomic root"),
+            constraints=(CONSTRAINT,),
+            obligations=(Obligation("root-duty", "Complete the atomic root",
+                                    checks=("root-check",)),),
+        )
+        self.l1.graphs.create("local-atomic", (atomic_root,))
+        projected_atomic = l2.project("local-atomic", "root")
+        atomic_output = {
+            "target": projected_atomic["input"]["target"], "kind": "child_proposal",
+            "payload": {
+                "goal": "Split the trusted atomic root",
+                "scope": {"reads": [], "writes": []},
+                "checks": ["Verify the proposed atomic split"],
+            },
+        }
+        atomic_receipt = l2.submit(
+            "local-atomic", "root", projection_ref=projected_atomic["projection_ref"],
+            invocation_id="l2-atomic", candidate_id="l2-atomic-candidate",
+            output=atomic_output,
+        )
+        self.assertEqual(atomic_receipt["proposal"]["status"], "PROPOSED")
+        with self.assertRaisesRegex(ValueError, "trusted atomic node requires L1 confirmation"):
+            self.l1.apply_local(task_id="local-atomic", node_id="root", expected_revision=1,
+                                invocation_id="l2-atomic",
+                                proposal=proposal(child("atomic-leaf", "Atomic leaf")))
+        self.assertEqual(self.l1.graphs.load("local-atomic").revision, 1)

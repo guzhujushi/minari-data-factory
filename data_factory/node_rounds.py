@@ -210,6 +210,12 @@ BEFORE DELETE ON node_round_items
 BEGIN
     SELECT RAISE(ABORT, 'node_round_items is append-only');
 END;
+CREATE TABLE IF NOT EXISTS node_round_invocations (
+    run_id TEXT NOT NULL, invocation_id TEXT NOT NULL, task_id TEXT NOT NULL,
+    node_id TEXT NOT NULL, role TEXT NOT NULL, tokens INTEGER NOT NULL,
+    returned INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(run_id, invocation_id)
+);
 CREATE TABLE IF NOT EXISTS node_round_events (
     event_id INTEGER PRIMARY KEY AUTOINCREMENT,
     run_id TEXT NOT NULL,
@@ -467,20 +473,87 @@ class NodeRounds:
         return remaining_inv, remaining_tok, task, node
 
     @staticmethod
-    def _check_budget(task, path, tokens_used):
+    def _check_budget(task, path, tokens_used, *, invocations=1):
         target = path[0]
-        if task["used_invocations"] + 1 > task["max_invocations"]:
+        if task["used_invocations"] + invocations > task["max_invocations"]:
             return "root_invocation_budget", target
         if task["used_tokens"] + tokens_used > task["max_tokens"]:
             return "root_token_budget", target
         if target["round_count"] + 1 > target["max_rounds"]:
             return "node_round_budget", target
         for item in path:
-            if item["used_invocations"] + 1 > item["inherited_invocations"]:
+            if item["used_invocations"] + invocations > item["inherited_invocations"]:
                 return "inherited_invocation_budget", item
             if item["used_tokens"] + tokens_used > item["inherited_tokens"]:
                 return "inherited_token_budget", item
         return None
+
+    def _charge(self, db, task_id, path, *, tokens, invocations, now):
+        db.execute(
+            "UPDATE node_round_task_budgets SET used_invocations=used_invocations+?, "
+            "used_tokens=used_tokens+?, updated_at=? WHERE run_id=? AND task_id=?",
+            (invocations, tokens, now, self.run_id, task_id),
+        )
+        for item in path:
+            db.execute(
+                "UPDATE node_round_nodes SET used_invocations=used_invocations+?, "
+                "used_tokens=used_tokens+?, updated_at=? "
+                "WHERE run_id=? AND task_id=? AND node_id=?",
+                (invocations, tokens, now, self.run_id, task_id, item["node_id"]),
+            )
+
+    def reserve_invocation(self, db, *, task_id, node_id, role, invocation_id, input_tokens):
+        """Reserve an actual dispatch before contacting its adapter."""
+        now = _utc_now()
+        self._ensure_budget_path(db, task_id, self.graphs._load(db, task_id), node_id, now)
+        remaining_calls, remaining_tokens, task, node = self._remaining_budget(db, task_id, node_id)
+        if not remaining_calls:
+            raise RoundBudgetExceeded("invocation budget exhausted")
+        if input_tokens >= remaining_tokens:
+            raise RoundBudgetExceeded("token budget exhausted")
+        if task["status"] != "ACTIVE" or node["status"] != "ACTIVE":
+            raise RoundBudgetExceeded("budget is stopped")
+        db.execute(
+            "INSERT INTO node_round_invocations VALUES(?,?,?,?,?,?,0)",
+            (self.run_id, invocation_id, task_id, node_id, role, input_tokens),
+        )
+        self._charge(db, task_id, self._ancestor_path(db, task_id, node_id),
+                     tokens=input_tokens, invocations=1, now=now)
+        return remaining_tokens - input_tokens
+
+    def import_invocation(self, db, *, task_id, node_id, graph_revision, role,
+                          invocation_id, tokens, returned):
+        """Reconcile a pre-ledger call with any previously charged node round."""
+        cursor = db.execute(
+            "INSERT OR IGNORE INTO node_round_invocations VALUES(?,?,?,?,?,?,?)",
+            (self.run_id, invocation_id, task_id, node_id, role, tokens, int(returned)),
+        )
+        if not cursor.rowcount:
+            return
+        now = _utc_now()
+        if self._node_budget_row(db, task_id, node_id) is None:
+            self._ensure_budget_path(db, task_id, self.graphs._load(db, task_id, graph_revision),
+                                     node_id, now)
+        round_id = f"l3-round:{invocation_id}" if role == "L3" else invocation_id
+        prior = self._get_round_by_invocation(db, round_id)
+        self._charge(db, task_id, self._ancestor_path(db, task_id, node_id),
+                     tokens=tokens - (prior["tokens_used"] if prior else 0),
+                     invocations=0 if prior else 1, now=now)
+
+    def settle_invocation(self, db, invocation_id, *, tokens):
+        row = db.execute(
+            "SELECT task_id,node_id,tokens,returned FROM node_round_invocations "
+            "WHERE run_id=? AND invocation_id=?", (self.run_id, invocation_id),
+        ).fetchone()
+        if row is None or row[3] or tokens < row[2]:
+            raise ValueError("invocation cannot be settled")
+        task_id, node_id, reserved, _ = row
+        db.execute(
+            "UPDATE node_round_invocations SET tokens=?,returned=1 WHERE run_id=? AND invocation_id=?",
+            (tokens, self.run_id, invocation_id),
+        )
+        self._charge(db, task_id, self._ancestor_path(db, task_id, node_id),
+                     tokens=tokens - reserved, invocations=0, now=_utc_now())
 
     def _no_progress(self, db, task_id, node_id, prev, node_version,
                      output_refs, validator_refs, state_ref):
@@ -674,7 +747,14 @@ class NodeRounds:
         prev = self._last_round(db, task_id, node_id)
         if prev is not None and prev["round"] != node_budget["round_count"]:
             raise ValueError("round history and budget counters diverged")
-        budget_error = self._check_budget(task, path, tokens_used)
+        charged = db.execute(
+            "SELECT 1 FROM node_round_invocations "
+            "WHERE run_id=? AND invocation_id=? AND task_id=? AND node_id=? AND role=? AND returned=1",
+            (self.run_id, invocation_id.removeprefix("l3-round:") if role == "L3" else invocation_id,
+             task_id, node_id, role),
+        ).fetchone()
+        budget_error = self._check_budget(task, path, 0 if charged else tokens_used,
+                                          invocations=0 if charged else 1)
         if budget_error is not None:
             reason, offending = budget_error
             return None, self._budget_rejection(
@@ -732,18 +812,8 @@ class NodeRounds:
              canonical(list(validator_refs)), state_ref, tokens_used,
              int(no_progress), 0, 0, now),
         )
-        db.execute(
-            "UPDATE node_round_task_budgets SET used_invocations=used_invocations+1, "
-            "used_tokens=used_tokens+?, updated_at=? WHERE run_id=? AND task_id=?",
-            (tokens_used, now, self.run_id, task_id),
-        )
-        for item in path:
-            db.execute(
-                "UPDATE node_round_nodes SET used_invocations=used_invocations+1, "
-                "used_tokens=used_tokens+?, updated_at=? "
-                "WHERE run_id=? AND task_id=? AND node_id=?",
-                (tokens_used, now, self.run_id, task_id, item["node_id"]),
-            )
+        if not charged:
+            self._charge(db, task_id, path, tokens=tokens_used, invocations=1, now=now)
         status = "STOPPED_NO_PROGRESS" if stop_no_progress else node_budget["status"]
         db.execute(
             "UPDATE node_round_nodes SET round_count=round_count+1, "

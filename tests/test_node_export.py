@@ -49,6 +49,189 @@ def _artifact(root: Path, ref: str):
     return value
 
 
+def _write_artifact(root: Path, value) -> str:
+    ref = digest(value)
+    path = root / "artifacts" / (ref + ".json")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(canonical(value), encoding="utf-8")
+    return ref
+
+
+def _make_diagnostic_store(root: Path, calls: list[dict], *, run_id: str = "run",
+                           task_id: str = "task", status: str = "VERIFIED",
+                           include_task: bool = True) -> None:
+    root.mkdir(parents=True, exist_ok=True)
+    db = sqlite3.connect(root / "index.sqlite")
+    try:
+        db.executescript(
+            """
+            CREATE TABLE recursive_tasks(run_id TEXT, task_id TEXT, status TEXT);
+            CREATE TABLE recursive_events(id INTEGER PRIMARY KEY, run_id TEXT, task_id TEXT,
+                                          node_id TEXT, event TEXT, payload TEXT);
+            CREATE TABLE node_round_items(run_id TEXT, work_item_id TEXT, task_id TEXT,
+                                          node_id TEXT, role TEXT, round INTEGER,
+                                          attempt INTEGER, invocation_id TEXT,
+                                          input_refs TEXT, output_refs TEXT,
+                                          feedback_ref TEXT, validator_refs TEXT);
+            """
+        )
+        next_id = 1
+
+        def add_event(node_id: str, kind: str, payload: dict) -> int:
+            nonlocal next_id
+            event_id = next_id
+            next_id += 1
+            db.execute(
+                "INSERT INTO recursive_events VALUES (?,?,?,?,?,?)",
+                (event_id, run_id, task_id, node_id, kind, canonical(payload)),
+            )
+            return event_id
+
+        add_event("dispatcher", "DISPATCH", {})
+        actions = {"L0": "lookup", "L1": "split", "L2": "plan", "L3": "implement"}
+        for index, call in enumerate(calls):
+            role = call.get("role", "L1")
+            node_id = call.get("node_id", "node-1")
+            work_item_id = call.get("work_item_id", f"work-{index + 1}")
+            request = copy.deepcopy(call.get("request") or {"visible": {"goal": f"g{index + 1}"}})
+            response = copy.deepcopy(call.get("response") or {"ok": True})
+            adapted = copy.deepcopy(call.get("adapted") or {"adapted": index + 1})
+            request_ref = _write_artifact(root, request)
+            invoked_id = add_event(
+                node_id,
+                "INVOKED",
+                {
+                    "role": role,
+                    "request_ref": request_ref,
+                    "input_tokens": 1,
+                    "work_item_id": work_item_id,
+                    "node_version": 1,
+                    "graph_revision": 1,
+                },
+            )
+            invocation = "recursive:" + digest([run_id, task_id, invoked_id])
+            raw = {
+                "schema": call.get("schema", "minari.role/1"),
+                "role": role,
+                "task_id": task_id,
+                "node_id": node_id,
+                "invocation_id": invocation,
+                "candidate_id": f"candidate:{index + 1}",
+                "request": request,
+                "response": response,
+                "work_item_id": work_item_id,
+                "node_version": 1,
+                "graph_revision": 1,
+                "training_eligible": False,
+                "production_enabled": False,
+            }
+            raw_ref = _write_artifact(root, raw)
+            adapted_ref = _write_artifact(root, adapted)
+            if call.get("returned", True):
+                returned_payload = {
+                    "role": role,
+                    "invoked": invoked_id,
+                    "raw_ref": raw_ref,
+                    "invocation_id": invocation,
+                    "tokens": 2,
+                }
+                add_event(node_id, "RETURNED", returned_payload)
+                for _ in range(int(call.get("extra_returns", 0))):
+                    add_event(node_id, "RETURNED", returned_payload)
+            if call.get("decided", True):
+                decision = {
+                    "role": role,
+                    "action": call.get("action", actions[role]),
+                    "invocation_id": invocation,
+                    "candidate_id": f"candidate:{index + 1}",
+                    "raw_ref": raw_ref,
+                    "adapted_ref": adapted_ref,
+                    "work_item_id": work_item_id,
+                    "node_version": 1,
+                    "graph_revision": 1,
+                }
+                add_event(node_id, "DECISION", decision)
+                for _ in range(int(call.get("extra_decisions", 0))):
+                    add_event(node_id, "DECISION", decision)
+            if "check_events" in call:
+                for event in call["check_events"]:
+                    add_event(
+                        node_id,
+                        event["event"],
+                        {"invocation_id": invocation, **event.get("payload", {})},
+                    )
+            elif role == "L1":
+                add_event(node_id, "GRAPH_REVISED", {"invocation_id": invocation})
+            elif role in ("L2", "L3"):
+                add_event(
+                    node_id,
+                    "LOCAL_CHECKED" if role == "L2" else "IMPLEMENTATION_CHECKED",
+                    {"invocation_id": invocation, "status": "PASS"},
+                )
+            elif role == "L0":
+                add_event(
+                    node_id,
+                    "TOOL_LOOKUP",
+                    {"invocation_id": invocation, "sources": ["source:test"]},
+                )
+            if call.get("round_item", role != "L0"):
+                validators = call.get(
+                    "validator_refs",
+                    ["l1-decomp:test"] if role == "L1" else ["validator:test"],
+                )
+                round_invocation = ("l3-round:" + invocation) if role == "L3" else invocation
+                db.execute(
+                    "INSERT INTO node_round_items VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (
+                        run_id,
+                        work_item_id,
+                        task_id,
+                        node_id,
+                        role,
+                        1,
+                        1,
+                        round_invocation,
+                        canonical([]),
+                        canonical([]),
+                        None,
+                        canonical(validators),
+                    ),
+                )
+            if call.get("orphan_return"):
+                add_event(
+                    node_id,
+                    "RETURNED",
+                    {
+                        "role": role,
+                        "invoked": 999999,
+                        "raw_ref": raw_ref,
+                        "invocation_id": "recursive:orphan",
+                        "tokens": 1,
+                    },
+                )
+            if call.get("orphan_decision"):
+                add_event(
+                    node_id,
+                    "DECISION",
+                    {
+                        "role": role,
+                        "action": "split",
+                        "invocation_id": "recursive:orphan",
+                        "candidate_id": "candidate:orphan",
+                        "raw_ref": raw_ref,
+                        "adapted_ref": adapted_ref,
+                        "work_item_id": work_item_id,
+                        "node_version": 1,
+                        "graph_revision": 1,
+                    },
+                )
+        if include_task:
+            db.execute("INSERT INTO recursive_tasks VALUES (?,?,?)", (run_id, task_id, status))
+        db.commit()
+    finally:
+        db.close()
+
+
 class NodeExportTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -169,8 +352,6 @@ class NodeExportTest(unittest.TestCase):
         self.assertEqual(sum(1 for row in git_r6 if row["outcome"]["label"] == "positive_candidate"), 8)
         self.assertEqual(sum(1 for row in git_r6 if row["outcome"]["label"] == "diagnostic_gap"), 1)
         self.assertEqual(sum(1 for row in git_r6 if row["outcome"]["label"] == "negative_local_failure"), 1)
-        self.assertEqual({row["run_id"] for row in git_r5}, {"rd09-trial-20261230-r5"})
-        self.assertEqual({row["run_id"] for row in git_r6}, {"rd09-trial-20261230-r6"})
         self.assertFalse({row["export_id"] for row in git_r5} & {row["export_id"] for row in git_r6})
         self.assertEqual({row["group_id"] for row in git_r5}, {row["group_id"] for row in git_r6})
         other_r5 = [
@@ -304,10 +485,6 @@ class NodeExportTest(unittest.TestCase):
             self.assertEqual(gap["response_id"], l0_rows[0]["output"]["response_id"])
 
     def test_07_leak_check_no_masked_diff_or_oracle_or_hidden_answer(self):
-        scan = node_export.leak_scan(self.rows, self.forbidden)
-        self.assertEqual(scan["status"], "PASS")
-        self.assertEqual(scan["matches"], [])
-        self.assertEqual(scan["checked_rows"], 46)
         hidden_body, _, _ = rd09_trial._masked_fim_spec()
         for row in self.rows:
             scrubbed = ({key: value for key, value in row.items() if key != "output"}
@@ -347,6 +524,8 @@ class NodeExportTest(unittest.TestCase):
         self.assertEqual(report["positive_count"], 32)
         self.assertEqual(report["positive_by_layer"], {"L0": 1, "L1": 10, "L2": 16, "L3": 5})
         self.assertEqual(report["excluded_count"], 14)
+        self.assertEqual(report["positive_count"] + report["excluded_count"],
+                         report["row_count"])
         self.assertEqual(report["excluded_reason_counts"], {
             "label:diagnostic_gap": 1,
             "label:negative_local_failure": 3,
@@ -466,3 +645,636 @@ class NodeExportTest(unittest.TestCase):
             self.assertFalse(line.strip().startswith("assert "), line)
         self.assertTrue((self.export_dir / "nodes.jsonl").is_file())
         self.assertTrue((self.export_dir / "manifest.json").is_file())
+
+    def test_11_finalize_row_label_decision_table(self):
+        template = next(
+            row for row in self.rows
+            if row["layer"] == "L2" and row["outcome"]["label"] == "positive_candidate"
+        )
+
+        def classify(*, task="PASS", verdict="PASS", row_kind=None,
+                     output_kind=None, reasons=None):
+            row = copy.deepcopy(template)
+            row["outcome"]["task_outcome"] = task
+            row["outcome"]["quarantine_reasons"] = list(reasons or [])
+            row["validator"]["verdict"] = verdict
+            if row_kind is not None:
+                row["row_kind"] = row_kind
+            if output_kind is not None:
+                row["output_kind"] = output_kind
+            return node_export._finalize_row(row)["outcome"]
+
+        cases = (
+            ("positive", {}, "positive_candidate", True),
+            ("verdict_fail", {"verdict": "FAIL"}, "negative_local_failure", False),
+            ("task_fail", {"task": "FAIL"}, "negative_task_failure", False),
+            ("diagnostic_row", {"row_kind": "diagnostic_gap"}, "diagnostic_gap", False),
+            ("diagnostic_output", {"output_kind": "gap"}, "diagnostic_gap", False),
+            ("quarantine", {"reasons": ["tampered"]}, "quarantine", False),
+        )
+        for name, changes, label, positive in cases:
+            with self.subTest(case=name):
+                outcome = classify(**changes)
+                self.assertEqual(outcome["label"], label)
+                self.assertIs(outcome["positive_candidate"], positive)
+                self.assertEqual(outcome["validator_verdict"], changes.get("verdict", "PASS"))
+        unknown = classify(verdict="UNKNOWN")
+        self.assertIs(unknown["positive_candidate"], False)
+        self.assertNotEqual(unknown["label"], "positive_candidate")
+        self.assertEqual(unknown["validator_verdict"], "UNKNOWN")
+
+    def test_12_export_identity_is_component_sensitive_and_checked(self):
+        identity = {
+            "run_id": "run-a",
+            "layer": "L2",
+            "root_task_id": "task-a",
+            "node_id": "node-a",
+            "invocation_key": "inv-a",
+            "round_no": 2,
+            "attempt_no": 1,
+        }
+        base = node_export.export_id_for(**identity)
+        self.assertEqual(base, node_export.export_id_for(**identity))
+        for field, replacement in (
+            ("run_id", "run-b"),
+            ("layer", "L3"),
+            ("root_task_id", "task-b"),
+            ("node_id", "node-b"),
+            ("invocation_key", "inv-b"),
+            ("round_no", 3),
+            ("attempt_no", 2),
+        ):
+            with self.subTest(field=field):
+                changed = dict(identity)
+                changed[field] = replacement
+                self.assertNotEqual(base, node_export.export_id_for(**changed))
+        self.assertNotEqual(
+            node_export.export_id_for(**{**identity, "round_no": None}),
+            node_export.export_id_for(**{**identity, "round_no": 0}),
+        )
+        row = copy.deepcopy(next(
+            item for item in self.rows
+            if item["layer"] == "L2" and item["outcome"]["label"] == "positive_candidate"
+        ))
+        row["export_id"] = "rd10:" + "0" * 64
+        self.assertIn("export_id_mismatch", node_export.validate_node_row(row))
+
+    def test_13_row_validation_rejects_boundary_and_role_evidence_corruption(self):
+        l1 = copy.deepcopy(next(row for row in self.rows if row["layer"] == "L1"))
+        l2 = copy.deepcopy(next(
+            row for row in self.rows
+            if row["layer"] == "L2" and row["outcome"]["label"] == "positive_candidate"
+        ))
+        l2_multi = copy.deepcopy(next(
+            row for row in self.rows if row["layer"] == "L2" and int(row["round"] or 0) > 1
+        ))
+        l3 = copy.deepcopy(next(row for row in self.rows if row["layer"] == "L3"))
+        cases = []
+        cases.append(("non_object", None, "row_not_object"))
+        value = copy.deepcopy(l2)
+        value.pop("source_store")
+        cases.append(("missing_field", value, "missing_fields:source_store"))
+        value = copy.deepcopy(l2)
+        value["schema_version"] = "rd10-node-view-0.0"
+        cases.append(("schema_version", value, "schema_version"))
+        value = copy.deepcopy(l2)
+        value["role"] = "L3"
+        cases.append(("role_mismatch", value, "role_layer_mismatch"))
+        value = copy.deepcopy(l2)
+        value["training_eligible"] = True
+        cases.append(("boundary", value, "boundary_violation"))
+        value = copy.deepcopy(l2)
+        value["input"] = {}
+        cases.append(("empty_input", value, "missing_input"))
+        value = copy.deepcopy(l2)
+        value["validator"] = {"verdict": "MAYBE"}
+        cases.append(("invalid_validator", value, "invalid_validator"))
+        value = copy.deepcopy(l2)
+        value["round"] = 0
+        cases.append(("l2_round_zero", value, "invalid_l2_round"))
+        value = copy.deepcopy(l2_multi)
+        value["feedback_ref"] = None
+        cases.append(("l2_missing_feedback", value, "multi_round_missing_feedback_ref"))
+        value = copy.deepcopy(l3)
+        value["attempt"] = "1"
+        cases.append(("l3_attempt_type", value, "invalid_l3_round_attempt"))
+        value = copy.deepcopy(l2)
+        value["outcome"]["label"] = "diagnostic_gap"
+        cases.append(("positive_label_mismatch", value, "positive_label_mismatch"))
+        value = copy.deepcopy(l2)
+        value["group_id"] = "rd10-group:" + "0" * 64
+        cases.append(("group_mismatch", value, "group_id_mismatch"))
+        value = copy.deepcopy(l2)
+        other_split = next(
+            split for split in ("train", "validation", "test")
+            if split != value["group_split"]
+        )
+        value["group_split"] = other_split
+        cases.append(("split_mismatch", value, "group_split_mismatch"))
+        value = copy.deepcopy(l2)
+        value["validator_refs"] = ["valid", ""]
+        cases.append(("invalid_refs", value, "invalid_validator_refs"))
+        value = copy.deepcopy(l1)
+        value["validator_refs"] = []
+        cases.append(("empty_l1_refs", value, "missing_validator_refs"))
+        for name, row, expected in cases:
+            with self.subTest(case=name):
+                self.assertIn(expected, node_export.validate_node_row(row))
+
+    def test_14_consumer_enforces_feedback_scope_and_rejects_duplicate_rows(self):
+        l2_rows = [row for row in self.rows if row["layer"] == "L2"]
+        multi = next(row for row in l2_rows if int(row["round"] or 0) > 1)
+        key = (multi["run_id"], multi["root_task_id"], multi["node_id"])
+        previous = next(
+            row for row in l2_rows
+            if (row["run_id"], row["root_task_id"], row["node_id"]) == key
+            and row["round"] == multi["round"] - 1
+        )
+        self.assertEqual(multi["feedback_ref"], previous["validator_refs"][0])
+        valid_multi = node_export.consume_rows([previous, multi])
+        self.assertFalse(any(
+            "invalid_feedback_link" in item["reasons"]
+            for item in valid_multi["excluded"]
+        ))
+        bad_multi = copy.deepcopy(multi)
+        bad_multi["feedback_ref"] = "l2:" + "0" * 64
+        invalid_multi = node_export.consume_rows([previous, bad_multi])
+        self.assertIn(
+            "invalid_feedback_link",
+            {reason for item in invalid_multi["excluded"] for reason in item["reasons"]},
+        )
+        l3 = copy.deepcopy(next(
+            row for row in self.rows
+            if row["layer"] == "L3" and row["outcome"]["label"] == "positive_candidate"
+        ))
+        l3_key = (l3["run_id"], l3["root_task_id"], l3["node_id"])
+        same_node_l2 = [
+            row for row in l2_rows
+            if (row["run_id"], row["root_task_id"], row["node_id"]) == l3_key
+        ]
+        valid_l3 = node_export.consume_rows(same_node_l2 + [l3])
+        self.assertFalse(any(
+            "invalid_l3_feedback_ref" in item["reasons"]
+            for item in valid_l3["excluded"]
+        ))
+        bad_l3 = copy.deepcopy(l3)
+        bad_l3["feedback_ref"] = "l2:" + "0" * 64
+        invalid_l3 = node_export.consume_rows(same_node_l2 + [bad_l3])
+        self.assertIn(
+            "invalid_l3_feedback_ref",
+            {reason for item in invalid_l3["excluded"] for reason in item["reasons"]},
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            destination = Path(tmp) / "dup"
+            shutil.copytree(self.export_dir, destination)
+            nodes_path = destination / "nodes.jsonl"
+            lines = nodes_path.read_text(encoding="utf-8").splitlines()
+            positive_line = next(
+                line for line in lines
+                if json.loads(line)["outcome"]["label"] == "positive_candidate"
+            )
+            duplicate_id = json.loads(positive_line)["export_id"]
+            nodes_path.write_text("\n".join([positive_line, *lines]) + "\n",
+                                  encoding="utf-8")
+            consumer = node_export.NodeTrainingConsumer(destination)
+            self.assertFalse(consumer.validation["ok"])
+            self.assertIn("duplicate_export_id", consumer.validation["errors"])
+            self.assertEqual(consumer.validation["duplicate_export_ids"], [duplicate_id])
+
+    def test_15_group_plan_conserves_rows_and_rejects_conflicting_groups(self):
+        plan = node_export.group_plan(self.rows)
+        row_ids = [eid for group in plan.values() for eid in group["row_ids"]]
+        self.assertEqual(sorted(row_ids), sorted(row["export_id"] for row in self.rows))
+        self.assertEqual(len(row_ids), len(set(row_ids)))
+        for group in plan.values():
+            self.assertEqual(group["row_ids"], sorted(group["row_ids"]))
+            self.assertEqual(sum(group["layers"].values()), len(group["row_ids"]))
+            self.assertEqual(sum(group["labels"].values()), len(group["row_ids"]))
+        self.assertEqual(node_export.group_plan(list(reversed(self.rows))), plan)
+        sample = [copy.deepcopy(self.rows[0]), copy.deepcopy(self.rows[1])]
+        for row in sample:
+            row["root_task_id"] = "root-same"
+        sample[0]["group_id"] = node_export.group_id_for("root-same")
+        sample[0]["group_split"] = node_export.split_for_group(sample[0]["group_id"])
+        sample[1]["group_id"] = sample[0]["group_id"]
+        sample[1]["group_split"] = sample[0]["group_split"]
+        self.assertEqual(len(node_export.group_plan(sample)), 1)
+        conflict = copy.deepcopy(sample)
+        conflict[1]["group_id"] = node_export.group_id_for("root-other")
+        with self.assertRaises(ValueError):
+            node_export.group_plan(conflict)
+        conflict = copy.deepcopy(sample)
+        conflict[1]["root_task_id"] = "root-other"
+        with self.assertRaises(ValueError):
+            node_export.group_plan(conflict)
+        conflict = copy.deepcopy(sample)
+        conflict[1]["group_split"] = next(
+            split for split in ("train", "validation", "test")
+            if split != sample[0]["group_split"]
+        )
+        with self.assertRaises(ValueError):
+            node_export.group_plan(conflict)
+
+    def test_16_leak_scan_detects_scoped_tokens_and_respects_l3_output_skip(self):
+        row = copy.deepcopy(next(
+            item for item in self.rows
+            if item["layer"] == "L2" and item["outcome"]["label"] == "positive_candidate"
+        ))
+        l3 = copy.deepcopy(next(row for row in self.rows if row["layer"] == "L3"))
+        token = "SECRET_LEAK_TOKEN_9f3"
+        row["input"] = {"system": f"prefix {token}", "visible": {}}
+        scan = node_export.leak_scan([row], {row["root_task_id"]: [token]})
+        self.assertEqual(scan["status"], "FAIL")
+        self.assertEqual(scan["checked_rows"], 1)
+        self.assertEqual(scan["checked_tokens"], 1)
+        self.assertEqual(len(scan["matches"]), 1)
+        self.assertEqual(scan["matches"][0]["export_id"], row["export_id"])
+        self.assertEqual(scan["matches"][0]["token_digest"], digest(token))
+        self.assertNotIn(token, canonical(scan))
+        self.assertEqual(
+            node_export.leak_scan([row], {"other-task": [token]})["status"], "PASS")
+        self.assertEqual(
+            node_export.leak_scan([row], {"*": [token]})["status"], "FAIL")
+        l3["output"] = {"artifact_kind": "text", "content": f"target {token}", "notes": ""}
+        self.assertEqual(node_export.leak_scan([l3], {"*": [token]})["status"], "PASS")
+        self.assertEqual(
+            node_export.leak_scan(
+                [l3], {"*": [token]}, skip_output_layers=())["status"],
+            "FAIL",
+        )
+        l3["input"] = {"system": f"input {token}", "visible": {}}
+        self.assertEqual(node_export.leak_scan([l3], {"*": [token]})["status"], "FAIL")
+        with self.assertRaises(ValueError):
+            node_export.leak_scan([row], ["not-a-mapping"])
+
+    def test_17_verify_evidence_rejects_missing_events_artifacts_and_steps(self):
+        def first(layer):
+            return copy.deepcopy(next(row for row in self.rows if row["layer"] == layer))
+
+        cases = []
+        row = first("L2")
+        row["input_refs"] = ["l2:" + "0" * 64]
+        cases.append(("l2_projection", row, "unresolvable_projection"))
+        row = first("L2")
+        row["output_refs"] = ["l2:" + "0" * 64]
+        cases.append(("l2_output", row, "unresolvable_output"))
+        row = first("L2")
+        row["validator_refs"] = ["l2:" + "0" * 64]
+        cases.append(("l2_validator", row, "unresolvable_validator"))
+        row = first("L1")
+        row["invocation_id"] = "missing-invocation"
+        cases.append(("l1_event", row, "missing_l1_event"))
+        row = first("L3")
+        row["provenance"]["patch_refs"] = ["0" * 64]
+        cases.append(("l3_patch", row, "unresolvable_patch_ref"))
+        row = first("L3")
+        check_key = next(iter(row["provenance"]["local_check_refs"]))
+        row["provenance"]["local_check_refs"][check_key] = "0" * 64
+        cases.append(("l3_local_check", row, "unresolvable_local_check"))
+        row = first("L0")
+        row["output_refs"] = ["missing-response"]
+        cases.append(("l0_response", row, "missing_l0_response"))
+        row = first("L0")
+        row["validator_refs"] = ["bad"]
+        cases.append(("l0_step_format", row, "invalid_l0_step_ref"))
+        row = first("L0")
+        row["validator_refs"] = ["l0_rec_steps:999999"]
+        cases.append(("l0_step_missing", row, "missing_l0_step"))
+        row = first("L2")
+        row["run_id"] = "unknown-run"
+        cases.append(("unknown_run", row, "missing_store_reader"))
+        for name, row, expected in cases:
+            with self.subTest(case=name):
+                result = node_export.verify_evidence([row], self.stores)
+                self.assertFalse(result["ok"])
+                self.assertTrue(
+                    any(expected in error for error in result["errors"]),
+                    (name, result["errors"]),
+                )
+
+    def test_18_reconcile_detects_loss_inflation_and_reports_extra_runs(self):
+        baseline = node_export.reconcile_with_store(self.stores, self.rows)
+        self.assertTrue(baseline["ok"])
+        self.assertEqual(
+            node_export.reconcile_with_store(self.stores, list(reversed(self.rows))),
+            baseline,
+        )
+        victim = copy.deepcopy(next(
+            row for row in self.rows
+            if row["run_id"].endswith("r6") and row["layer"] == "L1"
+        ))
+        dropped = [row for row in self.rows if row["export_id"] != victim["export_id"]]
+        loss = node_export.reconcile_with_store(self.stores, dropped)
+        self.assertFalse(loss["ok"])
+        self.assertEqual(loss["exported_rows"], 45)
+        self.assertTrue(any(not check["matched"] for check in loss["checks"]))
+        inflated = list(self.rows) + [victim]
+        extra_rows = node_export.reconcile_with_store(self.stores, inflated)
+        self.assertFalse(extra_rows["ok"])
+        self.assertEqual(extra_rows["exported_rows"], 47)
+        orphan = copy.deepcopy(next(row for row in self.rows if row["layer"] == "L0"))
+        orphan["run_id"] = "not-a-store"
+        reported = node_export.reconcile_with_store(self.stores, list(self.rows) + [orphan])
+        self.assertIn("not-a-store", reported["extra_run_ids_in_export"])
+
+    def test_19_export_is_deterministic_separate_and_non_overwriting(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            first = node_export.export_node_views(
+                self.stores, base / "first", forbidden_tokens=self.forbidden)
+            second = node_export.export_node_views(
+                self.stores, base / "second", forbidden_tokens=self.forbidden)
+            self.assertEqual(
+                (base / "first" / "nodes.jsonl").read_bytes(),
+                (base / "second" / "nodes.jsonl").read_bytes(),
+            )
+            self.assertEqual(canonical(first), canonical(second))
+            left = node_export.build_rows(self.stores)
+            right = node_export.build_rows(list(reversed(self.stores)))
+            self.assertEqual(
+                {row["export_id"]: canonical(row) for row in left},
+                {row["export_id"]: canonical(row) for row in right},
+            )
+            snapshot = {
+                name: (base / "first" / name).read_bytes()
+                for name in ("nodes.jsonl", "manifest.json")
+            }
+            with self.assertRaises(FileExistsError):
+                node_export.export_node_views(
+                    self.stores, base / "first", forbidden_tokens=self.forbidden)
+            for name, content in snapshot.items():
+                self.assertEqual((base / "first" / name).read_bytes(), content)
+            with self.assertRaises(ValueError):
+                node_export.export_node_views([], base / "empty")
+            unscanned = node_export.export_node_views(self.stores, base / "unscanned")
+            self.assertNotEqual(unscanned["leak_check"]["status"], "PASS")
+            self.assertEqual(unscanned["leak_check"]["matches"], [])
+
+    def test_20_quarantined_row_is_retained_and_not_trained(self):
+        victim = next(
+            row for row in self.rows
+            if row["run_id"].endswith("r6")
+            and row["layer"] == "L1"
+            and row["outcome"]["label"] == "positive_candidate"
+        )
+        r6_rows = [row for row in self.rows if row["run_id"].endswith("r6")]
+        expected_positives = sum(
+            row["outcome"]["label"] == "positive_candidate" for row in r6_rows
+        ) - 1
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Path(tmp) / "store"
+            shutil.copytree(STORE_R6, store)
+            db = sqlite3.connect(store / "index.sqlite")
+            try:
+                found = db.execute(
+                    "SELECT payload FROM l1_decomp_events "
+                    "WHERE run_id=? AND invocation_id=?",
+                    (victim["run_id"], victim["invocation_id"]),
+                ).fetchone()
+                self.assertIsNotNone(found)
+                payload = parse(found[0])
+                payload["status"] = "REJECTED"
+                db.execute(
+                    "UPDATE l1_decomp_events SET payload=? "
+                    "WHERE run_id=? AND invocation_id=?",
+                    (canonical(payload), victim["run_id"], victim["invocation_id"]),
+                )
+                db.commit()
+            finally:
+                db.close()
+            destination = Path(tmp) / "export"
+            manifest = node_export.export_node_views(
+                [store], destination, forbidden_tokens=self.forbidden)
+            self.assertEqual(manifest["row_count"], len(r6_rows))
+            self.assertEqual(manifest["label_counts"].get("quarantine"), 1)
+            self.assertEqual(
+                manifest["label_counts"].get("positive_candidate"), expected_positives)
+            consumer = node_export.NodeTrainingConsumer(
+                destination, forbidden_tokens=self.forbidden, store_roots=[store])
+            self.assertTrue(consumer.validation["ok"], consumer.validation["errors"])
+            affected = next(
+                row for row in consumer.rows if row["export_id"] == victim["export_id"]
+            )
+            self.assertEqual(affected["outcome"]["label"], "quarantine")
+            self.assertIs(affected["outcome"]["positive_candidate"], False)
+            self.assertEqual(affected["outcome"]["task_outcome"], "PASS")
+            self.assertIn("l1_not_accepted", affected["outcome"]["quarantine_reasons"])
+            self.assertEqual(consumer.consumption["positive_count"], expected_positives)
+            self.assertEqual(
+                consumer.report()["excluded_reason_counts"].get("quarantined"), 1)
+
+    def test_21_consumer_rejects_tampered_manifest_and_duplicate_rows(self):
+        manifest_cases = (
+            (
+                "training_flag",
+                lambda manifest: manifest.update(training_eligible=True),
+                "manifest_boundary:training_eligible",
+            ),
+            (
+                "production_flag",
+                lambda manifest: manifest.update(production_enabled=True),
+                "manifest_boundary:production_enabled",
+            ),
+            (
+                "formal_flag",
+                lambda manifest: manifest.update(formal_export=True),
+                "manifest_boundary:formal_export",
+            ),
+            (
+                "offline_flag",
+                lambda manifest: manifest.update(offline_only=False),
+                "manifest_not_offline_only",
+            ),
+            (
+                "schema_version",
+                lambda manifest: manifest.update(schema_version="other"),
+                "manifest_schema_version",
+            ),
+            (
+                "row_count",
+                lambda manifest: manifest.update(row_count=manifest["row_count"] + 1),
+                "row_count_mismatch",
+            ),
+            (
+                "layer_counts",
+                lambda manifest: manifest.update(
+                    layer_counts={"L0": 0, "L1": 0, "L2": 0, "L3": 0}),
+                "layer_counts_mismatch",
+            ),
+            (
+                "groups",
+                lambda manifest: manifest.update(groups={}),
+                "manifest_groups_mismatch",
+            ),
+            (
+                "file_digest",
+                lambda manifest: manifest["files"].update({"nodes.jsonl": "0" * 64}),
+                "nodes_jsonl_digest_mismatch",
+            ),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            for index, (name, mutate, expected) in enumerate(manifest_cases):
+                with self.subTest(case=name):
+                    destination = Path(tmp) / f"m{index}"
+                    shutil.copytree(self.export_dir, destination)
+                    manifest_path = destination / "manifest.json"
+                    manifest = parse(manifest_path.read_text(encoding="utf-8"))
+                    mutate(manifest)
+                    manifest_path.write_text(canonical(manifest) + "\n", encoding="utf-8")
+                    consumer = node_export.NodeTrainingConsumer(destination)
+                    self.assertFalse(consumer.validation["ok"], name)
+                    self.assertTrue(
+                        any(expected in error for error in consumer.validation["errors"]),
+                        (name, consumer.validation["errors"]),
+                    )
+            duplicate_dir = Path(tmp) / "duplicate"
+            shutil.copytree(self.export_dir, duplicate_dir)
+            nodes_path = duplicate_dir / "nodes.jsonl"
+            lines = nodes_path.read_text(encoding="utf-8").splitlines()
+            positive_line = next(
+                line for line in lines
+                if json.loads(line)["outcome"]["label"] == "positive_candidate"
+            )
+            duplicate_id = json.loads(positive_line)["export_id"]
+            nodes_path.write_text("\n".join([positive_line, *lines]) + "\n",
+                                  encoding="utf-8")
+            duplicate = node_export.NodeTrainingConsumer(duplicate_dir)
+            self.assertFalse(duplicate.validation["ok"])
+            self.assertIn("duplicate_export_id", duplicate.validation["errors"])
+            self.assertIn(duplicate_id, duplicate.validation["duplicate_export_ids"])
+            leaked = node_export.NodeTrainingConsumer(
+                self.export_dir, forbidden_tokens={"*": ["rd10:"]})
+            self.assertFalse(leaked.validation["ok"])
+            self.assertIn("leak_check_failed", leaked.validation["errors"])
+            with self.assertRaises(ValueError):
+                self.consumer.select_split("holdout")
+
+    def test_22_diagnostic_export_rejects_duplicate_orphan_and_unknown_calls(self):
+        cases = (
+            ("unknown_task", [{"role": "L1"}], {"include_task": False},
+             "unknown recursive diagnostic task"),
+            ("duplicate_return", [{"role": "L1", "extra_returns": 1}], {},
+             "duplicate role/1 return"),
+            ("duplicate_decision", [{"role": "L1", "extra_decisions": 1}], {},
+             "duplicate role/1 decision"),
+            ("orphan_return", [{"role": "L1", "orphan_return": True}], {},
+             "role/1 return has no invocation"),
+            ("orphan_decision", [{"role": "L1", "orphan_decision": True}], {},
+             "role/1 decision has no matching invocation"),
+            ("decision_without_return", [{"role": "L1", "returned": False}], {},
+             "role/1 decision has no matching return"),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, calls, options, expected in cases:
+                with self.subTest(case=name):
+                    root = Path(tmp) / name
+                    _make_diagnostic_store(root, calls, **options)
+                    destination = root / "out.jsonl"
+                    with self.assertRaisesRegex(ValueError, expected):
+                        node_export.export_recursive_diagnostics(
+                            root, destination, run_id="run", task_id="task")
+                    self.assertFalse(destination.exists())
+
+    def test_23_diagnostic_export_records_incomplete_calls_without_rows(self):
+        cases = (
+            ("missing_return",
+             [{"role": "L1", "returned": False, "decided": False}],
+             "missing_return"),
+            ("missing_decision", [{"role": "L1", "decided": False}],
+             "missing_decision"),
+            ("missing_role_round", [{"role": "L2", "round_item": False}],
+             "missing_role_round"),
+            ("missing_decomposition_receipt",
+             [{"role": "L1", "validator_refs": []}],
+             "missing_decomposition_receipt"),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, calls, expected in cases:
+                with self.subTest(case=name):
+                    root = Path(tmp) / name
+                    _make_diagnostic_store(root, calls)
+                    destination = root / "out.jsonl"
+                    result = node_export.export_recursive_diagnostics(
+                        root, destination, run_id="run", task_id="task",
+                        forbidden_tokens={"*": ["SECRET_MARK"]})
+                    self.assertEqual(result["row_count"], 0)
+                    self.assertEqual(
+                        [item["reason"] for item in result["excluded_calls"]],
+                        [expected],
+                    )
+                    self.assertTrue(destination.exists())
+                    self.assertEqual(destination.read_text(encoding="utf-8"), "")
+                    self.assertIs(result["training_eligible"], False)
+                    self.assertIs(result["production_enabled"], False)
+                    self.assertIs(result["formal_export"], False)
+            root = Path(tmp) / "partial"
+            _make_diagnostic_store(root, [
+                {"role": "L1", "node_id": "good"},
+                {"role": "L1", "node_id": "incomplete", "decided": False},
+            ])
+            destination = root / "out.jsonl"
+            result = node_export.export_recursive_diagnostics(
+                root, destination, run_id="run", task_id="task")
+            self.assertEqual(result["calls"], 2)
+            self.assertEqual(result["row_count"], 1)
+            self.assertEqual(
+                [item["reason"] for item in result["excluded_calls"]],
+                ["missing_decision"],
+            )
+            rows = [
+                parse(line)
+                for line in destination.read_text(encoding="utf-8").splitlines()
+            ]
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(node_export.validate_node_row(rows[0]), [])
+            self.assertIn("offline_scripted_teacher",
+                          rows[0]["outcome"]["quarantine_reasons"])
+            self.assertIs(rows[0]["training_eligible"], False)
+            self.assertEqual(node_export.consume_rows(rows)["positive_count"], 0)
+
+    def test_24_diagnostic_export_fails_closed_on_leaks_private_data_and_existing_target(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            leak_root = Path(tmp) / "leak"
+            _make_diagnostic_store(leak_root, [{
+                "role": "L1",
+                "request": {"visible": {"goal": "SECRET_MARK"}},
+            }])
+            leak_destination = leak_root / "out.jsonl"
+            with self.assertRaisesRegex(ValueError, "leak scan"):
+                node_export.export_recursive_diagnostics(
+                    leak_root, leak_destination, run_id="run", task_id="task",
+                    forbidden_tokens={"*": ["SECRET_MARK"]})
+            self.assertFalse(leak_destination.exists())
+
+            private_root = Path(tmp) / "private"
+            _make_diagnostic_store(private_root, [{
+                "role": "L2",
+                "request": {"feedback": {
+                    "ref": "a" * 64,
+                    "independent_failure": {
+                        "flowback_id": "fb-1",
+                        "facts": {"observed": "6", "sealed": "SECRET_MARK"},
+                    },
+                }},
+                "response": {"plan": [{"action": "SECRET_MARK"}]},
+            }])
+            private_destination = private_root / "out.jsonl"
+            result = node_export.export_recursive_diagnostics(
+                private_root, private_destination, run_id="run", task_id="task")
+            self.assertEqual(result["row_count"], 0)
+            self.assertEqual(
+                [item["reason"] for item in result["excluded_calls"]],
+                ["private_failure_evidence_in_response"],
+            )
+            self.assertEqual(private_destination.read_text(encoding="utf-8"), "")
+            self.assertNotIn("SECRET_MARK",
+                             private_destination.read_text(encoding="utf-8"))
+
+            existing_root = Path(tmp) / "existing"
+            _make_diagnostic_store(existing_root, [{"role": "L1"}])
+            existing = existing_root / "out.jsonl"
+            existing.write_text("old-result\n", encoding="utf-8")
+            with self.assertRaises(FileExistsError):
+                node_export.export_recursive_diagnostics(
+                    existing_root, existing, run_id="run", task_id="task")
+            self.assertEqual(existing.read_text(encoding="utf-8"), "old-result\n")

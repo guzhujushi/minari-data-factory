@@ -19,6 +19,7 @@ from .common.storage import safe
 from .l0_recovery import L2_GAP_PREFIX, resolved_l2_gap
 from .l3_composition import L3FlowbackRejected, read_l2_failure
 from .node_graph import NodeEvidence
+from .node_queue import _parent_obligations_ready
 from .node_rounds import NodeRounds
 
 
@@ -28,6 +29,8 @@ class OutputKind(str, Enum):
     BINDING = "binding"
     CHILD_PROPOSAL = "child_proposal"
     GAP = "gap"
+    STOP = "stop"
+    TYPED_HOLE = "typed_hole"
 
 
 class L2Rejected(ValueError):
@@ -127,13 +130,15 @@ def _guard_fields(value):
             _guard_fields(child)
 
 
-def _outside_text(graph, node, visible_refs):
+def _outside_text(graph, node, visible_refs, *, allowed_contracts=()):
     """Known cross-node contracts and unreleased graph evidence are out of scope."""
     hidden = set()
     for other in graph.nodes:
         if other.node_id == node.node_id:
             continue
-        if other.node_id == graph.root_id or other.contract != node.contract:
+        if other.node_id not in allowed_contracts and (
+            other.node_id == graph.root_id or other.contract != node.contract
+        ):
             hidden.add(other.contract)
         evidence = graph.evidence_for(other.node_id)
         if evidence is not None:
@@ -169,7 +174,7 @@ def _validate_scope(scope, boundary):
             _reject("output exceeds the local read/write scope")
 
 
-def _validate_output(output, visible, hidden):
+def _validate_output(output, visible, hidden, *, recursive=False):
     _guard_fields(output)
     _fields(output, ("target", "kind", "payload"), ("dependencies", "primitive_refs", "scope"))
     if canonical(output["target"]) != canonical(visible["target"]):
@@ -191,7 +196,8 @@ def _validate_output(output, visible, hidden):
     _local_text(payload, hidden)
     if kind is OutputKind.INTERMEDIATE_BEHAVIOR:
         _fields(payload, ("behavior",))
-        _string(payload["behavior"])
+        if not recursive or not isinstance(payload["behavior"], dict):
+            _string(payload["behavior"])
     elif kind is OutputKind.LOCAL_PLAN:
         _fields(payload, ("steps",))
         steps = payload["steps"]
@@ -214,13 +220,16 @@ def _validate_output(output, visible, hidden):
             if type(binding["value"]) not in scalar_types:
                 _reject("binding value does not match the local port's scalar type")
     elif kind is OutputKind.CHILD_PROPOSAL:
-        _fields(payload, ("goal", "scope", "checks"), ("contract_change",))
+        _fields(payload, ("goal", "scope", "checks"), ("contract_change", "parts"))
         _string(payload["goal"])
         if not _refs(payload["checks"]):
             _reject("child proposal needs independent verification conditions")
         _validate_scope(payload["scope"], visible["boundary"])
         if "contract_change" in payload:
             _string(payload["contract_change"])
+    elif kind in (OutputKind.STOP, OutputKind.TYPED_HOLE):
+        _fields(payload, ("reason",))
+        _string(payload["reason"])
     else:
         _fields(payload, ("question",), ("input_port",))
         _string(payload["question"])
@@ -258,13 +267,14 @@ class L2Reasoner:
     training_eligible = False
     production_enabled = False
 
-    def __init__(self, rounds: NodeRounds, *, checker, primitive_allowlist=None):
+    def __init__(self, rounds: NodeRounds, *, checker, primitive_allowlist=None, recursive=False):
         if not callable(checker):
             raise ValueError("an independent local checker is required")
         self.rounds = rounds
         self.store = rounds.store
         self.run_id = rounds.run_id
         self.checker = checker
+        self.recursive = recursive
         self.primitive_allowlist = {
             key: frozenset(_refs(refs))
             for key, refs in (primitive_allowlist or {}).items()
@@ -313,7 +323,10 @@ class L2Reasoner:
         node = nodes.get(node_id)
         if node is None:
             _reject("unknown node")
-        if graph.children_of(node_id) or (node.parent_id is None and not node.atomicity.is_atomic):
+        if self.recursive:
+            if not _parent_obligations_ready(graph, node_id, nodes):
+                _reject("parent obligations are not ready")
+        elif graph.children_of(node_id) or (node.parent_id is None and not node.atomicity.is_atomic):
             _reject("decomposed nodes and non-atomic roots require their own route")
         closed = db.execute(
             "SELECT 1 FROM l2_reason_submissions "
@@ -343,14 +356,21 @@ class L2Reasoner:
             _reject("feedback must reference the immediately preceding round's validator")
         if prev["role"] == "L3" and kind == "independent_failure":
             try:
-                return read_l2_failure(db, self.store, graph, node, prev, ref), ref
+                return read_l2_failure(db, self.store, graph, node, prev, ref,
+                                       opaque_ref=self.recursive), ref
             except L3FlowbackRejected as error:
                 _reject(str(error))
+        if self.recursive and prev["role"] == "L1":
+            if kind != "feedback" or not graph.children_of(node.node_id):
+                _reject("L1 continuation requires completed local child work")
+            return {"ref": ref, "reason": "local child results are ready"}, ref
         feedback = self._read(db, ref, "validator")
         if feedback["output_ref"] not in prev["output_refs"]:
             _reject("feedback is not bound to the preceding round output")
         verdicts = {item["verdict"] for item in feedback["checks"].values()}
-        if kind == "feedback" and verdicts == {"PASS"}:
+        if kind == "feedback" and verdicts == {"PASS"} and not (
+            self.recursive and self._read(db, feedback["output_ref"], "output")["kind"] == "local_plan"
+        ):
             _reject("passing checks alone do not justify repeated inference")
         if kind == "independent_failure" and "FAIL" not in verdicts:
             _reject("independent failure requires a failed check")
@@ -360,7 +380,17 @@ class L2Reasoner:
         ).fetchone()
         request = json.loads(row[0])["request"] if row else None
         visible = {"ref": ref, "checks": feedback["checks"]}
+        if self.recursive:
+            visible["checks"] = {key: {field: value[field] for field in ("verdict", "evidence_ref")}
+                                 for key, value in feedback["checks"].items()}
+        if self.recursive:
+            prior = self._read(db, feedback["output_ref"], "output")
+            if prior["kind"] == "local_plan":
+                visible["prior_plan"] = prior["payload"]["steps"]
         if request is not None and kind not in ("gap", "decomposition_change"):
+            if self.recursive and request["revision"] < graph.revision and kind == "feedback":
+                visible["gap_expired"] = "The prior request version expired. Reassess the local missing fact."
+                return visible, ref
             _reject("preceding L2 gap requires resolved L0 feedback or a decomposition change")
         if kind == "gap":
             if request is None:
@@ -412,9 +442,11 @@ class L2Reasoner:
         prev = self.rounds._last_round(db, task_id, node_id)
         feedback, change_ref = self._feedback(db, graph, node, prev, change_kind, feedback_ref)
         obligations = []
+        ancestor_ids = set()
         branch = node
         while branch.parent_id is not None:
             parent = nodes[branch.parent_id]
+            ancestor_ids.add(parent.node_id)
             obligations.extend(
                 {"id": obligation.obligation_id, "requirement": obligation.requirement}
                 for obligation in parent.obligations if branch.node_id in obligation.children
@@ -438,13 +470,26 @@ class L2Reasoner:
             "primitive_refs": sorted(primitive_refs),
             "feedback": feedback,
         })
+        if self.recursive:
+            visible["local_results"] = {
+                obligation.obligation_id: [dict(graph.evidence_for(child).outputs)
+                                           for child in obligation.children
+                                           if graph.evidence_for(child) is not None]
+                for obligation in node.obligations if obligation.children
+            }
+        released = set(dependencies.values())
+        for results in visible.get("local_results", {}).values():
+            released.update(ref for result in results for ref in result.values())
         _guard_fields(visible)
-        hidden = _outside_text(graph, node, set(dependencies.values()))
-        for field in ("goal", "ancestor_obligations", "boundary", "primitive_refs", "feedback"):
+        hidden = _outside_text(graph, node, released)
+        for field in ("goal", "boundary", "primitive_refs", "feedback"):
             _local_text(visible[field], hidden)
+        _local_text(visible["ancestor_obligations"],
+                    _outside_text(graph, node, released, allowed_contracts=ancestor_ids))
         return visible, {
             "previous_work_item_id": prev["work_item_id"] if prev else None,
             "change_kind": change_kind, "change_ref": change_ref,
+            **({"feedback_ref": feedback_ref} if self.recursive else {}),
         }
 
     def project(self, task_id, node_id, *, primitive_refs=(), change_kind=None,
@@ -498,22 +543,42 @@ class L2Reasoner:
         self._validate_primitives(task_id, node_id, target["node_version"], visible["primitive_refs"])
         feedback = visible["feedback"]
         current_feedback, change_ref = self._feedback(
-            db, graph, node, prev, projection["change_kind"], feedback["ref"] if feedback else None,
+            db, graph, node, prev, projection["change_kind"],
+            projection.get("feedback_ref", feedback["ref"] if feedback else None),
         )
         if (_json(current_feedback) != feedback or change_ref != projection["change_ref"]):
             _reject("stale L2 feedback projection")
         output = args["output"]
-        hidden = _outside_text(graph, node, set(dependencies.values()))
-        kind = _validate_output(output, visible, hidden)
+        if self.recursive:
+            for duty in node.obligations:
+                current = [dict(graph.evidence_for(child).outputs) for child in duty.children
+                           if graph.evidence_for(child) is not None]
+                if duty.children and current != visible["local_results"][duty.obligation_id]:
+                    _reject("stale local child results")
+        released = set(dependencies.values())
+        for results in visible.get("local_results", {}).values():
+            released.update(ref for result in results for ref in result.values())
+        hidden = _outside_text(graph, node, released)
+        kind = _validate_output(output, visible, hidden, recursive=self.recursive)
         queue_work_id = self._claimed_gap_work(db, graph, node_id) if kind is OutputKind.GAP else None
-        checks = _checked_results(self.checker(_json(visible), _json(output)), visible, hidden)
+        if kind is OutputKind.TYPED_HOLE:
+            if not self.recursive:
+                _reject("typed holes require a recursive runtime")
+            checks = {}
+        else:
+            checks = _checked_results(self.checker(_json(visible), _json(output)), visible, hidden)
         output_ref = _artifact_ref("output", output)
         validation = {"output_ref": output_ref, "checks": checks}
         validator_ref = _artifact_ref("validator", validation)
         verdicts = {item["verdict"] for item in checks.values()}
         business_status = "FAIL" if "FAIL" in verdicts else "UNKNOWN"
-        if args["close"]:
-            if not node.atomicity.is_atomic or kind not in (
+        close = args["close"]
+        if self.recursive and close:
+            close = verdicts == {"PASS"} and (
+                node.atomicity.is_atomic or bool(graph.children_of(node_id))
+            )
+        if close:
+            if (not node.atomicity.is_atomic and not self.recursive) or kind not in (
                 OutputKind.BINDING, OutputKind.INTERMEDIATE_BEHAVIOR,
             ):
                 _reject("closure requires an atomic node and a local result")
@@ -525,6 +590,7 @@ class L2Reasoner:
                 task_id, node_id, graph.revision,
                 tuple((port.name, output_ref) for port in node.outputs),
                 tuple((check, item["evidence_ref"]) for check, item in checks.items()),
+                choices=self.closure_choices(graph, node) if self.recursive else (),
             )
             try:
                 # Validate against the RD-01 closure rules without publishing graph evidence.
@@ -538,9 +604,10 @@ class L2Reasoner:
             invocation_id=args["invocation_id"], candidate_id=args["candidate_id"],
             attempt=args["attempt"], tokens_used=args["tokens_used"],
             input_refs=(projection_ref,), output_refs=(output_ref,),
-            validator_refs=(validator_ref,), feedback_ref=feedback["ref"] if feedback else None,
+            validator_refs=(validator_ref,), feedback_ref=projection.get(
+                "feedback_ref", feedback["ref"] if feedback else None),
             change_kind=projection["change_kind"], change_ref=projection["change_ref"],
-            state_ref=f"l2:{kind.value}:{business_status}:{args['close']}",
+            state_ref=f"l2:{kind.value}:{business_status}:{close}",
         )
         if error is not None:
             return None, error
@@ -568,14 +635,20 @@ class L2Reasoner:
             }
         receipt = _json({
             "round": round_item, "work_status": "DONE", "business_status": business_status,
-            "node_closed": args["close"], "request": request, "proposal": proposal, **_BOUNDARY,
+            "node_closed": close, "request": request, "proposal": proposal, **_BOUNDARY,
         })
         db.execute(
             "INSERT INTO l2_reason_submissions VALUES(?,?,?,?,?,?,?,?)",
-            (*key, task_id, node_id, target["node_version"], args["close"],
+            (*key, task_id, node_id, target["node_version"], close,
              fingerprint, canonical(receipt)),
         )
         return receipt, None
+
+    @staticmethod
+    def closure_choices(graph, node):
+        return tuple((duty.obligation_id, next(child for child in duty.children
+                                              if graph.evidence_for(child) is not None))
+                     for duty in node.obligations if duty.mode == "OR")
 
     def submit(self, task_id, node_id, *, projection_ref, invocation_id, candidate_id,
                output, close=False, attempt=None, tokens_used=0):

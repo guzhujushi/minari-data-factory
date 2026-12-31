@@ -11,8 +11,10 @@ from data_factory.l0_recovery import (
     L0NodeQueue,
     L0QueryOrderRejected,
     L0Recovery,
+    L0RecoveryError,
     L0ResponseRejected,
     L0WakeRejected,
+    resolved_l2_gap,
 )
 from data_factory.node_graph import (
     Atomicity,
@@ -23,6 +25,7 @@ from data_factory.node_graph import (
     Port,
     Scope,
 )
+from data_factory.node_queue import NodeQueue
 from data_factory.role_queue import RoleQueue
 
 
@@ -119,6 +122,11 @@ class L0RecoveryTests(unittest.TestCase):
         self.assertEqual(waiting["l0_request_id"], request["request_id"])
         self.assertEqual(self.recovery.node_state("task", "target")["status"], "WAITING")
         self.assertEqual(self.queue.get_node("task", "sibling")["status"], "READY")
+        nodes = {item["node_id"]: item for item in self.queue.nodes("task")}
+        self.assertEqual(nodes["target"]["status"], "WAITING")
+        self.assertEqual(nodes["target"]["reason"], "L0_RECOVERY")
+        self.assertEqual(nodes["target"]["l0_request_id"], request["request_id"])
+        self.assertEqual(nodes["sibling"]["status"], "READY")
 
         with self.assertRaisesRegex(L0QueryOrderRejected, "PROJECT_ARTIFACT"):
             self.recovery.ask_user(
@@ -217,6 +225,10 @@ class L0RecoveryTests(unittest.TestCase):
             if event["event"] == "L0_RESPONSE_REJECTED"
         ]
         self.assertEqual(len(rejected), 4)
+        self.assertTrue(all(
+            not event["training_eligible"] and not event["production_enabled"]
+            for event in rejected
+        ))
         self.assertIsNone(self.recovery.response_for_request(request_id))
         self.assertEqual(self.queue.get_node("task", "target")["status"], "WAITING")
 
@@ -304,6 +316,24 @@ class L0RecoveryTests(unittest.TestCase):
         nodes[1] = replace(nodes[1], contract="Revised target contract")
         self.queue.revise_graph("task", nodes, expected_revision=1)
         self.assertEqual(self.recovery.graphs.load("task").revision, 2)
+        steps_before_stale = self.recovery.steps(request_id)
+        with self.assertRaisesRegex(L0RecoveryError, "stale"):
+            self.recovery.record_authorized_tool_result(
+                request_id, invocation_id="tool-after-revise",
+                tool_ref="tool:repo-read", authorization_ref="auth:readonly",
+                source_refs=("tool:late",),
+            )
+        self.assertEqual(self.recovery.steps(request_id), steps_before_stale)
+        with self.assertRaisesRegex(L0RecoveryError, "claimed|stale"):
+            self.recovery.request_gap(
+                task_id="task", node_id="target",
+                work_item_id=work["work_item_id"], graph_revision=2,
+                gap_key="missing-routing",
+                description="Need an observed repository fact",
+                invocation_id="req-after-revise",
+                requested_fact="routing-constraint",
+            )
+        self.assertEqual(self.recovery.pending_requests("task"), [request])
         for invocation, revision in (("resp-old-rev", 1), ("resp-new-rev", 2)):
             with self.assertRaisesRegex(L0WakeRejected, "stale"):
                 self.recovery.respond(
@@ -365,6 +395,11 @@ class L0RecoveryTests(unittest.TestCase):
 
         with self.assertRaisesRegex(L0WakeRejected, "not WAITING"):
             self.recovery.respond(request_id, invocation_id="resp-late", **args)
+        self.assertEqual(
+            sum(event["event"] == "L0_WAKE_REJECTED_ALREADY_RESOLVED"
+                for event in self.recovery.events("task")),
+            1,
+        )
         with closing(self.store.connect()) as db:
             self.assertEqual(
                 db.execute("SELECT COUNT(*) FROM l0_rec_responses").fetchone()[0], 1,
@@ -424,6 +459,14 @@ class L0RecoveryTests(unittest.TestCase):
         conflict_args["description"] = "Different payload"
         with self.assertRaisesRegex(L0InvocationConflict, "different payload"):
             self.recovery.request_gap(**conflict_args)
+        request_conflicts = [
+            event for event in self.recovery.events("task")
+            if event["event"] == "L0_REQUEST_CONFLICT"
+        ]
+        self.assertEqual(len(request_conflicts), 1)
+        self.assertEqual(
+            request_conflicts[0]["detail"]["invocation_id"], "req-reopen",
+        )
         self.assertEqual(len(self.recovery.pending_requests("task")), 1)
         step_args = (request["request_id"],)
         self._artifact(step_args[0], invocation="reopen-artifact")
@@ -459,12 +502,20 @@ class L0RecoveryTests(unittest.TestCase):
             response,
         )
         self.assertEqual(reopened.events("task"), events_after_wake)
+        self.assertEqual(reopened.request_gap(**request_args)["status"], "WOKEN")
+        self.assertEqual(reopened.events("task"), events_after_wake)
         with self.assertRaisesRegex(L0InvocationConflict, "different payload"):
             conflict_response = dict(response_args)
             conflict_response["facts"] = {"branch": "dev"}
             reopened.respond(
                 request["request_id"], invocation_id="resp-reopen", **conflict_response,
             )
+        response_conflicts = [
+            event for event in reopened.events("task")
+            if event["event"] == "L0_RESPONSE_CONFLICT"
+        ]
+        self.assertEqual(len(response_conflicts), 1)
+        self.assertEqual(reopened.get_request(request["request_id"])["status"], "WOKEN")
         self.assertEqual(reopened.queue.get_node("task", "target")["status"], "READY")
 
         again = L0Recovery(Store(self.directory), run_id="run", max_claims=3)
@@ -498,7 +549,631 @@ class L0RecoveryTests(unittest.TestCase):
             "l0_rec_responses", "l0_rec_events",
         }.issubset(l0_tables))
         self.assertEqual(role_queue.get("legacy-job"), legacy)
+        self.assertTrue(all(
+            not item["training_eligible"] and not item["production_enabled"]
+            for item in steps
+        ))
+        self.assertTrue(all(
+            not item["training_eligible"] and not item["production_enabled"]
+            for item in again.events("task")
+        ))
 
+    def test_gap_request_rejects_invalid_envelope_and_unbound_work(self):
+        work = self.queue.claim(worker="w-target", task_id="task", node_id="target")
+        base = {
+            "task_id": "task", "node_id": "target",
+            "work_item_id": work["work_item_id"], "graph_revision": 1,
+            "gap_key": "missing-routing",
+            "description": "Need an observed repository fact",
+            "invocation_id": "req-boundary",
+            "requested_fact": "routing-constraint",
+        }
+        invalid_envelopes = (
+            ("blank-task", {"task_id": " "}),
+            ("blank-node", {"node_id": ""}),
+            ("non-string-work", {"work_item_id": 7}),
+            ("blank-gap", {"gap_key": " "}),
+            ("blank-description", {"description": "\t"}),
+            ("blank-invocation", {"invocation_id": " "}),
+            ("zero-revision", {"graph_revision": 0}),
+            ("negative-revision", {"graph_revision": -1}),
+            ("bool-revision", {"graph_revision": True}),
+            ("float-revision", {"graph_revision": 1.0}),
+            ("string-revision", {"graph_revision": "1"}),
+            ("null-revision", {"graph_revision": None}),
+            ("blank-requested-fact", {"requested_fact": " "}),
+            ("non-string-requested-fact", {"requested_fact": 3}),
+        )
+        for label, patch in invalid_envelopes:
+            with self.subTest(label=label):
+                with self.assertRaises(ValueError):
+                    self.recovery.request_gap(**(base | patch))
+        self.assertEqual(self.recovery.pending_requests(), [])
+        self.assertEqual(self.queue.get_node("task", "target")["status"], "CLAIMED")
+
+        sibling_work = self.queue.claim(worker="w-sibling", task_id="task", node_id="sibling")
+        semantic_rejections = (
+            ("unknown-task", {"task_id": "missing-task"}),
+            ("noncurrent-revision", {"graph_revision": 2}),
+            ("unknown-node", {"node_id": "missing-node"}),
+            ("missing-work", {"work_item_id": "node-work:missing"}),
+            ("wrong-work-node", {"work_item_id": sibling_work["work_item_id"]}),
+        )
+        events_before = len(self.recovery.events())
+        for label, patch in semantic_rejections:
+            with self.subTest(label=label):
+                with self.assertRaises(L0RecoveryError):
+                    self.recovery.request_gap(**(base | patch))
+                self.assertEqual(self.recovery.pending_requests(), [])
+                self.assertEqual(self.queue.get_node("task", "target")["status"], "CLAIMED")
+        rejected = [
+            event for event in self.recovery.events()[events_before:]
+            if event["event"] == "L0_REQUEST_REJECTED"
+        ]
+        self.assertEqual(len(rejected), len(semantic_rejections))
+        self.assertTrue(all(event["detail"]["reason"] for event in rejected))
+
+        self.queue.fail(work["work_item_id"], error="hold for check", retryable=True)
+        with self.assertRaises(L0RecoveryError):
+            self.recovery.request_gap(**(base | {"invocation_id": "req-unclaimed"}))
+        self.assertEqual(self.recovery.pending_requests(), [])
+        self.assertEqual(self.queue.get_node("task", "target")["status"], "FAILED_RETRYABLE")
+
+    def test_request_hold_failure_rolls_back_and_allows_retry(self):
+        work = self.queue.claim(worker="w-target", task_id="task", node_id="target")
+        args = {
+            "task_id": "task", "node_id": "target",
+            "work_item_id": work["work_item_id"], "graph_revision": 1,
+            "gap_key": "missing-routing",
+            "description": "Need an observed repository fact",
+            "invocation_id": "req-hold-failure",
+            "requested_fact": "routing-constraint",
+        }
+        original_fail = self.queue.fail
+
+        def fail_unavailable(work_item_id, **kwargs):
+            raise ValueError("hold unavailable")
+
+        self.queue.fail = fail_unavailable
+        try:
+            with self.assertRaisesRegex(L0RecoveryError, "unable to hold work item"):
+                self.recovery.request_gap(**args)
+        finally:
+            self.queue.fail = original_fail
+
+        self.assertEqual(self.recovery.pending_requests("task"), [])
+        self.assertIsNone(self.recovery.get_request_by_invocation("req-hold-failure"))
+        self.assertEqual(self.queue.get_node("task", "target")["status"], "CLAIMED")
+        self.assertEqual(self.queue.get(work["work_item_id"])["status"], "CLAIMED")
+        events = self.recovery.events("task")
+        rejected = [event for event in events if event["event"] == "L0_REQUEST_REJECTED"]
+        self.assertEqual(len(rejected), 1)
+        self.assertEqual(rejected[0]["detail"]["reason"], "queue hold failed")
+        self.assertFalse(any(event["event"] == "L0_GAP_REQUESTED" for event in events))
+
+        request = self.recovery.request_gap(**args)
+        self.assertEqual(request["status"], "WAITING")
+        self.assertEqual(self.recovery.pending_requests("task"), [request])
+        self.assertEqual(self.queue.get_node("task", "target")["status"], "WAITING")
+
+    def test_lookup_steps_validate_outcomes_sources_and_authorization(self):
+        work, request = self._claim_and_request()
+        request_id = request["request_id"]
+        artifact_rejections = (
+            ("bad-outcome", lambda: self.recovery.record_project_artifact_lookup(
+                request_id, invocation_id="bad-artifact-outcome", outcome="unknown",
+                source_refs=("project:repo:graph",),
+            )),
+            ("found-without-artifact", lambda: self.recovery.record_project_artifact_lookup(
+                request_id, invocation_id="bad-artifact-found", outcome="found",
+                source_refs=("project:repo:graph",),
+            )),
+            ("empty-sources", lambda: self.recovery.record_project_artifact_lookup(
+                request_id, invocation_id="bad-artifact-empty-source", outcome="not_found",
+                source_refs=(),
+            )),
+            ("duplicate-sources", lambda: self.recovery.record_project_artifact_lookup(
+                request_id, invocation_id="bad-artifact-dup-source", outcome="not_found",
+                source_refs=("project:repo:graph", "project:repo:graph"),
+            )),
+        )
+        for label, action in artifact_rejections:
+            with self.subTest(label=label):
+                with self.assertRaises(L0RecoveryError):
+                    action()
+                self.assertEqual(self.recovery.steps(request_id), [])
+
+        artifact = self.recovery.record_project_artifact_lookup(
+            request_id, invocation_id="valid-artifact", outcome="not_found",
+            source_refs=("project:repo:graph",),
+        )
+        self.assertEqual(artifact["outcome"], "not_found")
+        tool_rejections = (
+            ("bad-outcome", lambda: self.recovery.record_authorized_tool_result(
+                request_id, invocation_id="bad-tool-outcome", tool_ref="tool:repo-read",
+                authorization_ref="auth:readonly", outcome="unknown",
+                source_refs=("tool:repo:result",),
+            )),
+            ("missing-tool", lambda: self.recovery.record_authorized_tool_result(
+                request_id, invocation_id="bad-tool-ref", tool_ref=" ",
+                authorization_ref="auth:readonly", source_refs=("tool:repo:result",),
+            )),
+            ("missing-authorization", lambda: self.recovery.record_authorized_tool_result(
+                request_id, invocation_id="bad-tool-auth", tool_ref="tool:repo-read",
+                authorization_ref=None, source_refs=("tool:repo:result",),
+            )),
+            ("empty-sources", lambda: self.recovery.record_authorized_tool_result(
+                request_id, invocation_id="bad-tool-source", tool_ref="tool:repo-read",
+                authorization_ref="auth:readonly", source_refs=(),
+            )),
+        )
+        for label, action in tool_rejections:
+            with self.subTest(label=label):
+                with self.assertRaises(L0RecoveryError):
+                    action()
+                self.assertEqual(len(self.recovery.steps(request_id)), 1)
+
+        tool = self.recovery.record_authorized_tool_result(
+            request_id, invocation_id="valid-denied-tool", tool_ref="tool:repo-read",
+            authorization_ref="auth:readonly", outcome="denied",
+            source_refs=("tool:denied",),
+        )
+        self.assertEqual(tool["outcome"], "denied")
+        with self.assertRaises(L0RecoveryError):
+            self.recovery.ask_user(
+                request_id, invocation_id="bad-question", question=" ",
+            )
+        self.assertEqual(len(self.recovery.steps(request_id)), 2)
+        asked = self.recovery.ask_user(
+            request_id, invocation_id="valid-question",
+            question="Which pagination size is allowed?",
+        )
+        self.assertEqual(asked["outcome"], "asked")
+        self.assertEqual(
+            asked["source_refs"], ("project:repo:graph", "tool:denied"),
+        )
+        steps = self.recovery.steps(request_id)
+        self.assertEqual(
+            [(step["stage"], step["outcome"]) for step in steps],
+            [
+                ("PROJECT_ARTIFACT", "not_found"),
+                ("AUTHORIZED_TOOL", "denied"),
+                ("ASK_USER", "asked"),
+            ],
+        )
+        self.assertTrue(all(
+            not step["training_eligible"] and not step["production_enabled"]
+            for step in steps
+        ))
+        rejected = [
+            event for event in self.recovery.events("task")
+            if event["event"] == "L0_STEP_REJECTED"
+        ]
+        self.assertEqual(len(rejected), 9)
+        self.assertTrue(all(event["detail"]["reason"] for event in rejected))
+
+    def test_stage_regression_step_replay_conflict_and_post_wake_freeze(self):
+        work, request = self._claim_and_request()
+        request_id = request["request_id"]
+        artifact_args = {
+            "invocation_id": "audit-artifact", "outcome": "not_found",
+            "source_refs": ("project:repo:graph",), "artifact_refs": (),
+            "payload": {"snapshot": "audit-a"},
+        }
+        artifact = self.recovery.record_project_artifact_lookup(
+            request_id, **artifact_args,
+        )
+        self._tool(request_id, invocation="audit-tool")
+        self.recovery.ask_user(
+            request_id, invocation_id="audit-question",
+            question="Which pagination size is allowed?",
+        )
+        steps_before = self.recovery.steps(request_id)
+        for label, action in (
+            ("artifact-after-ask", lambda: self.recovery.record_project_artifact_lookup(
+                request_id, invocation_id="late-artifact", outcome="not_found",
+                source_refs=("project:later",),
+            )),
+            ("tool-after-ask", lambda: self.recovery.record_authorized_tool_result(
+                request_id, invocation_id="late-tool", tool_ref="tool:repo-read",
+                authorization_ref="auth:readonly", source_refs=("tool:later",),
+            )),
+        ):
+            with self.subTest(label=label):
+                with self.assertRaisesRegex(L0QueryOrderRejected, "regression"):
+                    action()
+                self.assertEqual(self.recovery.steps(request_id), steps_before)
+        query_rejections = [
+            event for event in self.recovery.events("task")
+            if event["event"] == "L0_QUERY_ORDER_REJECTED"
+        ]
+        self.assertEqual(len(query_rejections), 2)
+        self.assertTrue(all(
+            event["detail"]["reason"] == "query order regression"
+            for event in query_rejections
+        ))
+
+        events_before_replay = self.recovery.events("task")
+        self.assertEqual(
+            self.recovery.record_project_artifact_lookup(request_id, **artifact_args),
+            artifact,
+        )
+        self.assertEqual(self.recovery.events("task"), events_before_replay)
+        self.assertEqual(len(self.recovery.steps(request_id)), 3)
+
+        conflict_args = dict(artifact_args)
+        conflict_args["payload"] = {"snapshot": "audit-b"}
+        with self.assertRaises(L0InvocationConflict):
+            self.recovery.record_project_artifact_lookup(request_id, **conflict_args)
+        self.assertIn(
+            "L0_STEP_CONFLICT",
+            {event["event"] for event in self.recovery.events("task")},
+        )
+        self.assertEqual(len(self.recovery.steps(request_id)), 3)
+
+        self.queue.create_graph("task-other", recovery_graph())
+        other_work = self.queue.claim(
+            worker="w-other", task_id="task-other", node_id="target",
+        )
+        other_request = self.recovery.request_gap(
+            task_id="task-other", node_id="target",
+            work_item_id=other_work["work_item_id"], graph_revision=1,
+            gap_key="missing-routing", description="Other task gap",
+            invocation_id="req-other",
+        )
+        with self.assertRaises(L0InvocationConflict):
+            self.recovery.record_project_artifact_lookup(
+                other_request["request_id"], **artifact_args,
+            )
+        self.assertEqual(self.recovery.steps(other_request["request_id"]), [])
+
+        response = self.recovery.respond(
+            request_id, invocation_id="audit-response",
+            task_id="task", node_id="target",
+            work_item_id=work["work_item_id"], graph_revision=1,
+            facts={"routes": ["/v1/items"]},
+            source_refs=("project:repo:graph", "tool:repo:result"),
+        )
+        self.assertEqual(self.queue.get_node("task", "target")["status"], "READY")
+        events_after_wake = self.recovery.events("task")
+        self.assertEqual(
+            self.recovery.record_project_artifact_lookup(request_id, **artifact_args),
+            artifact,
+        )
+        self.assertEqual(self.recovery.events("task"), events_after_wake)
+        with self.assertRaisesRegex(L0RecoveryError, "not WAITING"):
+            self.recovery.record_authorized_tool_result(
+                request_id, invocation_id="post-wake-tool",
+                tool_ref="tool:repo-read", authorization_ref="auth:readonly",
+                source_refs=("tool:post-wake",),
+            )
+        self.assertEqual(self.recovery.steps(request_id), steps_before)
+        self.assertEqual(self.recovery.get_request(request_id)["status"], "WOKEN")
+        self.assertEqual(response["request_id"], request_id)
+
+    def test_response_requires_project_lookup_and_valid_fact_metadata(self):
+        work, request = self._claim_and_request()
+        request_id = request["request_id"]
+        binding = {
+            "task_id": "task", "node_id": "target",
+            "work_item_id": work["work_item_id"], "graph_revision": 1,
+        }
+        with self.assertRaisesRegex(L0ResponseRejected, "project artifact"):
+            self.recovery.respond(
+                request_id, invocation_id="resp-before-artifact",
+                facts={"branch": "main"},
+                source_refs=("project:repo:graph",), **binding,
+            )
+        self.assertIsNone(self.recovery.response_for_request(request_id))
+        self.assertEqual(self.queue.get_node("task", "target")["status"], "WAITING")
+
+        self._artifact(request_id)
+        invalid_payloads = (
+            ("empty-dict", {"facts": {}}),
+            ("empty-list", {"facts": []}),
+            ("list-empty-object", {"facts": [{}]}),
+            ("list-primitive", {"facts": [1]}),
+            ("null-facts", {"facts": None}),
+            ("duplicate-sources", {
+                "source_refs": ("project:repo:graph", "project:repo:graph"),
+            }),
+            ("unknown-field", {"unexpected": "value"}),
+            ("nested-forbidden", {
+                "facts": {"nested": {"final_answer": "use main"}},
+            }),
+            ("normalized-forbidden", {
+                "facts": {" Node Answer ": "use main"},
+            }),
+            ("metadata-unbound-ref", {
+                "source_metadata": ({
+                    "source_ref": "forged:source", "license": "LicenseRef-forged",
+                },),
+            }),
+            ("metadata-not-collection", {"source_metadata": "not-a-list"}),
+            ("metadata-missing-ref", {
+                "source_metadata": ({"license": "LicenseRef-repo-readonly"},),
+            }),
+        )
+        for label, patch in invalid_payloads:
+            with self.subTest(label=label):
+                args = {
+                    **binding, "facts": {"branch": "main"},
+                    "source_refs": ("project:repo:graph",),
+                }
+                args.update(patch)
+                with self.assertRaises(L0ResponseRejected):
+                    self.recovery.respond(
+                        request_id, invocation_id=f"resp-invalid-{label}", **args,
+                    )
+                self.assertIsNone(self.recovery.response_for_request(request_id))
+                self.assertEqual(
+                    self.queue.get_node("task", "target")["status"], "WAITING",
+                )
+        rejected = [
+            event for event in self.recovery.events("task")
+            if event["event"] == "L0_RESPONSE_REJECTED"
+        ]
+        self.assertEqual(len(rejected), 1 + len(invalid_payloads))
+
+        response = self.recovery.respond(
+            request_id, invocation_id="resp-list-facts",
+            facts=[{"branch": "main"}],
+            source_refs=("project:repo:graph",), **binding,
+        )
+        self.assertEqual(response["facts"], [{"branch": "main"}])
+        self.assertEqual(response["response_kind"], "fact")
+        self.assertEqual(response["source_metadata"], ())
+        self.assertFalse(response["training_eligible"])
+        self.assertFalse(response["production_enabled"])
+        self.assertEqual(self.queue.get_node("task", "target")["status"], "READY")
+
+    def test_respond_envelope_boundaries_and_unknown_request_are_rejected(self):
+        work, request = self._claim_and_request()
+        request_id = request["request_id"]
+        self._artifact(request_id)
+        valid = {
+            "request_id": request_id, "invocation_id": "resp-boundary",
+            "task_id": "task", "node_id": "target",
+            "work_item_id": work["work_item_id"], "graph_revision": 1,
+            "facts": {"observed": "constraint"},
+            "source_refs": ("project:repo:graph",),
+        }
+        invalid = (
+            ("blank-request-id", {"request_id": " "}),
+            ("non-string-request-id", {"request_id": 7}),
+            ("blank-invocation", {"invocation_id": " "}),
+            ("non-string-invocation", {"invocation_id": 7}),
+            ("blank-task", {"task_id": ""}),
+            ("blank-node", {"node_id": " "}),
+            ("blank-work", {"work_item_id": ""}),
+            ("zero-revision", {"graph_revision": 0}),
+            ("negative-revision", {"graph_revision": -1}),
+            ("bool-revision", {"graph_revision": True}),
+            ("float-revision", {"graph_revision": 1.0}),
+            ("string-revision", {"graph_revision": "1"}),
+            ("null-revision", {"graph_revision": None}),
+        )
+        for label, patch in invalid:
+            with self.subTest(label=label):
+                args = dict(valid)
+                args.update(patch)
+                request_arg = args.pop("request_id")
+                with self.assertRaises(ValueError):
+                    self.recovery.respond(request_arg, **args)
+                self.assertIsNone(self.recovery.response_for_request(request_id))
+                self.assertEqual(
+                    self.queue.get_node("task", "target")["status"], "WAITING",
+                )
+
+        unknown_args = dict(valid)
+        unknown_args.pop("request_id")
+        unknown_args["invocation_id"] = "resp-unknown-request"
+        with self.assertRaises(KeyError):
+            self.recovery.respond("l0-request:missing", **unknown_args)
+        self.assertEqual(self.recovery.pending_requests("task"), [request])
+        self.assertEqual(len(self.recovery.steps(request_id)), 1)
+
+    def test_abandon_settles_request_without_response_and_frees_node(self):
+        work, request = self._claim_and_request()
+        request_id = request["request_id"]
+        self._artifact(request_id)
+        steps_before = self.recovery.steps(request_id)
+        self.recovery.abandon(request_id, reason="gap withdrawn", retry=True)
+
+        self.assertEqual(self.recovery.get_request(request_id)["status"], "ABANDONED")
+        self.assertEqual(
+            self.recovery.get_request_by_invocation("req-1")["status"], "ABANDONED",
+        )
+        self.assertEqual(self.recovery.pending_requests("task"), [])
+        self.assertIsNone(self.recovery.response_for_request(request_id))
+        self.assertEqual(self.recovery.steps(request_id), steps_before)
+        self.assertEqual(self.queue.get_node("task", "target")["status"], "READY")
+        self.assertNotIn(
+            "l0_request_id", self.queue.get_node("task", "target"),
+        )
+        events = self.recovery.events("task")
+        self.assertEqual(
+            [event["detail"]["reason"] for event in events
+             if event["event"] == "L0_ABANDONED"],
+            ["gap withdrawn"],
+        )
+        self.assertFalse(any(event["event"] == "L0_WAKE_ACCEPTED" for event in events))
+
+        with self.assertRaises(L0WakeRejected):
+            self.recovery.respond(
+                request_id, invocation_id="resp-after-abandon",
+                task_id="task", node_id="target",
+                work_item_id=work["work_item_id"], graph_revision=1,
+                facts={"branch": "main"},
+                source_refs=("project:repo:graph",),
+            )
+        self.assertIsNone(self.recovery.response_for_request(request_id))
+        with self.assertRaises(ValueError):
+            self.recovery.abandon(request_id, reason="again", retry=True)
+        with self.assertRaises(ValueError):
+            self.recovery.abandon("l0-request:missing", reason="again", retry=True)
+
+        work2 = self.queue.claim(worker="w-target-2", task_id="task", node_id="target")
+        self.assertEqual(work2["attempt"], 2)
+        request2 = self.recovery.request_gap(
+            task_id="task", node_id="target",
+            work_item_id=work2["work_item_id"], graph_revision=1,
+            gap_key="missing-routing", description="Need the gap again",
+            invocation_id="req-2", requested_fact="routing-constraint",
+        )
+        self.assertNotEqual(request2["request_id"], request_id)
+        self.assertEqual(request2["status"], "WAITING")
+        self.assertEqual(self.recovery.pending_requests("task"), [request2])
+
+        self.recovery.abandon(request2["request_id"], reason="stopped", retry=False)
+        self.assertEqual(
+            self.recovery.get_request(request2["request_id"])["status"], "ABANDONED",
+        )
+        self.assertEqual(self.recovery.pending_requests("task"), [])
+        self.assertEqual(
+            self.queue.get(work2["work_item_id"])["status"], "FAILED_TERMINAL",
+        )
+        self.assertEqual(
+            self.queue.get_node("task", "target")["status"], "FAILED_TERMINAL",
+        )
+        self.assertIsNone(self.recovery.response_for_request(request2["request_id"]))
+        with self.assertRaises(ValueError):
+            self.queue.claim(worker="w-target-3", task_id="task", node_id="target")
+
+    def test_two_tasks_with_same_node_id_wait_and_wake_independently(self):
+        self.queue.create_graph("task-2", recovery_graph())
+        work1 = self.queue.claim(worker="w-1", task_id="task", node_id="target")
+        work2 = self.queue.claim(worker="w-2", task_id="task-2", node_id="target")
+        request1 = self.recovery.request_gap(
+            task_id="task", node_id="target",
+            work_item_id=work1["work_item_id"], graph_revision=1,
+            gap_key="missing-routing", description="First task gap",
+            invocation_id="req-task-1",
+        )
+        request2 = self.recovery.request_gap(
+            task_id="task-2", node_id="target",
+            work_item_id=work2["work_item_id"], graph_revision=1,
+            gap_key="missing-routing", description="Second task gap",
+            invocation_id="req-task-2",
+        )
+        self._artifact(request1["request_id"], invocation="artifact-task-1")
+        self._artifact(request2["request_id"], invocation="artifact-task-2")
+        self.assertEqual(self.recovery.pending_requests("task"), [request1])
+        self.assertEqual(self.recovery.pending_requests("task-2"), [request2])
+        self.assertEqual(
+            {item["node_id"]: item["status"] for item in self.queue.nodes("task")}["target"],
+            "WAITING",
+        )
+        self.assertEqual(
+            {item["node_id"]: item["status"] for item in self.queue.nodes("task-2")}["target"],
+            "WAITING",
+        )
+
+        response1 = self.recovery.respond(
+            request1["request_id"], invocation_id="resp-task-1",
+            task_id="task", node_id="target",
+            work_item_id=work1["work_item_id"], graph_revision=1,
+            facts={"branch": "main"},
+            source_refs=("project:repo:graph",),
+        )
+        self.assertEqual(response1["task_id"], "task")
+        self.assertEqual(self.queue.get_node("task", "target")["status"], "READY")
+        self.assertEqual(self.queue.get_node("task-2", "target")["status"], "WAITING")
+        self.assertEqual(self.recovery.pending_requests(), [request2])
+        self.assertIsNone(self.recovery.response_for_request(request2["request_id"]))
+
+        with self.assertRaises(L0WakeRejected):
+            self.recovery.respond(
+                request2["request_id"], invocation_id="resp-cross-task-work",
+                task_id="task-2", node_id="target",
+                work_item_id=work1["work_item_id"], graph_revision=1,
+                facts={"branch": "other"},
+                source_refs=("project:repo:graph",),
+            )
+        self.assertIn(
+            "L0_WAKE_REJECTED_WORK_ITEM_MISMATCH",
+            {event["event"] for event in self.recovery.events("task-2")},
+        )
+        self.assertEqual(self.queue.get_node("task-2", "target")["status"], "WAITING")
+
+        response2 = self.recovery.respond(
+            request2["request_id"], invocation_id="resp-task-2",
+            task_id="task-2", node_id="target",
+            work_item_id=work2["work_item_id"], graph_revision=1,
+            facts={"branch": "other"},
+            source_refs=("project:repo:graph",),
+        )
+        self.assertEqual(response2["task_id"], "task-2")
+        self.assertEqual(self.queue.get_node("task-2", "target")["status"], "READY")
+
+    def test_resolved_l2_gap_requires_exact_woken_identity_and_blocks_sibling_leak(self):
+        work, request = self._claim_and_request(gap_key="missing-routing")
+        request_id = request["request_id"]
+        self._artifact(request_id, invocation="artifact-gap-1")
+        gap1 = {
+            "run_id": "run", "task_id": "task", "node_id": "target",
+            "work_item_id": work["work_item_id"], "revision": 1,
+            "node_version": 1, "request_id": "missing-routing",
+        }
+        with closing(self.store.connect()) as db:
+            self.assertIsNone(resolved_l2_gap(db, gap1))
+        response1 = self.recovery.respond(
+            request_id, invocation_id="response-gap-1",
+            task_id="task", node_id="target",
+            work_item_id=work["work_item_id"], graph_revision=1,
+            facts={"branch": "main"},
+            source_refs=("project:repo:graph",),
+        )
+        with closing(self.store.connect()) as db:
+            self.assertEqual(resolved_l2_gap(db, gap1), response1)
+
+        self.queue.create_graph("task-2", recovery_graph())
+        work2 = self.queue.claim(worker="w-2", task_id="task-2", node_id="target")
+        request2 = self.recovery.request_gap(
+            task_id="task-2", node_id="target",
+            work_item_id=work2["work_item_id"], graph_revision=1,
+            gap_key="missing-routing", description="Second task same gap key",
+            invocation_id="req-gap-2",
+        )
+        self._artifact(request2["request_id"], invocation="artifact-gap-2")
+        response2 = self.recovery.respond(
+            request2["request_id"], invocation_id="response-gap-2",
+            task_id="task-2", node_id="target",
+            work_item_id=work2["work_item_id"], graph_revision=1,
+            facts={"branch": "other"},
+            source_refs=("project:repo:graph",),
+        )
+        gap2 = {
+            "run_id": "run", "task_id": "task-2", "node_id": "target",
+            "work_item_id": work2["work_item_id"], "revision": 1,
+            "node_version": 1, "request_id": "missing-routing",
+        }
+        with closing(self.store.connect()) as db:
+            self.assertEqual(resolved_l2_gap(db, gap1), response1)
+            self.assertEqual(resolved_l2_gap(db, gap2), response2)
+            for field, value in (
+                ("run_id", "other-run"),
+                ("task_id", "other-task"),
+                ("node_id", "sibling"),
+                ("work_item_id", "node-work:other"),
+                ("revision", 2),
+                ("node_version", 2),
+                ("request_id", "other-gap"),
+            ):
+                with self.subTest(field=field):
+                    self.assertIsNone(resolved_l2_gap(db, gap1 | {field: value}))
+
+    def test_recovery_rejects_queue_bound_to_different_run_or_store(self):
+        other_run_queue = NodeQueue(self.store, run_id="other")
+        with self.assertRaisesRegex(ValueError, "run_id"):
+            L0Recovery(self.store, run_id="run", queue=other_run_queue)
+
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        other_store = Store(directory.name)
+        other_store_queue = NodeQueue(other_store, run_id="run")
+        with self.assertRaisesRegex(ValueError, "store"):
+            L0Recovery(self.store, run_id="run", queue=other_store_queue)
 
 if __name__ == "__main__":
     unittest.main()

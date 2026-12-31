@@ -353,7 +353,7 @@ def _flow_dict(row):
     return value
 
 
-def read_l2_failure(db, store, graph, node, round_item, ref):
+def read_l2_failure(db, store, graph, node, round_item, ref, *, opaque_ref=False):
     """Resolve a Store artifact through the immediately preceding RD-06 failure."""
     task_id, node_id = graph.task_id, node.node_id
     revision, version = graph.revision, graph.node_version(node_id)
@@ -399,12 +399,48 @@ def read_l2_failure(db, store, graph, node, round_item, ref):
     if _find_forbidden_key(facts, WHOLE_TASK_REWRITE_FIELDS):
         raise L3FlowbackRejected("whole-task content is outside L2 failure feedback")
     return {
-        "ref": ref,
+        "ref": "l3-feedback:" + digest(flow_id) if opaque_ref else ref,
         "independent_failure": {
             "verdict": "FAIL", "work_item_id": work_id, "flowback_id": flow_id,
-            "round_work_item_id": round_item["work_item_id"], "facts": facts,
+            "round_work_item_id": round_item["work_item_id"], "facts": public_failure_observation(facts),
         },
     }
+
+
+
+def public_failure_observation(facts):
+    """Project only the checker's public scalar observation."""
+    if not isinstance(facts, dict) or type(facts.get("observed")) not in (str, int, float, bool):
+        return {}
+    observed = facts["observed"]
+    # A legacy diagnostic may have copied private material into its observation.
+    if contains_private_failure_value(observed, facts):
+        return {}
+    return {"observed": observed}
+
+
+def contains_private_failure_value(value, facts):
+    def private_values(item, sealed=False):
+        if isinstance(item, dict):
+            for key, child in item.items():
+                private = any(marker in key.lower() for marker in ("expected", "oracle", "sealed"))
+                yield from private_values(child, sealed or private)
+        elif isinstance(item, list):
+            for child in item:
+                yield from private_values(child, sealed)
+        elif sealed and item is not None:
+            yield item
+
+    def contains(item, secret):
+        if isinstance(item, dict):
+            return any(contains(child, secret) for child in item.values())
+        if isinstance(item, list):
+            return any(contains(child, secret) for child in item)
+        return (type(item) is type(secret) and item == secret) or (
+            isinstance(item, str) and isinstance(secret, str) and bool(secret) and secret in item
+        )
+
+    return any(contains(value, secret) for secret in private_values(facts))
 
 
 def _order_dict(row):
@@ -629,6 +665,20 @@ class L3Composition:
                              behavior_evidence_refs, authorization,
                              expected_graph_revision=None):
         """Claim a bounded L3 implementation for a verified local behavior."""
+        with closing(self.store.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            work, error = self._claim_in_tx(
+                db, worker=worker, task_id=task_id, node_id=node_id, invocation_id=invocation_id,
+                behavior_ref=behavior_ref, behavior_verified=behavior_verified,
+                behavior_evidence_refs=behavior_evidence_refs, authorization=authorization,
+                expected_graph_revision=expected_graph_revision,
+            )
+        if error is not None:
+            raise error
+        return work
+
+    def _claim_in_tx(self, db, *, worker, task_id, node_id, invocation_id, behavior_ref,
+                     behavior_verified, behavior_evidence_refs, authorization, expected_graph_revision):
         worker = _identifier("worker", worker)
         task_id = _identifier("task_id", task_id)
         node_id = _identifier("node_id", node_id)
@@ -645,8 +695,7 @@ class L3Composition:
         ):
             raise ValueError("expected_graph_revision must be a positive integer")
 
-        with closing(self.store.connect()) as db:
-            existing = self._work_by_invocation(db, invocation_id)
+        existing = self._work_by_invocation(db, invocation_id)
         if existing is not None:
             if self._claim_matches(
                 existing, task_id=task_id, node_id=node_id, worker=worker,
@@ -654,31 +703,31 @@ class L3Composition:
                 behavior_evidence_refs=behavior_evidence_refs,
                 authorization=authorization,
             ):
-                return existing
-            event = self._record_event(
-                task_id=task_id, node_id=node_id, event="INVOCATION_CONFLICT",
+                return existing, None
+            event = self._log_event(
+                db, task_id=task_id, node_id=node_id, event="INVOCATION_CONFLICT",
                 detail={"invocation_id": invocation_id,
                         "existing_work_item_id": existing["work_item_id"]},
             )
-            raise L3InvocationConflict(
+            return None, L3InvocationConflict(
                 "invocation already recorded with different payload",
                 event_id=event["event_id"],
             )
 
         def reject(error_cls, message, extra=None):
             detail = {"reason": message, **(extra or {})}
-            event = self._record_event(
-                task_id=task_id, node_id=node_id, event="L3_REJECTED", detail=detail,
+            event = self._log_event(
+                db, task_id=task_id, node_id=node_id, event="L3_REJECTED", detail=detail,
             )
-            raise error_cls(message, detail=detail, event_id=event["event_id"])
+            return None, error_cls(message, detail=detail, event_id=event["event_id"])
 
         if behavior_verified is not True:
-            reject(L3EligibilityRejected, "local behavior is not verified")
+            return reject(L3EligibilityRejected, "local behavior is not verified")
         if not behavior_evidence_refs:
-            reject(L3EligibilityRejected,
+            return reject(L3EligibilityRejected,
                    "verified local behavior requires evidence references")
 
-        graph = self.graphs.load(task_id)
+        graph = self.graphs._load(db, task_id)
         if graph is None:
             raise KeyError(task_id)
         nodes = {node.node_id: node for node in graph.nodes}
@@ -686,22 +735,22 @@ class L3Composition:
             raise KeyError(node_id)
         node = nodes[node_id]
         if expected_graph_revision is not None and graph.revision != expected_graph_revision:
-            reject(L3EligibilityRejected, "graph revision does not match expected revision",
+            return reject(L3EligibilityRejected, "graph revision does not match expected revision",
                    {"requested_revision": expected_graph_revision,
                     "current_revision": graph.revision})
         if graph.children_of(node_id):
-            reject(L3EligibilityRejected, "L3 cannot implement a parent task")
+            return reject(L3EligibilityRejected, "L3 cannot implement a parent task")
         if not node.atomicity.is_atomic:
-            reject(L3EligibilityRejected, "node contract is not atomic enough for L3")
+            return reject(L3EligibilityRejected, "node contract is not atomic enough for L3")
         if not node.verification_conditions:
-            reject(L3EligibilityRejected, "node contract lacks verification conditions")
+            return reject(L3EligibilityRejected, "node contract lacks verification conditions")
         if graph.evidence_for(node_id) is not None:
-            reject(L3EligibilityRejected, "node is already verified")
+            return reject(L3EligibilityRejected, "node is already verified")
         if not graph.dependencies_ready(node_id):
-            reject(L3EligibilityRejected, "dependencies are not ready")
+            return reject(L3EligibilityRejected, "dependencies are not ready")
         if (not set(node.scope.reads) <= set(authorization.reads)
                 or not set(node.scope.writes) <= set(authorization.writes)):
-            reject(L3AuthorizationRejected, "authorization does not cover node scope",
+            return reject(L3AuthorizationRejected, "authorization does not cover node scope",
                    {"required_reads": sorted(node.scope.reads),
                     "required_writes": sorted(node.scope.writes),
                     "authorized_reads": list(authorization.reads),
@@ -712,76 +761,91 @@ class L3Composition:
             [self.run_id, task_id, node_id, invocation_id]
         )
         error = None
+        count = db.execute(
+            "SELECT COUNT(*) FROM l3_comp_work WHERE run_id=? AND task_id=? "
+            "AND node_id=? AND node_version=?",
+            (self.run_id, task_id, node_id, version),
+        ).fetchone()[0]
+        active = db.execute(
+            "SELECT work_item_id FROM l3_comp_work WHERE run_id=? AND task_id=? "
+            "AND node_id=? AND node_version=? AND status='CLAIMED'",
+            (self.run_id, task_id, node_id, version),
+        ).fetchone()
+        if count >= self.max_claims:
+            detail = {"reason": "claim budget exhausted",
+                      "claim_count": count, "max_claims": self.max_claims}
+            event = self._log_event(
+                db, task_id=task_id, node_id=node_id, event="L3_REJECTED",
+                detail=detail,
+            )
+            error = L3EligibilityRejected(
+                "claim budget exhausted", detail=detail,
+                event_id=event["event_id"],
+            )
+        elif active is not None:
+            detail = {"reason": "node already has claimed L3 work",
+                      "active_work_item_id": active[0]}
+            event = self._log_event(
+                db, task_id=task_id, node_id=node_id, event="L3_REJECTED",
+                detail=detail,
+            )
+            error = L3EligibilityRejected(
+                "node already has claimed L3 work", detail=detail,
+                event_id=event["event_id"],
+            )
+        else:
+            now = _utc_now()
+            bindings = graph.dependency_outputs(node_id) or {}
+            db.execute(
+                "INSERT INTO l3_comp_work(run_id,work_item_id,task_id,node_id,"
+                "worker,invocation_id,graph_revision,node_version,"
+                "node_contract_hash,behavior_ref,behavior_verified,"
+                "behavior_evidence_refs,authority_ref,authorized_reads,"
+                "authorized_writes,dependency_bindings,status,"
+                "local_verification,writes,patch_refs,artifact_refs,"
+                "local_checks,input_refs,output_refs,validator_refs,"
+                "failure_class,flowback_id,round_work_item_id,error,"
+                "training_eligible,production_enabled,created_at,updated_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (self.run_id, work_item_id, task_id, node_id, worker,
+                 invocation_id, graph.revision, version,
+                 _node_contract_hash(node), behavior_ref, 1,
+                 canonical(list(behavior_evidence_refs)),
+                 authorization.authority_ref,
+                 canonical(list(authorization.reads)),
+                 canonical(list(authorization.writes)),
+                 canonical(bindings), "CLAIMED", None, None, None, None,
+                 None, None, None, None, None, None, None, None, 0, 0,
+                 now, now),
+            )
+            self._log_event(
+                db, task_id=task_id, node_id=node_id, event="L3_CLAIMED",
+                detail={"work_item_id": work_item_id, "worker": worker,
+                        "invocation_id": invocation_id,
+                        "graph_revision": graph.revision,
+                        "node_version": version,
+                        "behavior_ref": behavior_ref,
+                        "authority_ref": authorization.authority_ref},
+            )
+            return _work_dict(self._get_work_row(db, work_item_id)), None
+        return None, error
+
+    def cancel_implementation(self, work_item_id, *, reason):
+        """Settle an unimplemented order without inventing local check evidence."""
+        _identifier("reason", reason)
         with closing(self.store.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            count = db.execute(
-                "SELECT COUNT(*) FROM l3_comp_work WHERE run_id=? AND task_id=? "
-                "AND node_id=? AND node_version=?",
-                (self.run_id, task_id, node_id, version),
-            ).fetchone()[0]
-            active = db.execute(
-                "SELECT work_item_id FROM l3_comp_work WHERE run_id=? AND task_id=? "
-                "AND node_id=? AND node_version=? AND status='CLAIMED'",
-                (self.run_id, task_id, node_id, version),
-            ).fetchone()
-            if count >= self.max_claims:
-                detail = {"reason": "claim budget exhausted",
-                          "claim_count": count, "max_claims": self.max_claims}
-                event = self._log_event(
-                    db, task_id=task_id, node_id=node_id, event="L3_REJECTED",
-                    detail=detail,
-                )
-                error = L3EligibilityRejected(
-                    "claim budget exhausted", detail=detail,
-                    event_id=event["event_id"],
-                )
-            elif active is not None:
-                detail = {"reason": "node already has claimed L3 work",
-                          "active_work_item_id": active[0]}
-                event = self._log_event(
-                    db, task_id=task_id, node_id=node_id, event="L3_REJECTED",
-                    detail=detail,
-                )
-                error = L3EligibilityRejected(
-                    "node already has claimed L3 work", detail=detail,
-                    event_id=event["event_id"],
-                )
-            else:
-                now = _utc_now()
-                bindings = graph.dependency_outputs(node_id) or {}
-                db.execute(
-                    "INSERT INTO l3_comp_work(run_id,work_item_id,task_id,node_id,"
-                    "worker,invocation_id,graph_revision,node_version,"
-                    "node_contract_hash,behavior_ref,behavior_verified,"
-                    "behavior_evidence_refs,authority_ref,authorized_reads,"
-                    "authorized_writes,dependency_bindings,status,"
-                    "local_verification,writes,patch_refs,artifact_refs,"
-                    "local_checks,input_refs,output_refs,validator_refs,"
-                    "failure_class,flowback_id,round_work_item_id,error,"
-                    "training_eligible,production_enabled,created_at,updated_at) "
-                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                    (self.run_id, work_item_id, task_id, node_id, worker,
-                     invocation_id, graph.revision, version,
-                     _node_contract_hash(node), behavior_ref, 1,
-                     canonical(list(behavior_evidence_refs)),
-                     authorization.authority_ref,
-                     canonical(list(authorization.reads)),
-                     canonical(list(authorization.writes)),
-                     canonical(bindings), "CLAIMED", None, None, None, None,
-                     None, None, None, None, None, None, None, None, 0, 0,
-                     now, now),
-                )
-                self._log_event(
-                    db, task_id=task_id, node_id=node_id, event="L3_CLAIMED",
-                    detail={"work_item_id": work_item_id, "worker": worker,
-                            "invocation_id": invocation_id,
-                            "graph_revision": graph.revision,
-                            "node_version": version,
-                            "behavior_ref": behavior_ref,
-                            "authority_ref": authorization.authority_ref},
-                )
-                return _work_dict(self._get_work_row(db, work_item_id))
-        raise error
+            row = self._get_work_row(db, work_item_id)
+            if row is None or _work_dict(row)["status"] != "CLAIMED":
+                raise ValueError("only a claimed implementation may be cancelled")
+            work = _work_dict(row)
+            db.execute(
+                "UPDATE l3_comp_work SET status='FAILED', error=?, updated_at=? "
+                "WHERE run_id=? AND work_item_id=?",
+                (reason, _utc_now(), self.run_id, work_item_id),
+            )
+            self._log_event(db, task_id=work["task_id"], node_id=work["node_id"],
+                            event="L3_CANCELLED", detail={"work_item_id": work_item_id, "reason": reason})
 
     def submit_implementation(self, work_item_id, implementation, *,
                               change_kind=None, change_ref=None,

@@ -346,6 +346,29 @@ class L1Decomposer:
             ],
         }
 
+    def apply_local(self, *, task_id, node_id, expected_revision, invocation_id, proposal):
+        """Admit a current L2 decomposition without creating a fictitious L1 round."""
+        with closing(self.store.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            graph = self.graphs._current(db, task_id, expected_revision)
+            prev = self.rounds._last_round(db, task_id, node_id)
+            if (prev is None or prev["role"] != "L2" or prev["invocation_id"] != invocation_id
+                    or prev["graph_revision"] != expected_revision):
+                raise ValueError("local decomposition requires the current L2 proposal round")
+            row = db.execute(
+                "SELECT receipt FROM l2_reason_submissions WHERE run_id=? AND invocation_id=?",
+                (self.run_id, invocation_id),
+            ).fetchone()
+            intent = json.loads(row[0])["proposal"] if row else None
+            if not intent or intent["status"] != "PROPOSED":
+                raise ValueError("local graph change requires an admitted L2 proposal")
+            parent = next(node for node in graph.nodes if node.node_id == node_id)
+            if parent.atomicity.is_atomic:
+                raise ValueError("trusted atomic node requires L1 confirmation before splitting")
+            updated, _ = self._plan(db, graph, parent, proposal)
+            self.graphs._insert_revision(db, updated)
+        return updated
+
     def submit(self, *, task_id, node_id, expected_revision, invocation_id,
                candidate_id, proposal, feedback_ref=None):
         """Accept or reject a JSON proposal. Replay returns the original outcome."""

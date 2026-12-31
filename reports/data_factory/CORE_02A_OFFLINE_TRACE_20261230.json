@@ -1,0 +1,2089 @@
+{
+  "schema": "minari.role/1",
+  "evidence_class": "scripted_interface_fixture",
+  "real_teacher_calls": 0,
+  "training_eligible": false,
+  "production_enabled": false,
+  "exchanges": [
+    {
+      "schema": "minari.role/1",
+      "role": "L1",
+      "task_id": "synthetic-multiply",
+      "node_id": "root",
+      "invocation_id": "core02a-offline:L1:1",
+      "candidate_id": "candidate:2c3c34c9b3abb5cf860ea85116b0a67731360f1c7d74ab55a56cfd266ff6c7a9",
+      "request": {
+        "requirements": "Provide a rule for scaling integer inputs by the configured multiplier.",
+        "constraints": [
+          "Use only the authorized project configuration."
+        ],
+        "scope": {
+          "reads": [],
+          "writes": [
+            "rule"
+          ]
+        },
+        "inputs": {
+          "multiplier": "integer"
+        },
+        "outputs": {},
+        "obligations": {
+          "scaled": {
+            "requirement": "Use the configured factor to scale an operand.",
+            "mode": "AND"
+          }
+        }
+      },
+      "response": {
+        "split": {
+          "configuration": {
+            "goal": "Select the multiplier from the project configuration",
+            "inherits": [
+              "multiplier"
+            ],
+            "outputs": {
+              "factor": "integer"
+            },
+            "duties": {
+              "scaled": [
+                {
+                  "requirement": "Resolve the local scaling factor.",
+                  "checks": [
+                    {
+                      "method": "Compare factor with the configuration.",
+                      "uses": [
+                        "multiplier"
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          "rule": {
+            "goal": "Produce an arithmetic rule using the selected multiplier",
+            "scope": {
+              "writes": [
+                "rule"
+              ]
+            },
+            "outputs": {
+              "rule": "arithmetic-rule"
+            },
+            "inputs": {
+              "factor": {
+                "from_child": "configuration",
+                "output": "factor",
+                "duty": "scaled",
+                "purpose": "Use the verified factor as the multiplier in the rule."
+              }
+            },
+            "duties": {
+              "scaled": [
+                {
+                  "requirement": "Implement the checked scaling rule.",
+                  "checks": [
+                    {
+                      "method": "Apply the rule to representative operands.",
+                      "uses": [
+                        "factor"
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        }
+      },
+      "training_eligible": false,
+      "production_enabled": false,
+      "raw_ref": "c3bd258bd9dfd0330c619bfb7e6790f2fd39bccd075c14cc8adace6e657126af",
+      "adapted": {
+        "children": [
+          {
+            "node_id": "node:e3ecad666934bd049fbffb4a833c38c97e7b8bc3476d98679de71cb20bed6c8a",
+            "goal": "Select the multiplier from the project configuration",
+            "scope": {
+              "reads": [],
+              "writes": []
+            },
+            "constraints": [
+              "Use only the authorized project configuration."
+            ],
+            "inputs": [
+              {
+                "name": "multiplier",
+                "kind": "integer"
+              }
+            ],
+            "outputs": [
+              {
+                "name": "factor",
+                "kind": "integer"
+              }
+            ],
+            "dependencies": [],
+            "obligations": [
+              {
+                "obligation_id": "duty:db4467d167ebc111742f2b03fb0b2862c0332eada3006853e4fa2e9640c57ed1",
+                "requirement": "Resolve the local scaling factor.",
+                "checks": [
+                  "check:420c352a53214cc068b5c70da755d8edda164275d177c3031ca1464bac0c28f2"
+                ]
+              }
+            ],
+            "acceptance": [
+              {
+                "check_id": "check:420c352a53214cc068b5c70da755d8edda164275d177c3031ca1464bac0c28f2",
+                "method": "Compare factor with the configuration.",
+                "input_ports": [
+                  "multiplier"
+                ]
+              }
+            ],
+            "atomicity": {
+              "local_responsibility": "The selected local factor equals the configured integer.",
+              "bounded_context": "Only the selected integer is needed.",
+              "separable_contract": "The node produces a standalone integer.",
+              "independently_verifiable": "Run the local factor check against the fixture."
+            }
+          },
+          {
+            "node_id": "node:92d7042345f815b313c73eec30ffe3f032b5256e74215b6e861f5e72c0b2dd20",
+            "goal": "Produce an arithmetic rule using the selected multiplier",
+            "scope": {
+              "reads": [],
+              "writes": [
+                "rule"
+              ]
+            },
+            "constraints": [
+              "Use only the authorized project configuration."
+            ],
+            "inputs": [
+              {
+                "name": "factor",
+                "kind": "integer"
+              }
+            ],
+            "outputs": [
+              {
+                "name": "rule",
+                "kind": "arithmetic-rule"
+              }
+            ],
+            "dependencies": [
+              {
+                "producer_id": "node:e3ecad666934bd049fbffb4a833c38c97e7b8bc3476d98679de71cb20bed6c8a",
+                "output_port": "factor",
+                "input_port": "factor",
+                "obligation_id": "scaled",
+                "acceptance_check": "check:bba06846061dd51fc852a19a23471a18ad2e71c1382389f83914f36f5f8a4b1d",
+                "purpose": "Use the verified factor as the multiplier in the rule."
+              }
+            ],
+            "obligations": [
+              {
+                "obligation_id": "duty:f5f4e904ed13b0904c583e6bdb8b0df7f57166789431ac17602d67b39f6b058d",
+                "requirement": "Implement the checked scaling rule.",
+                "checks": [
+                  "check:bba06846061dd51fc852a19a23471a18ad2e71c1382389f83914f36f5f8a4b1d"
+                ]
+              }
+            ],
+            "acceptance": [
+              {
+                "check_id": "check:bba06846061dd51fc852a19a23471a18ad2e71c1382389f83914f36f5f8a4b1d",
+                "method": "Apply the rule to representative operands.",
+                "input_ports": [
+                  "factor"
+                ]
+              }
+            ],
+            "atomicity": {
+              "local_responsibility": "The editing order is confined to the arithmetic rule.",
+              "bounded_context": "The local contract and verified factor suffice.",
+              "separable_contract": "The rule has a separate typed output port.",
+              "independently_verifiable": "Run the local arithmetic rule check against representative operands."
+            }
+          }
+        ],
+        "assignments": [
+          {
+            "obligation_id": "scaled",
+            "mode": "AND",
+            "children": [
+              "node:e3ecad666934bd049fbffb4a833c38c97e7b8bc3476d98679de71cb20bed6c8a",
+              "node:92d7042345f815b313c73eec30ffe3f032b5256e74215b6e861f5e72c0b2dd20"
+            ]
+          }
+        ]
+      },
+      "adapted_ref": "03b778c385233efa410716d4ae92eb07b94b5775e68229d4fe65a22be71997b0"
+    },
+    {
+      "schema": "minari.role/1",
+      "role": "L2",
+      "task_id": "synthetic-multiply",
+      "node_id": "node:e3ecad666934bd049fbffb4a833c38c97e7b8bc3476d98679de71cb20bed6c8a",
+      "invocation_id": "core02a-offline:L2:2",
+      "candidate_id": "candidate:8565f758b6072f1dc695604aa2d1b721cc7fd18e3c363dce8291b3cb4033b2f9",
+      "request": {
+        "goal": {
+          "checks": [
+            "check:420c352a53214cc068b5c70da755d8edda164275d177c3031ca1464bac0c28f2"
+          ],
+          "contract": "Select the multiplier from the project configuration",
+          "inputs": {
+            "multiplier": "integer"
+          },
+          "obligations": [
+            {
+              "checks": [
+                "check:420c352a53214cc068b5c70da755d8edda164275d177c3031ca1464bac0c28f2"
+              ],
+              "id": "duty:db4467d167ebc111742f2b03fb0b2862c0332eada3006853e4fa2e9640c57ed1",
+              "requirement": "Resolve the local scaling factor."
+            }
+          ],
+          "outputs": {
+            "factor": "integer"
+          }
+        },
+        "applicable_obligations": [
+          {
+            "id": "scaled",
+            "requirement": "Use the configured factor to scale an operand."
+          }
+        ],
+        "boundary": {
+          "constraints": [
+            "Use only the authorized project configuration."
+          ],
+          "reads": [],
+          "writes": []
+        },
+        "dependencies": {},
+        "primitive_refs": [],
+        "feedback": null
+      },
+      "response": {
+        "ask": {
+          "question": "Which integer factor is configured?",
+          "input_port": "multiplier"
+        }
+      },
+      "training_eligible": false,
+      "production_enabled": false,
+      "raw_ref": "66bb386d0b44f7129fc05d2a7f5a86e926f397147a3ec58c9f5c424b1ee635f1",
+      "adapted": {
+        "target": {
+          "contract_ref": "36d93c41aaf33049abfb9698ad0cf7ee1282b86bca7d8566bca748d58c71dc51",
+          "node_id": "node:e3ecad666934bd049fbffb4a833c38c97e7b8bc3476d98679de71cb20bed6c8a",
+          "node_version": 2,
+          "revision": 2,
+          "task_id": "synthetic-multiply"
+        },
+        "kind": "gap",
+        "payload": {
+          "question": "Which integer factor is configured?",
+          "input_port": "multiplier"
+        }
+      },
+      "adapted_ref": "3cfb92ad4364a99572c2d0173ad77f4b357af0062e1e9d897706e146c0593f80"
+    },
+    {
+      "schema": "minari.role/1",
+      "role": "L0",
+      "task_id": "synthetic-multiply",
+      "node_id": "node:e3ecad666934bd049fbffb4a833c38c97e7b8bc3476d98679de71cb20bed6c8a",
+      "invocation_id": "core02a-offline:L0:3",
+      "candidate_id": "candidate:9c8ba1d683b3a243d23b01870f211b7dee0fb5da82147c5602dfd871a035ff7b",
+      "request": {
+        "question": "Which integer factor is configured?",
+        "fact": "multiplier",
+        "observation": 3
+      },
+      "response": {
+        "fact": 3
+      },
+      "training_eligible": false,
+      "production_enabled": false,
+      "raw_ref": "c53e5b318d79bb9777a63f040ba3f05a9b681e5770908bbd43b1d32a474bb941",
+      "adapted": {
+        "task_id": "synthetic-multiply",
+        "node_id": "node:e3ecad666934bd049fbffb4a833c38c97e7b8bc3476d98679de71cb20bed6c8a",
+        "work_item_id": "node-work:43ece2aadd8a9be067db7df714aa0b896b5ec5afa7ef6a2099fef458d6bb90d4",
+        "graph_revision": 2,
+        "facts": {
+          "multiplier": 3
+        },
+        "source_refs": [
+          "7486e5c82d44e0ebf3bc219e8316a170da2d652a397fd136921e3e3ee71892b3"
+        ]
+      },
+      "adapted_ref": "4c9c178ffeff90489e73d679131bd80a324e060c8c968530bc313ce4418f2409"
+    },
+    {
+      "schema": "minari.role/1",
+      "role": "L2",
+      "task_id": "synthetic-multiply",
+      "node_id": "node:e3ecad666934bd049fbffb4a833c38c97e7b8bc3476d98679de71cb20bed6c8a",
+      "invocation_id": "core02a-offline:L2:4",
+      "candidate_id": "candidate:f5beaaf568cd0adbbb8fa6798b3fa595b7b141409cb0f3115bd39061b9d935ff",
+      "request": {
+        "goal": {
+          "checks": [
+            "check:420c352a53214cc068b5c70da755d8edda164275d177c3031ca1464bac0c28f2"
+          ],
+          "contract": "Select the multiplier from the project configuration",
+          "inputs": {
+            "multiplier": "integer"
+          },
+          "obligations": [
+            {
+              "checks": [
+                "check:420c352a53214cc068b5c70da755d8edda164275d177c3031ca1464bac0c28f2"
+              ],
+              "id": "duty:db4467d167ebc111742f2b03fb0b2862c0332eada3006853e4fa2e9640c57ed1",
+              "requirement": "Resolve the local scaling factor."
+            }
+          ],
+          "outputs": {
+            "factor": "integer"
+          }
+        },
+        "applicable_obligations": [
+          {
+            "id": "scaled",
+            "requirement": "Use the configured factor to scale an operand."
+          }
+        ],
+        "boundary": {
+          "constraints": [
+            "Use only the authorized project configuration."
+          ],
+          "reads": [],
+          "writes": []
+        },
+        "dependencies": {},
+        "primitive_refs": [],
+        "feedback": {
+          "checks": {
+            "check:420c352a53214cc068b5c70da755d8edda164275d177c3031ca1464bac0c28f2": {
+              "evidence_ref": "14c1862b6c29c318b96f693a309115043d0e7db0c73deb6ac67dbe6ba1e5e0c7",
+              "verdict": "UNKNOWN"
+            }
+          },
+          "gap_response": {
+            "facts": {
+              "multiplier": 3
+            },
+            "gap_request_id": "l2-gap:066263e1e619263931c62f1989d11ffcb2bff8d2b512119162e0bf6026133c90",
+            "request_id": "l0-request:4fea6e5b7e0020cd0d6636e660e7ab759a5f5285bf2ce772ed64e33c2307c5b4",
+            "response_id": "l0-response:eef94e64ba35cec52e228c65878f25b4ae00ce1c7cc457660757e3ee9a5a189f",
+            "source_metadata": [],
+            "source_refs": [
+              "7486e5c82d44e0ebf3bc219e8316a170da2d652a397fd136921e3e3ee71892b3"
+            ]
+          },
+          "ref": "l2:1f69168d02951669426012882e1c26fffc08d1bc6763d928e77843932b4a3e09"
+        }
+      },
+      "response": {
+        "bind": {
+          "factor": 3
+        }
+      },
+      "training_eligible": false,
+      "production_enabled": false,
+      "raw_ref": "e861c3fdb55bedab3fa05b38e15f6f2abf1d6e3a67f14e12bd330883463a400f",
+      "adapted": {
+        "target": {
+          "contract_ref": "36d93c41aaf33049abfb9698ad0cf7ee1282b86bca7d8566bca748d58c71dc51",
+          "node_id": "node:e3ecad666934bd049fbffb4a833c38c97e7b8bc3476d98679de71cb20bed6c8a",
+          "node_version": 2,
+          "revision": 2,
+          "task_id": "synthetic-multiply"
+        },
+        "kind": "binding",
+        "payload": {
+          "outputs": {
+            "factor": {
+              "kind": "integer",
+              "value": 3
+            }
+          }
+        }
+      },
+      "adapted_ref": "87aed1065bab79668cd774c1d3ada7620ba667c55f80f0b69b4f90b96ec9e149"
+    },
+    {
+      "schema": "minari.role/1",
+      "role": "L2",
+      "task_id": "synthetic-multiply",
+      "node_id": "node:92d7042345f815b313c73eec30ffe3f032b5256e74215b6e861f5e72c0b2dd20",
+      "invocation_id": "core02a-offline:L2:5",
+      "candidate_id": "candidate:cca9541bbe0fa74d1719ea953b269a04f0bd5b6333340255cc7735e32a1294a9",
+      "request": {
+        "goal": {
+          "checks": [
+            "check:bba06846061dd51fc852a19a23471a18ad2e71c1382389f83914f36f5f8a4b1d"
+          ],
+          "contract": "Produce an arithmetic rule using the selected multiplier",
+          "inputs": {
+            "factor": "integer"
+          },
+          "obligations": [
+            {
+              "checks": [
+                "check:bba06846061dd51fc852a19a23471a18ad2e71c1382389f83914f36f5f8a4b1d"
+              ],
+              "id": "duty:f5f4e904ed13b0904c583e6bdb8b0df7f57166789431ac17602d67b39f6b058d",
+              "requirement": "Implement the checked scaling rule."
+            }
+          ],
+          "outputs": {
+            "rule": "arithmetic-rule"
+          }
+        },
+        "applicable_obligations": [
+          {
+            "id": "scaled",
+            "requirement": "Use the configured factor to scale an operand."
+          }
+        ],
+        "boundary": {
+          "constraints": [
+            "Use only the authorized project configuration."
+          ],
+          "reads": [],
+          "writes": [
+            "rule"
+          ]
+        },
+        "dependencies": {
+          "factor": "04c5028f1db64f69a6c2fbf8476aa23b10ee11c8d5d16ce5ee8df6413e71b5bb"
+        },
+        "primitive_refs": [],
+        "feedback": null
+      },
+      "response": {
+        "plan": [
+          {
+            "action": "Multiply the operand by 3.",
+            "check": "check:bba06846061dd51fc852a19a23471a18ad2e71c1382389f83914f36f5f8a4b1d"
+          }
+        ],
+        "uses": [
+          "factor"
+        ]
+      },
+      "training_eligible": false,
+      "production_enabled": false,
+      "raw_ref": "6996cb4abf132a0bc453e33c200a72f48c153331c647f8cf2a462cfd34c57574",
+      "adapted": {
+        "target": {
+          "contract_ref": "015e07428ea7a6d0de1179f4668010015c8ce1e302e88d3f13a12d5c768214be",
+          "node_id": "node:92d7042345f815b313c73eec30ffe3f032b5256e74215b6e861f5e72c0b2dd20",
+          "node_version": 2,
+          "revision": 2,
+          "task_id": "synthetic-multiply"
+        },
+        "kind": "local_plan",
+        "payload": {
+          "steps": [
+            {
+              "action": "Multiply the operand by 3.",
+              "check": "check:bba06846061dd51fc852a19a23471a18ad2e71c1382389f83914f36f5f8a4b1d"
+            }
+          ]
+        },
+        "dependencies": {
+          "factor": "04c5028f1db64f69a6c2fbf8476aa23b10ee11c8d5d16ce5ee8df6413e71b5bb"
+        }
+      },
+      "adapted_ref": "be6d896d44a385cca35a77ee94bfd2b780d33546981fe4890cd06b6fd318a54c"
+    },
+    {
+      "schema": "minari.role/1",
+      "role": "L3",
+      "task_id": "synthetic-multiply",
+      "node_id": "node:92d7042345f815b313c73eec30ffe3f032b5256e74215b6e861f5e72c0b2dd20",
+      "invocation_id": "core02a-offline:L3:6",
+      "candidate_id": "candidate:f0f3054cb2356d6dab488c67aefc02e7850854de18b1ea32abfe1caf21b544ed",
+      "request": {
+        "goal": "Produce an arithmetic rule using the selected multiplier",
+        "behavior": {
+          "steps": [
+            {
+              "action": "Multiply the operand by 3.",
+              "check": "check:bba06846061dd51fc852a19a23471a18ad2e71c1382389f83914f36f5f8a4b1d"
+            }
+          ]
+        },
+        "boundary": {
+          "writes": [
+            "rule"
+          ]
+        },
+        "artifact_kind": "arithmetic-rule",
+        "dependencies": {
+          "factor": 3
+        },
+        "feedback": null,
+        "local_checks": [],
+        "implementation_contract": null
+      },
+      "response": {
+        "implement": "multiply 3"
+      },
+      "training_eligible": false,
+      "production_enabled": false,
+      "raw_ref": "b3cacad16dd6f9efba47e42df89c4de3e4b63900aa8a77aa014a3b2b0689e0d0",
+      "adapted": {
+        "artifact_kind": "arithmetic-rule",
+        "content": "multiply 3"
+      },
+      "adapted_ref": "3ccdc2329815a7bb83a8f9eb38c22bd11ebaa9f5c16d51ed714aa89fbbd97c08"
+    },
+    {
+      "schema": "minari.role/1",
+      "role": "L2",
+      "task_id": "synthetic-local-decisions",
+      "node_id": "probe",
+      "invocation_id": "core02a-offline:L2:7",
+      "candidate_id": "candidate:7ce80b5c84367e78f7c3d1d3d0830cef8b8b27aff23fbadb77cb7b302e92fe81",
+      "request": {
+        "goal": {
+          "checks": [
+            "factor-check"
+          ],
+          "contract": "Evaluate the supplied local factor.",
+          "inputs": {},
+          "obligations": [],
+          "outputs": {
+            "factor": "integer"
+          }
+        },
+        "applicable_obligations": [],
+        "boundary": {
+          "constraints": [],
+          "reads": [],
+          "writes": []
+        },
+        "dependencies": {},
+        "primitive_refs": [],
+        "feedback": null
+      },
+      "response": {
+        "behavior": "Check the locally supplied integer."
+      },
+      "training_eligible": false,
+      "production_enabled": false,
+      "raw_ref": "9cbcc01761485bdb2d7e9c67f61082dc4909f3b3b73bd59e9b19075f667040f4",
+      "adapted": {
+        "target": {
+          "contract_ref": "6ae6e6a4a077a56cba155ea651d8a2b671663fa1a8a46b37d92a2764f87448f1",
+          "node_id": "probe",
+          "node_version": 1,
+          "revision": 1,
+          "task_id": "synthetic-local-decisions"
+        },
+        "kind": "intermediate_behavior",
+        "payload": {
+          "behavior": "Check the locally supplied integer."
+        }
+      },
+      "adapted_ref": "cb6f598b760f30b02635336939afd3aa8a683f774874f86cc5a10018c2974b14"
+    },
+    {
+      "schema": "minari.role/1",
+      "role": "L2",
+      "task_id": "synthetic-local-decisions",
+      "node_id": "probe",
+      "invocation_id": "core02a-offline:L2:8",
+      "candidate_id": "candidate:3a366234faf06ba4bac0aa7403d5bfc24345b96d245cd7a07cc14d22493fa694",
+      "request": {
+        "goal": {
+          "checks": [
+            "factor-check"
+          ],
+          "contract": "Evaluate the supplied local factor.",
+          "inputs": {},
+          "obligations": [],
+          "outputs": {
+            "factor": "integer"
+          }
+        },
+        "applicable_obligations": [],
+        "boundary": {
+          "constraints": [],
+          "reads": [],
+          "writes": []
+        },
+        "dependencies": {},
+        "primitive_refs": [],
+        "feedback": {
+          "checks": {
+            "factor-check": {
+              "evidence_ref": "7f020ae14caa80ca61209e35ea70d8bc6c5e5b895e536008d09332b40517b75a",
+              "verdict": "UNKNOWN"
+            }
+          },
+          "ref": "l2:5d0ba51396894e1449be9c6ae5b70539d01e0e398f2110d7ce86258ccedd02d2"
+        }
+      },
+      "response": {
+        "propose": {
+          "goal": "Obtain the authorized operand.",
+          "checks": [
+            "Verify its provenance."
+          ],
+          "contract_change": "Allow an input from the project configuration."
+        }
+      },
+      "training_eligible": false,
+      "production_enabled": false,
+      "raw_ref": "8e18834e9bbc6a021ac0f3b30849455e2a9a4fb0bd23396cd9f6aa0302ad1221",
+      "adapted": {
+        "target": {
+          "contract_ref": "6ae6e6a4a077a56cba155ea651d8a2b671663fa1a8a46b37d92a2764f87448f1",
+          "node_id": "probe",
+          "node_version": 1,
+          "revision": 1,
+          "task_id": "synthetic-local-decisions"
+        },
+        "kind": "child_proposal",
+        "payload": {
+          "goal": "Obtain the authorized operand.",
+          "checks": [
+            "Verify its provenance."
+          ],
+          "contract_change": "Allow an input from the project configuration.",
+          "scope": {
+            "reads": [],
+            "writes": []
+          }
+        }
+      },
+      "adapted_ref": "c4a5229b8441f42426e83b84ec9f35be39c2dc414809dfceba5b8b23791f76cb"
+    },
+    {
+      "schema": "minari.role/1",
+      "role": "L2",
+      "task_id": "synthetic-local-decisions",
+      "node_id": "probe",
+      "invocation_id": "core02a-offline:L2:9",
+      "candidate_id": "candidate:7d2b3fa6b90da40b58f563db330ba8d0c2ab1e964aacbd255206b0a6a74db4a1",
+      "request": {
+        "goal": {
+          "checks": [
+            "factor-check"
+          ],
+          "contract": "Evaluate the supplied local factor.",
+          "inputs": {},
+          "obligations": [],
+          "outputs": {
+            "factor": "integer"
+          }
+        },
+        "applicable_obligations": [],
+        "boundary": {
+          "constraints": [],
+          "reads": [],
+          "writes": []
+        },
+        "dependencies": {},
+        "primitive_refs": [],
+        "feedback": {
+          "checks": {
+            "factor-check": {
+              "evidence_ref": "f3cc6132664cc67f53a813042837e2eea7fb2dcd29b24c1246ae27d830a6aa8b",
+              "verdict": "UNKNOWN"
+            }
+          },
+          "ref": "l2:7c2fee5692fab1acb344018e6e0c3d90b2f1a7c306bdd512025f416b6b5c3124"
+        }
+      },
+      "response": {
+        "stop": "The authorized operand is unavailable."
+      },
+      "training_eligible": false,
+      "production_enabled": false,
+      "raw_ref": "0ece46018ff9962e9cd376b34a0ef6920b81c7c80c415b387c3f25a39efdf59d",
+      "adapted": {
+        "target": {
+          "contract_ref": "6ae6e6a4a077a56cba155ea651d8a2b671663fa1a8a46b37d92a2764f87448f1",
+          "node_id": "probe",
+          "node_version": 1,
+          "revision": 1,
+          "task_id": "synthetic-local-decisions"
+        },
+        "kind": "stop",
+        "payload": {
+          "reason": "The authorized operand is unavailable."
+        }
+      },
+      "adapted_ref": "7ffd833d637a074fec577841e4edff038de04576865e62c28877f3b16617ea5e"
+    },
+    {
+      "schema": "minari.role/1",
+      "role": "L2",
+      "task_id": "synthetic-local-decisions",
+      "node_id": "probe",
+      "invocation_id": "core02a-offline:L2:10",
+      "candidate_id": "candidate:5d912e67fd6a3610f63a6f1345df5fe80541514809a624c553d7132dac0c6cee",
+      "request": {
+        "goal": {
+          "checks": [
+            "factor-check"
+          ],
+          "contract": "Evaluate the supplied local factor.",
+          "inputs": {},
+          "obligations": [],
+          "outputs": {
+            "factor": "integer"
+          }
+        },
+        "applicable_obligations": [],
+        "boundary": {
+          "constraints": [],
+          "reads": [],
+          "writes": []
+        },
+        "dependencies": {},
+        "primitive_refs": [],
+        "feedback": {
+          "checks": {
+            "factor-check": {
+              "evidence_ref": "f3cc6132664cc67f53a813042837e2eea7fb2dcd29b24c1246ae27d830a6aa8b",
+              "verdict": "UNKNOWN"
+            }
+          },
+          "ref": "l2:7c2fee5692fab1acb344018e6e0c3d90b2f1a7c306bdd512025f416b6b5c3124"
+        }
+      },
+      "response": {
+        "stop": "The authorized operand is unavailable."
+      },
+      "training_eligible": false,
+      "production_enabled": false,
+      "raw_ref": "2cd142ddff9ccc650f7dd9031bed1f30b16b7ff033babfa45ea38dc73f332d54",
+      "adapted": {
+        "target": {
+          "contract_ref": "6ae6e6a4a077a56cba155ea651d8a2b671663fa1a8a46b37d92a2764f87448f1",
+          "node_id": "probe",
+          "node_version": 1,
+          "revision": 1,
+          "task_id": "synthetic-local-decisions"
+        },
+        "kind": "stop",
+        "payload": {
+          "reason": "The authorized operand is unavailable."
+        }
+      },
+      "adapted_ref": "7ffd833d637a074fec577841e4edff038de04576865e62c28877f3b16617ea5e"
+    },
+    {
+      "schema": "minari.role/1",
+      "role": "L2",
+      "task_id": "synthetic-invalid-binding",
+      "node_id": "probe",
+      "invocation_id": "core02a-offline:L2:11",
+      "candidate_id": "candidate:465b17c6f8609df7bb070d7a0e328edea97eff739c6bc1877a5a27d146c18112",
+      "request": {
+        "goal": {
+          "checks": [
+            "factor-check"
+          ],
+          "contract": "Evaluate the supplied local factor.",
+          "inputs": {},
+          "obligations": [],
+          "outputs": {
+            "factor": "integer"
+          }
+        },
+        "applicable_obligations": [],
+        "boundary": {
+          "constraints": [],
+          "reads": [],
+          "writes": []
+        },
+        "dependencies": {},
+        "primitive_refs": [],
+        "feedback": null
+      },
+      "response": {
+        "bind": {
+          "factor": 4
+        }
+      },
+      "training_eligible": false,
+      "production_enabled": false,
+      "raw_ref": "c6703866cc5ec852b668e76b27238ce56586f94beaf34326b54bc39fe724b2ba",
+      "adapted": {
+        "target": {
+          "contract_ref": "6ae6e6a4a077a56cba155ea651d8a2b671663fa1a8a46b37d92a2764f87448f1",
+          "node_id": "probe",
+          "node_version": 1,
+          "revision": 1,
+          "task_id": "synthetic-invalid-binding"
+        },
+        "kind": "binding",
+        "payload": {
+          "outputs": {
+            "factor": {
+              "kind": "integer",
+              "value": 4
+            }
+          }
+        }
+      },
+      "adapted_ref": "f5ca09ccc590071e85ffc8dd8363a6c7325f0627d6d03614dfc71d77ac2b51d6"
+    }
+  ],
+  "l1": {
+    "candidate_id": "candidate:2c3c34c9b3abb5cf860ea85116b0a67731360f1c7d74ab55a56cfd266ff6c7a9",
+    "feedback_ref": null,
+    "input_revision": 1,
+    "invocation_id": "core02a-offline:L1:1",
+    "node_id": "root",
+    "proposal": {
+      "assignments": [
+        {
+          "children": [
+            "node:e3ecad666934bd049fbffb4a833c38c97e7b8bc3476d98679de71cb20bed6c8a",
+            "node:92d7042345f815b313c73eec30ffe3f032b5256e74215b6e861f5e72c0b2dd20"
+          ],
+          "mode": "AND",
+          "obligation_id": "scaled"
+        }
+      ],
+      "children": [
+        {
+          "acceptance": [
+            {
+              "check_id": "check:420c352a53214cc068b5c70da755d8edda164275d177c3031ca1464bac0c28f2",
+              "input_ports": [
+                "multiplier"
+              ],
+              "method": "Compare factor with the configuration."
+            }
+          ],
+          "atomicity": {
+            "bounded_context": "Only the selected integer is needed.",
+            "independently_verifiable": "Run the local factor check against the fixture.",
+            "local_responsibility": "The selected local factor equals the configured integer.",
+            "separable_contract": "The node produces a standalone integer."
+          },
+          "constraints": [
+            "Use only the authorized project configuration."
+          ],
+          "dependencies": [],
+          "goal": "Select the multiplier from the project configuration",
+          "inputs": [
+            {
+              "kind": "integer",
+              "name": "multiplier"
+            }
+          ],
+          "node_id": "node:e3ecad666934bd049fbffb4a833c38c97e7b8bc3476d98679de71cb20bed6c8a",
+          "obligations": [
+            {
+              "checks": [
+                "check:420c352a53214cc068b5c70da755d8edda164275d177c3031ca1464bac0c28f2"
+              ],
+              "obligation_id": "duty:db4467d167ebc111742f2b03fb0b2862c0332eada3006853e4fa2e9640c57ed1",
+              "requirement": "Resolve the local scaling factor."
+            }
+          ],
+          "outputs": [
+            {
+              "kind": "integer",
+              "name": "factor"
+            }
+          ],
+          "scope": {
+            "reads": [],
+            "writes": []
+          }
+        },
+        {
+          "acceptance": [
+            {
+              "check_id": "check:bba06846061dd51fc852a19a23471a18ad2e71c1382389f83914f36f5f8a4b1d",
+              "input_ports": [
+                "factor"
+              ],
+              "method": "Apply the rule to representative operands."
+            }
+          ],
+          "atomicity": {
+            "bounded_context": "The local contract and verified factor suffice.",
+            "independently_verifiable": "Run the local arithmetic rule check against representative operands.",
+            "local_responsibility": "The editing order is confined to the arithmetic rule.",
+            "separable_contract": "The rule has a separate typed output port."
+          },
+          "constraints": [
+            "Use only the authorized project configuration."
+          ],
+          "dependencies": [
+            {
+              "acceptance_check": "check:bba06846061dd51fc852a19a23471a18ad2e71c1382389f83914f36f5f8a4b1d",
+              "input_port": "factor",
+              "obligation_id": "scaled",
+              "output_port": "factor",
+              "producer_id": "node:e3ecad666934bd049fbffb4a833c38c97e7b8bc3476d98679de71cb20bed6c8a",
+              "purpose": "Use the verified factor as the multiplier in the rule."
+            }
+          ],
+          "goal": "Produce an arithmetic rule using the selected multiplier",
+          "inputs": [
+            {
+              "kind": "integer",
+              "name": "factor"
+            }
+          ],
+          "node_id": "node:92d7042345f815b313c73eec30ffe3f032b5256e74215b6e861f5e72c0b2dd20",
+          "obligations": [
+            {
+              "checks": [
+                "check:bba06846061dd51fc852a19a23471a18ad2e71c1382389f83914f36f5f8a4b1d"
+              ],
+              "obligation_id": "duty:f5f4e904ed13b0904c583e6bdb8b0df7f57166789431ac17602d67b39f6b058d",
+              "requirement": "Implement the checked scaling rule."
+            }
+          ],
+          "outputs": [
+            {
+              "kind": "arithmetic-rule",
+              "name": "rule"
+            }
+          ],
+          "scope": {
+            "reads": [],
+            "writes": [
+              "rule"
+            ]
+          }
+        }
+      ]
+    },
+    "task_id": "synthetic-multiply",
+    "status": "ACCEPTED",
+    "output_revision": 2,
+    "work_item_id": "node-round:17cb4fb4e592720f85a5ce506b65afd6cd9cf1198752a457b68490c5dd978d83",
+    "artifact_ref": "l1-decomp:2ca6694bcd41495fbff78cc0099856a19b901dc4f31f197e87df7350511235da",
+    "decomposition_intents": [],
+    "training_eligible": false,
+    "production_enabled": false
+  },
+  "l2_rounds": [
+    {
+      "run_id": "core02a-offline",
+      "work_item_id": "node-round:ed463ca80663106bad2e5d0cad99ad7a11dde243220dac906dce1650a0e05b71",
+      "task_id": "synthetic-multiply",
+      "node_id": "node:92d7042345f815b313c73eec30ffe3f032b5256e74215b6e861f5e72c0b2dd20",
+      "graph_revision": 2,
+      "node_version": 2,
+      "role": "L2",
+      "round": 1,
+      "attempt": 1,
+      "invocation_id": "core02a-offline:L2:5",
+      "candidate_id": "candidate:cca9541bbe0fa74d1719ea953b269a04f0bd5b6333340255cc7735e32a1294a9",
+      "input_refs": [
+        "l2:3fdf85026390ab88b89876efe22b331d3ccba42a29dcfe2bdd9fea2a5f527d5e"
+      ],
+      "output_refs": [
+        "l2:3c21bd90a91701310142385d80474f2b9bc7f04909e4ae4157c59bbc009184f9"
+      ],
+      "feedback_ref": null,
+      "change_kind": null,
+      "change_ref": null,
+      "validator_refs": [
+        "l2:2cb73b2f49096e686330f49ca942cc55d20aea5a1e518a0dc2b979cd186bda7f"
+      ],
+      "state_ref": "l2:local_plan:UNKNOWN:False",
+      "tokens_used": 0,
+      "no_progress": false,
+      "training_eligible": false,
+      "production_enabled": false,
+      "created_at": "2026-12-30T07:36:45.256Z"
+    },
+    {
+      "run_id": "core02a-offline",
+      "work_item_id": "node-round:d58fe99e574e9ef5f972d380e758d91638e472071b33fd13a42bd482d137f12b",
+      "task_id": "synthetic-multiply",
+      "node_id": "node:92d7042345f815b313c73eec30ffe3f032b5256e74215b6e861f5e72c0b2dd20",
+      "graph_revision": 2,
+      "node_version": 2,
+      "role": "L3",
+      "round": 2,
+      "attempt": 2,
+      "invocation_id": "l3-round:core02a-offline:implement",
+      "candidate_id": "candidate:f0f3054cb2356d6dab488c67aefc02e7850854de18b1ea32abfe1caf21b544ed",
+      "input_refs": [
+        "04c5028f1db64f69a6c2fbf8476aa23b10ee11c8d5d16ce5ee8df6413e71b5bb",
+        "l2:2cb73b2f49096e686330f49ca942cc55d20aea5a1e518a0dc2b979cd186bda7f",
+        "l2:3c21bd90a91701310142385d80474f2b9bc7f04909e4ae4157c59bbc009184f9"
+      ],
+      "output_refs": [
+        "3ccdc2329815a7bb83a8f9eb38c22bd11ebaa9f5c16d51ed714aa89fbbd97c08"
+      ],
+      "feedback_ref": "l2:2cb73b2f49096e686330f49ca942cc55d20aea5a1e518a0dc2b979cd186bda7f",
+      "change_kind": "feedback",
+      "change_ref": "l2:2cb73b2f49096e686330f49ca942cc55d20aea5a1e518a0dc2b979cd186bda7f",
+      "validator_refs": [
+        "a071687e2a68ab27c93e256d5c50e280c4e6ee47db5ca402ddea3c62715a92a2"
+      ],
+      "state_ref": "l3:l3-work:ea47f1293e10f7575b372e7b0972eae920ee2210389470ee5e77c306664ba3cc:PASS",
+      "tokens_used": 0,
+      "no_progress": false,
+      "training_eligible": false,
+      "production_enabled": false,
+      "created_at": "2026-12-30T07:36:46.765Z"
+    },
+    {
+      "run_id": "core02a-offline",
+      "work_item_id": "node-round:5fe915409f59b77c53ebe419cf1f8849eceeeb59da8a058a3389019cf24350c3",
+      "task_id": "synthetic-multiply",
+      "node_id": "node:e3ecad666934bd049fbffb4a833c38c97e7b8bc3476d98679de71cb20bed6c8a",
+      "graph_revision": 2,
+      "node_version": 2,
+      "role": "L2",
+      "round": 1,
+      "attempt": 1,
+      "invocation_id": "core02a-offline:L2:2",
+      "candidate_id": "candidate:8565f758b6072f1dc695604aa2d1b721cc7fd18e3c363dce8291b3cb4033b2f9",
+      "input_refs": [
+        "l2:d4f152721e7a4a9bf2f1b055513337a776de4d9022ea94ea120309a1c1b57d06"
+      ],
+      "output_refs": [
+        "l2:e36ba9ac1057cd33f934d0ce85aa5aa3bcaaf79cdd12713d481eb68f18c6189a"
+      ],
+      "feedback_ref": null,
+      "change_kind": null,
+      "change_ref": null,
+      "validator_refs": [
+        "l2:1f69168d02951669426012882e1c26fffc08d1bc6763d928e77843932b4a3e09"
+      ],
+      "state_ref": "l2:gap:UNKNOWN:False",
+      "tokens_used": 0,
+      "no_progress": false,
+      "training_eligible": false,
+      "production_enabled": false,
+      "created_at": "2026-12-30T07:36:39.097Z"
+    },
+    {
+      "run_id": "core02a-offline",
+      "work_item_id": "node-round:1123905043d4da6d422ae0c620ae272924c29ac03bbac8c615bf96b60d8c0191",
+      "task_id": "synthetic-multiply",
+      "node_id": "node:e3ecad666934bd049fbffb4a833c38c97e7b8bc3476d98679de71cb20bed6c8a",
+      "graph_revision": 2,
+      "node_version": 2,
+      "role": "L2",
+      "round": 2,
+      "attempt": 2,
+      "invocation_id": "core02a-offline:L2:4",
+      "candidate_id": "candidate:f5beaaf568cd0adbbb8fa6798b3fa595b7b141409cb0f3115bd39061b9d935ff",
+      "input_refs": [
+        "l2:aef4da7bd01c90bd9ca01362626885c2d8162e08173041465eea401c994d6158"
+      ],
+      "output_refs": [
+        "l2:6f028e631a6d2a723134f5c0f5c00872caf6faeafadd2c80f74878cf7e5ea5cb"
+      ],
+      "feedback_ref": "l2:1f69168d02951669426012882e1c26fffc08d1bc6763d928e77843932b4a3e09",
+      "change_kind": "gap",
+      "change_ref": "l0-response:eef94e64ba35cec52e228c65878f25b4ae00ce1c7cc457660757e3ee9a5a189f",
+      "validator_refs": [
+        "l2:3a45c804f584b456bbe7fab01fffa34c0ae908b269a411c4252634be74ec6a17"
+      ],
+      "state_ref": "l2:binding:PASS:True",
+      "tokens_used": 0,
+      "no_progress": false,
+      "training_eligible": false,
+      "production_enabled": false,
+      "created_at": "2026-12-30T07:36:43.040Z"
+    },
+    {
+      "run_id": "core02a-offline",
+      "work_item_id": "node-round:17cb4fb4e592720f85a5ce506b65afd6cd9cf1198752a457b68490c5dd978d83",
+      "task_id": "synthetic-multiply",
+      "node_id": "root",
+      "graph_revision": 2,
+      "node_version": 2,
+      "role": "L1",
+      "round": 1,
+      "attempt": 1,
+      "invocation_id": "core02a-offline:L1:1",
+      "candidate_id": "candidate:2c3c34c9b3abb5cf860ea85116b0a67731360f1c7d74ab55a56cfd266ff6c7a9",
+      "input_refs": [
+        "l1-decomp:2ca6694bcd41495fbff78cc0099856a19b901dc4f31f197e87df7350511235da/input"
+      ],
+      "output_refs": [
+        "l1-decomp:2ca6694bcd41495fbff78cc0099856a19b901dc4f31f197e87df7350511235da/output"
+      ],
+      "feedback_ref": null,
+      "change_kind": null,
+      "change_ref": null,
+      "validator_refs": [
+        "l1-decomp:2ca6694bcd41495fbff78cc0099856a19b901dc4f31f197e87df7350511235da/validator"
+      ],
+      "state_ref": "l1-decomp:2ca6694bcd41495fbff78cc0099856a19b901dc4f31f197e87df7350511235da/output",
+      "tokens_used": 0,
+      "no_progress": false,
+      "training_eligible": false,
+      "production_enabled": false,
+      "created_at": "2026-12-30T07:36:37.812Z"
+    }
+  ],
+  "recovery": {
+    "waiting": {
+      "run_id": "core02a-offline",
+      "task_id": "synthetic-multiply",
+      "node_id": "node:e3ecad666934bd049fbffb4a833c38c97e7b8bc3476d98679de71cb20bed6c8a",
+      "status": "WAITING",
+      "reason": "L0_RECOVERY",
+      "graph_revision": 2,
+      "node_version": 2,
+      "graph_status": "READY",
+      "claim_count": 1,
+      "active_work_item_id": null,
+      "error": "L0_WAITING:l0-request:4fea6e5b7e0020cd0d6636e660e7ab759a5f5285bf2ce772ed64e33c2307c5b4",
+      "updated_at": "2026-12-30T07:36:39.962Z",
+      "training_eligible": false,
+      "production_enabled": false,
+      "l0_request_id": "l0-request:4fea6e5b7e0020cd0d6636e660e7ab759a5f5285bf2ce772ed64e33c2307c5b4"
+    },
+    "ready": {
+      "run_id": "core02a-offline",
+      "task_id": "synthetic-multiply",
+      "node_id": "node:e3ecad666934bd049fbffb4a833c38c97e7b8bc3476d98679de71cb20bed6c8a",
+      "status": "READY",
+      "reason": "RETRY_READY",
+      "graph_revision": 2,
+      "node_version": 2,
+      "graph_status": "READY",
+      "claim_count": 1,
+      "active_work_item_id": null,
+      "error": null,
+      "updated_at": "2026-12-30T07:36:41.159Z",
+      "training_eligible": false,
+      "production_enabled": false
+    },
+    "request": {
+      "request_id": "l0-request:4fea6e5b7e0020cd0d6636e660e7ab759a5f5285bf2ce772ed64e33c2307c5b4",
+      "run_id": "core02a-offline",
+      "request_invocation_id": "core02a-offline:request",
+      "task_id": "synthetic-multiply",
+      "node_id": "node:e3ecad666934bd049fbffb4a833c38c97e7b8bc3476d98679de71cb20bed6c8a",
+      "work_item_id": "node-work:43ece2aadd8a9be067db7df714aa0b896b5ec5afa7ef6a2099fef458d6bb90d4",
+      "graph_revision": 2,
+      "node_version": 2,
+      "gap_key": "l2-gap:066263e1e619263931c62f1989d11ffcb2bff8d2b512119162e0bf6026133c90",
+      "description": "Which integer factor is configured?",
+      "requested_fact": "multiplier",
+      "status": "WAITING",
+      "created_at": "2026-12-30T07:36:39.681Z",
+      "resolved_at": null,
+      "training_eligible": false,
+      "production_enabled": false
+    },
+    "lookup": {
+      "step_id": 1,
+      "run_id": "core02a-offline",
+      "request_id": "l0-request:4fea6e5b7e0020cd0d6636e660e7ab759a5f5285bf2ce772ed64e33c2307c5b4",
+      "invocation_id": "core02a-offline:lookup",
+      "task_id": "synthetic-multiply",
+      "node_id": "node:e3ecad666934bd049fbffb4a833c38c97e7b8bc3476d98679de71cb20bed6c8a",
+      "graph_revision": 2,
+      "seq": 1,
+      "stage": "PROJECT_ARTIFACT",
+      "outcome": "found",
+      "source_refs": [
+        "7486e5c82d44e0ebf3bc219e8316a170da2d652a397fd136921e3e3ee71892b3"
+      ],
+      "payload": {
+        "artifact_refs": [
+          "7486e5c82d44e0ebf3bc219e8316a170da2d652a397fd136921e3e3ee71892b3"
+        ]
+      },
+      "tool_ref": null,
+      "authorization_ref": null,
+      "license": null,
+      "permissions": null,
+      "created_at": "2026-12-30T07:36:40.713Z",
+      "training_eligible": false,
+      "production_enabled": false
+    },
+    "response": {
+      "response_id": "l0-response:eef94e64ba35cec52e228c65878f25b4ae00ce1c7cc457660757e3ee9a5a189f",
+      "run_id": "core02a-offline",
+      "response_invocation_id": "core02a-offline:L0:3",
+      "request_id": "l0-request:4fea6e5b7e0020cd0d6636e660e7ab759a5f5285bf2ce772ed64e33c2307c5b4",
+      "task_id": "synthetic-multiply",
+      "node_id": "node:e3ecad666934bd049fbffb4a833c38c97e7b8bc3476d98679de71cb20bed6c8a",
+      "work_item_id": "node-work:43ece2aadd8a9be067db7df714aa0b896b5ec5afa7ef6a2099fef458d6bb90d4",
+      "graph_revision": 2,
+      "response_kind": "fact",
+      "facts": {
+        "multiplier": 3
+      },
+      "source_refs": [
+        "7486e5c82d44e0ebf3bc219e8316a170da2d652a397fd136921e3e3ee71892b3"
+      ],
+      "source_metadata": [],
+      "created_at": "2026-12-30T07:36:41.458Z",
+      "training_eligible": false,
+      "production_enabled": false
+    },
+    "events": [
+      {
+        "event_id": 1,
+        "run_id": "core02a-offline",
+        "task_id": "synthetic-multiply",
+        "node_id": "node:e3ecad666934bd049fbffb4a833c38c97e7b8bc3476d98679de71cb20bed6c8a",
+        "request_id": "l0-request:4fea6e5b7e0020cd0d6636e660e7ab759a5f5285bf2ce772ed64e33c2307c5b4",
+        "event": "L0_GAP_REQUESTED",
+        "detail": {
+          "gap_key": "l2-gap:066263e1e619263931c62f1989d11ffcb2bff8d2b512119162e0bf6026133c90",
+          "graph_revision": 2,
+          "invocation_id": "core02a-offline:request",
+          "node_version": 2,
+          "requested_fact": "multiplier",
+          "work_item_id": "node-work:43ece2aadd8a9be067db7df714aa0b896b5ec5afa7ef6a2099fef458d6bb90d4"
+        },
+        "created_at": "2026-12-30T07:36:40.285Z",
+        "training_eligible": false,
+        "production_enabled": false
+      },
+      {
+        "event_id": 2,
+        "run_id": "core02a-offline",
+        "task_id": "synthetic-multiply",
+        "node_id": "node:e3ecad666934bd049fbffb4a833c38c97e7b8bc3476d98679de71cb20bed6c8a",
+        "request_id": "l0-request:4fea6e5b7e0020cd0d6636e660e7ab759a5f5285bf2ce772ed64e33c2307c5b4",
+        "event": "L0_STEP_RECORDED",
+        "detail": {
+          "authorization_ref": null,
+          "license": null,
+          "outcome": "found",
+          "permissions": null,
+          "seq": 1,
+          "source_refs": [
+            "7486e5c82d44e0ebf3bc219e8316a170da2d652a397fd136921e3e3ee71892b3"
+          ],
+          "stage": "PROJECT_ARTIFACT",
+          "step_id": 1,
+          "tool_ref": null
+        },
+        "created_at": "2026-12-30T07:36:40.713Z",
+        "training_eligible": false,
+        "production_enabled": false
+      },
+      {
+        "event_id": 3,
+        "run_id": "core02a-offline",
+        "task_id": "synthetic-multiply",
+        "node_id": "node:e3ecad666934bd049fbffb4a833c38c97e7b8bc3476d98679de71cb20bed6c8a",
+        "request_id": "l0-request:4fea6e5b7e0020cd0d6636e660e7ab759a5f5285bf2ce772ed64e33c2307c5b4",
+        "event": "L0_WAKE_ACCEPTED",
+        "detail": {
+          "graph_revision": 2,
+          "invocation_id": "core02a-offline:L0:3",
+          "response_id": "l0-response:eef94e64ba35cec52e228c65878f25b4ae00ce1c7cc457660757e3ee9a5a189f",
+          "woke": true,
+          "work_item_id": "node-work:43ece2aadd8a9be067db7df714aa0b896b5ec5afa7ef6a2099fef458d6bb90d4"
+        },
+        "created_at": "2026-12-30T07:36:41.458Z",
+        "training_eligible": false,
+        "production_enabled": false
+      }
+    ]
+  },
+  "queue_events": [
+    {
+      "event_id": 1,
+      "run_id": "core02a-offline",
+      "task_id": "synthetic-multiply",
+      "node_id": "root",
+      "graph_revision": 1,
+      "node_version": 1,
+      "event": "ENQUEUED",
+      "detail": {
+        "reason": "DEPENDENCIES_READY",
+        "status": "READY"
+      },
+      "created_at": "2026-12-30T07:36:37.324Z",
+      "training_eligible": false,
+      "production_enabled": false
+    },
+    {
+      "event_id": 2,
+      "run_id": "core02a-offline",
+      "task_id": "synthetic-multiply",
+      "node_id": "root",
+      "graph_revision": 2,
+      "node_version": 2,
+      "event": "STALE_WAITING",
+      "detail": {
+        "from_version": 1,
+        "graph_status": "STALE",
+        "reason": "OBLIGATIONS",
+        "status": "WAITING"
+      },
+      "created_at": "2026-12-30T07:36:38.214Z",
+      "training_eligible": false,
+      "production_enabled": false
+    },
+    {
+      "event_id": 3,
+      "run_id": "core02a-offline",
+      "task_id": "synthetic-multiply",
+      "node_id": "node:e3ecad666934bd049fbffb4a833c38c97e7b8bc3476d98679de71cb20bed6c8a",
+      "graph_revision": 2,
+      "node_version": 2,
+      "event": "ENQUEUED",
+      "detail": {
+        "reason": "DEPENDENCIES_READY",
+        "status": "READY"
+      },
+      "created_at": "2026-12-30T07:36:38.214Z",
+      "training_eligible": false,
+      "production_enabled": false
+    },
+    {
+      "event_id": 4,
+      "run_id": "core02a-offline",
+      "task_id": "synthetic-multiply",
+      "node_id": "node:92d7042345f815b313c73eec30ffe3f032b5256e74215b6e861f5e72c0b2dd20",
+      "graph_revision": 2,
+      "node_version": 2,
+      "event": "ENQUEUED",
+      "detail": {
+        "reason": "DEPENDENCIES",
+        "status": "WAITING"
+      },
+      "created_at": "2026-12-30T07:36:38.214Z",
+      "training_eligible": false,
+      "production_enabled": false
+    },
+    {
+      "event_id": 5,
+      "run_id": "core02a-offline",
+      "task_id": "synthetic-multiply",
+      "node_id": "node:e3ecad666934bd049fbffb4a833c38c97e7b8bc3476d98679de71cb20bed6c8a",
+      "graph_revision": 2,
+      "node_version": 2,
+      "event": "CLAIMED",
+      "detail": {
+        "attempt": 1,
+        "work_item_id": "node-work:43ece2aadd8a9be067db7df714aa0b896b5ec5afa7ef6a2099fef458d6bb90d4",
+        "worker": "fixture"
+      },
+      "created_at": "2026-12-30T07:36:38.217Z",
+      "training_eligible": false,
+      "production_enabled": false
+    },
+    {
+      "event_id": 6,
+      "run_id": "core02a-offline",
+      "task_id": "synthetic-multiply",
+      "node_id": "node:e3ecad666934bd049fbffb4a833c38c97e7b8bc3476d98679de71cb20bed6c8a",
+      "graph_revision": 2,
+      "node_version": 2,
+      "event": "FAILED_RETRYABLE",
+      "detail": {
+        "error": "L0_WAITING:l0-request:4fea6e5b7e0020cd0d6636e660e7ab759a5f5285bf2ce772ed64e33c2307c5b4",
+        "work_item_id": "node-work:43ece2aadd8a9be067db7df714aa0b896b5ec5afa7ef6a2099fef458d6bb90d4"
+      },
+      "created_at": "2026-12-30T07:36:39.962Z",
+      "training_eligible": false,
+      "production_enabled": false
+    },
+    {
+      "event_id": 7,
+      "run_id": "core02a-offline",
+      "task_id": "synthetic-multiply",
+      "node_id": "node:e3ecad666934bd049fbffb4a833c38c97e7b8bc3476d98679de71cb20bed6c8a",
+      "graph_revision": 2,
+      "node_version": 2,
+      "event": "RETRIED",
+      "detail": {
+        "attempt": 1,
+        "reason": "RETRY_READY",
+        "work_item_id": "node-work:43ece2aadd8a9be067db7df714aa0b896b5ec5afa7ef6a2099fef458d6bb90d4"
+      },
+      "created_at": "2026-12-30T07:36:41.159Z",
+      "training_eligible": false,
+      "production_enabled": false
+    },
+    {
+      "event_id": 8,
+      "run_id": "core02a-offline",
+      "task_id": "synthetic-multiply",
+      "node_id": "node:e3ecad666934bd049fbffb4a833c38c97e7b8bc3476d98679de71cb20bed6c8a",
+      "graph_revision": 2,
+      "node_version": 2,
+      "event": "STATE_UPDATED",
+      "detail": {
+        "from": "READY",
+        "graph_status": "READY",
+        "reason": "DEPENDENCIES_READY",
+        "to": "READY"
+      },
+      "created_at": "2026-12-30T07:36:41.799Z",
+      "training_eligible": false,
+      "production_enabled": false
+    },
+    {
+      "event_id": 9,
+      "run_id": "core02a-offline",
+      "task_id": "synthetic-multiply",
+      "node_id": "node:e3ecad666934bd049fbffb4a833c38c97e7b8bc3476d98679de71cb20bed6c8a",
+      "graph_revision": 2,
+      "node_version": 2,
+      "event": "CLAIMED",
+      "detail": {
+        "attempt": 2,
+        "work_item_id": "node-work:996fc507d74d30b31cc6d17adb65b0149f6b46bf6b476fefbdfdaae0c004f933",
+        "worker": "fixture"
+      },
+      "created_at": "2026-12-30T07:36:41.801Z",
+      "training_eligible": false,
+      "production_enabled": false
+    },
+    {
+      "event_id": 10,
+      "run_id": "core02a-offline",
+      "task_id": "synthetic-multiply",
+      "node_id": "node:e3ecad666934bd049fbffb4a833c38c97e7b8bc3476d98679de71cb20bed6c8a",
+      "graph_revision": 2,
+      "node_version": 2,
+      "event": "COMPLETED",
+      "detail": {
+        "result_ref": "04c5028f1db64f69a6c2fbf8476aa23b10ee11c8d5d16ce5ee8df6413e71b5bb",
+        "work_item_id": "node-work:996fc507d74d30b31cc6d17adb65b0149f6b46bf6b476fefbdfdaae0c004f933"
+      },
+      "created_at": "2026-12-30T07:36:43.902Z",
+      "training_eligible": false,
+      "production_enabled": false
+    },
+    {
+      "event_id": 11,
+      "run_id": "core02a-offline",
+      "task_id": "synthetic-multiply",
+      "node_id": "node:e3ecad666934bd049fbffb4a833c38c97e7b8bc3476d98679de71cb20bed6c8a",
+      "graph_revision": 2,
+      "node_version": 2,
+      "event": "VERIFIED",
+      "detail": {
+        "from": "CLAIMED"
+      },
+      "created_at": "2026-12-30T07:36:43.904Z",
+      "training_eligible": false,
+      "production_enabled": false
+    },
+    {
+      "event_id": 12,
+      "run_id": "core02a-offline",
+      "task_id": "synthetic-multiply",
+      "node_id": "node:92d7042345f815b313c73eec30ffe3f032b5256e74215b6e861f5e72c0b2dd20",
+      "graph_revision": 2,
+      "node_version": 2,
+      "event": "WOKEN",
+      "detail": {
+        "from": "WAITING",
+        "graph_status": "READY",
+        "reason": "DEPENDENCIES_READY",
+        "to": "READY"
+      },
+      "created_at": "2026-12-30T07:36:43.904Z",
+      "training_eligible": false,
+      "production_enabled": false
+    },
+    {
+      "event_id": 13,
+      "run_id": "core02a-offline",
+      "task_id": "synthetic-multiply",
+      "node_id": "node:92d7042345f815b313c73eec30ffe3f032b5256e74215b6e861f5e72c0b2dd20",
+      "graph_revision": 2,
+      "node_version": 2,
+      "event": "CLAIMED",
+      "detail": {
+        "attempt": 1,
+        "work_item_id": "node-work:63da0169149f4ceaffbf524f29e4293ad50ae22144527fb87db764cf7633f27b",
+        "worker": "fixture"
+      },
+      "created_at": "2026-12-30T07:36:44.302Z",
+      "training_eligible": false,
+      "production_enabled": false
+    },
+    {
+      "event_id": 14,
+      "run_id": "core02a-offline",
+      "task_id": "synthetic-multiply",
+      "node_id": "node:92d7042345f815b313c73eec30ffe3f032b5256e74215b6e861f5e72c0b2dd20",
+      "graph_revision": 2,
+      "node_version": 2,
+      "event": "COMPLETED",
+      "detail": {
+        "result_ref": "3ccdc2329815a7bb83a8f9eb38c22bd11ebaa9f5c16d51ed714aa89fbbd97c08",
+        "work_item_id": "node-work:63da0169149f4ceaffbf524f29e4293ad50ae22144527fb87db764cf7633f27b"
+      },
+      "created_at": "2026-12-30T07:36:47.758Z",
+      "training_eligible": false,
+      "production_enabled": false
+    },
+    {
+      "event_id": 15,
+      "run_id": "core02a-offline",
+      "task_id": "synthetic-multiply",
+      "node_id": "root",
+      "graph_revision": 2,
+      "node_version": 2,
+      "event": "STALE_REQUEUED",
+      "detail": {
+        "from": "WAITING",
+        "graph_status": "STALE",
+        "reason": "STALE_REQUEUE",
+        "to": "READY"
+      },
+      "created_at": "2026-12-30T07:36:47.760Z",
+      "training_eligible": false,
+      "production_enabled": false
+    },
+    {
+      "event_id": 16,
+      "run_id": "core02a-offline",
+      "task_id": "synthetic-multiply",
+      "node_id": "node:92d7042345f815b313c73eec30ffe3f032b5256e74215b6e861f5e72c0b2dd20",
+      "graph_revision": 2,
+      "node_version": 2,
+      "event": "VERIFIED",
+      "detail": {
+        "from": "CLAIMED"
+      },
+      "created_at": "2026-12-30T07:36:47.760Z",
+      "training_eligible": false,
+      "production_enabled": false
+    },
+    {
+      "event_id": 17,
+      "run_id": "core02a-offline",
+      "task_id": "synthetic-multiply",
+      "node_id": "root",
+      "graph_revision": 2,
+      "node_version": 2,
+      "event": "CLAIMED",
+      "detail": {
+        "attempt": 1,
+        "work_item_id": "node-work:daa071b9f0c14f702838079111de9bd614d92d2e06f10888842d0059a268da34",
+        "worker": "fixture"
+      },
+      "created_at": "2026-12-30T07:36:48.095Z",
+      "training_eligible": false,
+      "production_enabled": false
+    },
+    {
+      "event_id": 18,
+      "run_id": "core02a-offline",
+      "task_id": "synthetic-multiply",
+      "node_id": "root",
+      "graph_revision": 2,
+      "node_version": 2,
+      "event": "COMPLETED",
+      "detail": {
+        "result_ref": "04cf988091dcd7dfa8056256993994a3a91e24fafd7ade2cf93684c9eb4c705a",
+        "work_item_id": "node-work:daa071b9f0c14f702838079111de9bd614d92d2e06f10888842d0059a268da34"
+      },
+      "created_at": "2026-12-30T07:36:48.991Z",
+      "training_eligible": false,
+      "production_enabled": false
+    },
+    {
+      "event_id": 19,
+      "run_id": "core02a-offline",
+      "task_id": "synthetic-multiply",
+      "node_id": "root",
+      "graph_revision": 2,
+      "node_version": 2,
+      "event": "VERIFIED",
+      "detail": {
+        "from": "CLAIMED"
+      },
+      "created_at": "2026-12-30T07:36:48.993Z",
+      "training_eligible": false,
+      "production_enabled": false
+    }
+  ],
+  "implementation": {
+    "run_id": "core02a-offline",
+    "work_item_id": "l3-work:ea47f1293e10f7575b372e7b0972eae920ee2210389470ee5e77c306664ba3cc",
+    "task_id": "synthetic-multiply",
+    "node_id": "node:92d7042345f815b313c73eec30ffe3f032b5256e74215b6e861f5e72c0b2dd20",
+    "worker": "fixture",
+    "invocation_id": "core02a-offline:implement",
+    "graph_revision": 2,
+    "node_version": 2,
+    "node_contract_hash": "015e07428ea7a6d0de1179f4668010015c8ce1e302e88d3f13a12d5c768214be",
+    "behavior_ref": "l2:3c21bd90a91701310142385d80474f2b9bc7f04909e4ae4157c59bbc009184f9",
+    "behavior_verified": true,
+    "behavior_evidence_refs": [
+      "l2:2cb73b2f49096e686330f49ca942cc55d20aea5a1e518a0dc2b979cd186bda7f"
+    ],
+    "authority_ref": "fixture-rule-scope",
+    "authorized_reads": [],
+    "authorized_writes": [
+      "rule"
+    ],
+    "dependency_bindings": {
+      "factor": "04c5028f1db64f69a6c2fbf8476aa23b10ee11c8d5d16ce5ee8df6413e71b5bb"
+    },
+    "status": "DONE",
+    "local_verification": "PASS",
+    "writes": [
+      "rule"
+    ],
+    "patch_refs": [
+      "3ccdc2329815a7bb83a8f9eb38c22bd11ebaa9f5c16d51ed714aa89fbbd97c08"
+    ],
+    "artifact_refs": [],
+    "local_checks": {
+      "check:bba06846061dd51fc852a19a23471a18ad2e71c1382389f83914f36f5f8a4b1d": "a071687e2a68ab27c93e256d5c50e280c4e6ee47db5ca402ddea3c62715a92a2"
+    },
+    "input_refs": [
+      "04c5028f1db64f69a6c2fbf8476aa23b10ee11c8d5d16ce5ee8df6413e71b5bb",
+      "l2:2cb73b2f49096e686330f49ca942cc55d20aea5a1e518a0dc2b979cd186bda7f",
+      "l2:3c21bd90a91701310142385d80474f2b9bc7f04909e4ae4157c59bbc009184f9"
+    ],
+    "output_refs": [
+      "3ccdc2329815a7bb83a8f9eb38c22bd11ebaa9f5c16d51ed714aa89fbbd97c08"
+    ],
+    "validator_refs": [
+      "a071687e2a68ab27c93e256d5c50e280c4e6ee47db5ca402ddea3c62715a92a2"
+    ],
+    "failure_class": null,
+    "flowback_id": null,
+    "round_work_item_id": "node-round:d58fe99e574e9ef5f972d380e758d91638e472071b33fd13a42bd482d137f12b",
+    "error": null,
+    "training_eligible": false,
+    "production_enabled": false,
+    "created_at": "2026-12-30T07:36:45.938Z",
+    "updated_at": "2026-12-30T07:36:47.127Z",
+    "business_pass": false
+  },
+  "composition": {
+    "run_id": "core02a-offline",
+    "order_id": "l3-order:8e24c1b09ed2dbb4dcc9f498b9671f14399fce36059b54779e718474c521f63b",
+    "task_id": "synthetic-multiply",
+    "invocation_id": "core02a-offline:compose",
+    "graph_revision": 2,
+    "status": "PASS",
+    "kind": "WIRING_COMPOSITION",
+    "deterministic": true,
+    "requires_regeneration": false,
+    "root_closed": true,
+    "root_business_pass": true,
+    "training_eligible": false,
+    "production_enabled": false,
+    "created_at": "2026-12-30T07:36:49.473Z",
+    "payload": {
+      "artifacts": [
+        {
+          "artifact_ref": "04c5028f1db64f69a6c2fbf8476aa23b10ee11c8d5d16ce5ee8df6413e71b5bb",
+          "graph_revision": 2,
+          "node_id": "node:e3ecad666934bd049fbffb4a833c38c97e7b8bc3476d98679de71cb20bed6c8a",
+          "port": "factor",
+          "port_version": 2,
+          "reads": [],
+          "writes": []
+        },
+        {
+          "artifact_ref": "3ccdc2329815a7bb83a8f9eb38c22bd11ebaa9f5c16d51ed714aa89fbbd97c08",
+          "graph_revision": 2,
+          "node_id": "node:92d7042345f815b313c73eec30ffe3f032b5256e74215b6e861f5e72c0b2dd20",
+          "port": "rule",
+          "port_version": 2,
+          "reads": [],
+          "writes": []
+        }
+      ],
+      "extra_inputs": null,
+      "global_verification": {
+        "check_refs": [
+          "04cf988091dcd7dfa8056256993994a3a91e24fafd7ade2cf93684c9eb4c705a"
+        ],
+        "passed": true,
+        "provided": true,
+        "responsible_node_id": "root"
+      },
+      "graph_revision": 2,
+      "original_obligations": [
+        {
+          "obligation_id": null,
+          "requirement": "Use the configured factor to scale an operand."
+        }
+      ],
+      "task_id": "synthetic-multiply"
+    },
+    "bindings": [
+      {
+        "artifact_ref": "04c5028f1db64f69a6c2fbf8476aa23b10ee11c8d5d16ce5ee8df6413e71b5bb",
+        "consumer_id": "node:92d7042345f815b313c73eec30ffe3f032b5256e74215b6e861f5e72c0b2dd20",
+        "graph_revision": 2,
+        "input_port": "factor",
+        "output_port": "factor",
+        "port_version": 2,
+        "producer_id": "node:e3ecad666934bd049fbffb4a833c38c97e7b8bc3476d98679de71cb20bed6c8a"
+      }
+    ],
+    "conflicts": [],
+    "flowback_id": null,
+    "global_verification": {
+      "check_refs": [
+        "04cf988091dcd7dfa8056256993994a3a91e24fafd7ade2cf93684c9eb4c705a"
+      ],
+      "passed": true,
+      "provided": true,
+      "responsible_node_id": "root"
+    },
+    "node_inputs": {
+      "node:92d7042345f815b313c73eec30ffe3f032b5256e74215b6e861f5e72c0b2dd20": {
+        "factor": "04c5028f1db64f69a6c2fbf8476aa23b10ee11c8d5d16ce5ee8df6413e71b5bb"
+      }
+    },
+    "node_outputs": {
+      "node:92d7042345f815b313c73eec30ffe3f032b5256e74215b6e861f5e72c0b2dd20": {
+        "rule": "3ccdc2329815a7bb83a8f9eb38c22bd11ebaa9f5c16d51ed714aa89fbbd97c08"
+      },
+      "node:e3ecad666934bd049fbffb4a833c38c97e7b8bc3476d98679de71cb20bed6c8a": {
+        "factor": "04c5028f1db64f69a6c2fbf8476aa23b10ee11c8d5d16ce5ee8df6413e71b5bb"
+      },
+      "root": {}
+    },
+    "node_results": {
+      "node:92d7042345f815b313c73eec30ffe3f032b5256e74215b6e861f5e72c0b2dd20": {
+        "business_pass": true,
+        "graph_status": "VERIFIED",
+        "graph_verified": true,
+        "l3_local_verification": "PASS",
+        "l3_status": "DONE",
+        "legal_terminal": true,
+        "node_id": "node:92d7042345f815b313c73eec30ffe3f032b5256e74215b6e861f5e72c0b2dd20",
+        "outputs": {
+          "rule": "3ccdc2329815a7bb83a8f9eb38c22bd11ebaa9f5c16d51ed714aa89fbbd97c08"
+        }
+      },
+      "node:e3ecad666934bd049fbffb4a833c38c97e7b8bc3476d98679de71cb20bed6c8a": {
+        "business_pass": true,
+        "graph_status": "VERIFIED",
+        "graph_verified": true,
+        "l3_local_verification": null,
+        "l3_status": null,
+        "legal_terminal": true,
+        "node_id": "node:e3ecad666934bd049fbffb4a833c38c97e7b8bc3476d98679de71cb20bed6c8a",
+        "outputs": {
+          "factor": "04c5028f1db64f69a6c2fbf8476aa23b10ee11c8d5d16ce5ee8df6413e71b5bb"
+        }
+      },
+      "root": {
+        "business_pass": true,
+        "graph_status": "VERIFIED",
+        "graph_verified": true,
+        "l3_local_verification": null,
+        "l3_status": null,
+        "legal_terminal": true,
+        "node_id": "root",
+        "outputs": {}
+      }
+    },
+    "obligations": [
+      {
+        "checks": [
+          "root-arithmetic"
+        ],
+        "children": [
+          "node:e3ecad666934bd049fbffb4a833c38c97e7b8bc3476d98679de71cb20bed6c8a",
+          "node:92d7042345f815b313c73eec30ffe3f032b5256e74215b6e861f5e72c0b2dd20"
+        ],
+        "closed": true,
+        "mode": "AND",
+        "node_id": "root",
+        "obligation_id": "scaled",
+        "requirement": "Use the configured factor to scale an operand.",
+        "responsible_node_id": "root"
+      },
+      {
+        "checks": [
+          "check:420c352a53214cc068b5c70da755d8edda164275d177c3031ca1464bac0c28f2"
+        ],
+        "children": [],
+        "closed": true,
+        "mode": "AND",
+        "node_id": "node:e3ecad666934bd049fbffb4a833c38c97e7b8bc3476d98679de71cb20bed6c8a",
+        "obligation_id": "duty:db4467d167ebc111742f2b03fb0b2862c0332eada3006853e4fa2e9640c57ed1",
+        "requirement": "Resolve the local scaling factor.",
+        "responsible_node_id": "node:e3ecad666934bd049fbffb4a833c38c97e7b8bc3476d98679de71cb20bed6c8a"
+      },
+      {
+        "checks": [
+          "check:bba06846061dd51fc852a19a23471a18ad2e71c1382389f83914f36f5f8a4b1d"
+        ],
+        "children": [],
+        "closed": true,
+        "mode": "AND",
+        "node_id": "node:92d7042345f815b313c73eec30ffe3f032b5256e74215b6e861f5e72c0b2dd20",
+        "obligation_id": "duty:f5f4e904ed13b0904c583e6bdb8b0df7f57166789431ac17602d67b39f6b058d",
+        "requirement": "Implement the checked scaling rule.",
+        "responsible_node_id": "node:92d7042345f815b313c73eec30ffe3f032b5256e74215b6e861f5e72c0b2dd20"
+      }
+    ],
+    "original_obligations": [
+      {
+        "closed": true,
+        "mapped": true,
+        "matched_obligation_id": "scaled",
+        "node_id": "root",
+        "obligation_id": null,
+        "requirement": "Use the configured factor to scale an operand.",
+        "responsible_node_id": "root"
+      }
+    ],
+    "overall_status": "PASS",
+    "partial_result": null,
+    "responsible_node_id": null,
+    "retroactive_local_endorsement": false,
+    "scopes": {
+      "node:92d7042345f815b313c73eec30ffe3f032b5256e74215b6e861f5e72c0b2dd20": {
+        "reads": [],
+        "writes": [
+          "rule"
+        ]
+      },
+      "node:e3ecad666934bd049fbffb4a833c38c97e7b8bc3476d98679de71cb20bed6c8a": {
+        "reads": [],
+        "writes": []
+      },
+      "root": {
+        "reads": [],
+        "writes": [
+          "rule"
+        ]
+      }
+    },
+    "whole_task_rewrite": false
+  },
+  "root": {
+    "status": "VERIFIED",
+    "check_ref": "04cf988091dcd7dfa8056256993994a3a91e24fafd7ade2cf93684c9eb4c705a",
+    "check": {
+      "artifact_ref": "3ccdc2329815a7bb83a8f9eb38c22bd11ebaa9f5c16d51ed714aa89fbbd97c08",
+      "kind": "synthetic-root-check",
+      "passed": true
+    }
+  },
+  "probes": {
+    "L1_direct": "intent only",
+    "L3_stop": {
+      "reason": "The behavior needed for implementation is absent."
+    },
+    "L0_clarify": {
+      "question": "Which value is authorized?"
+    },
+    "L0_stop": {
+      "reason": "No factual source is available."
+    },
+    "reject_model_node_id": "{'split': {'configuration': {'goal': 'Select the multiplier from the project configuration', 'inherits': ['multiplier'], 'outputs': {'factor': 'integer'}, 'duties': {'scaled': [{'requirement': 'Resolve the local scaling factor.', 'checks': [{'method': 'Compare factor with the configuration.', 'uses': ['multiplier']}]}]}}, 'rule': {'goal': 'Produce an arithmetic rule using the selected multiplier', 'scope': {'writes': ['rule']}, 'outputs': {'rule': 'arithmetic-rule'}, 'inputs': {'factor': {'from_child': 'configuration', 'output': 'factor', 'duty': 'scaled', 'purpose': 'Use the verified factor as the multiplier in the rule.'}}, 'duties': {'scaled': [{'requirement': 'Implement the checked scaling rule.', 'checks': [{'method': 'Apply the rule to representative operands.', 'uses': ['factor']}]}]}}}, 'node_id': 'spoof'} is not valid under any of the given schemas",
+    "reject_uncovered_edge": "dependency input must be exercised by a check of its duty",
+    "reject_fabricated_fact": "factual reply does not match the trusted observation",
+    "no_shape_only_atomicity": true,
+    "no_stale_atomicity_after_producer_contract_change": true,
+    "L2_behavior_receipt": {
+      "business_status": "UNKNOWN",
+      "node_closed": false,
+      "production_enabled": false,
+      "proposal": null,
+      "request": null,
+      "round": {
+        "attempt": 1,
+        "candidate_id": "candidate:7ce80b5c84367e78f7c3d1d3d0830cef8b8b27aff23fbadb77cb7b302e92fe81",
+        "change_kind": null,
+        "change_ref": null,
+        "created_at": "2026-12-30T07:36:50.993Z",
+        "feedback_ref": null,
+        "graph_revision": 1,
+        "input_refs": [
+          "l2:08ff5ff64ac7e500648dc0ead0334b0002d215ca6aa6210bf456566c696c4e8f"
+        ],
+        "invocation_id": "core02a-offline:L2:7",
+        "no_progress": false,
+        "node_id": "probe",
+        "node_version": 1,
+        "output_refs": [
+          "l2:27284f07c5ff395eabfad82d7dedb6afdb0ca8da6e5e75f021255b84b1d96901"
+        ],
+        "production_enabled": false,
+        "role": "L2",
+        "round": 1,
+        "run_id": "core02a-offline",
+        "state_ref": "l2:intermediate_behavior:UNKNOWN:False",
+        "task_id": "synthetic-local-decisions",
+        "tokens_used": 0,
+        "training_eligible": false,
+        "validator_refs": [
+          "l2:5d0ba51396894e1449be9c6ae5b70539d01e0e398f2110d7ce86258ccedd02d2"
+        ],
+        "work_item_id": "node-round:6d2f023c19a75811c3e0a43cb714fc2acf417832161275c44e37f5a2f77542eb"
+      },
+      "training_eligible": false,
+      "work_status": "DONE"
+    },
+    "L2_proposal_receipt": {
+      "business_status": "UNKNOWN",
+      "node_closed": false,
+      "production_enabled": false,
+      "proposal": {
+        "output_ref": "l2:2a5a0843ac213bd03f1a3af6d190a48207a9e4d05a659e2740efbbbf00d0016b",
+        "parent_node_id": "probe",
+        "requires_l1_confirmation": true,
+        "status": "NEEDS_L1_CONFIRMATION"
+      },
+      "request": null,
+      "round": {
+        "attempt": 2,
+        "candidate_id": "candidate:3a366234faf06ba4bac0aa7403d5bfc24345b96d245cd7a07cc14d22493fa694",
+        "change_kind": "feedback",
+        "change_ref": "l2:5d0ba51396894e1449be9c6ae5b70539d01e0e398f2110d7ce86258ccedd02d2",
+        "created_at": "2026-12-30T07:36:52.451Z",
+        "feedback_ref": "l2:5d0ba51396894e1449be9c6ae5b70539d01e0e398f2110d7ce86258ccedd02d2",
+        "graph_revision": 1,
+        "input_refs": [
+          "l2:db4d26792d2e41b183434bc0c519a50d8d569ee92c810e4a9903afa2f8470223"
+        ],
+        "invocation_id": "core02a-offline:L2:8",
+        "no_progress": false,
+        "node_id": "probe",
+        "node_version": 1,
+        "output_refs": [
+          "l2:2a5a0843ac213bd03f1a3af6d190a48207a9e4d05a659e2740efbbbf00d0016b"
+        ],
+        "production_enabled": false,
+        "role": "L2",
+        "round": 2,
+        "run_id": "core02a-offline",
+        "state_ref": "l2:child_proposal:UNKNOWN:False",
+        "task_id": "synthetic-local-decisions",
+        "tokens_used": 0,
+        "training_eligible": false,
+        "validator_refs": [
+          "l2:7c2fee5692fab1acb344018e6e0c3d90b2f1a7c306bdd512025f416b6b5c3124"
+        ],
+        "work_item_id": "node-round:0de5abf7a2abbb997bfb5ff7adb6d70ad81133df5a3be17021c65e5a47e8377c"
+      },
+      "training_eligible": false,
+      "work_status": "DONE"
+    },
+    "L2_stop_receipt": {
+      "business_status": "UNKNOWN",
+      "node_closed": false,
+      "production_enabled": false,
+      "proposal": null,
+      "request": null,
+      "round": {
+        "attempt": 3,
+        "candidate_id": "candidate:5d912e67fd6a3610f63a6f1345df5fe80541514809a624c553d7132dac0c6cee",
+        "change_kind": "feedback",
+        "change_ref": "l2:7c2fee5692fab1acb344018e6e0c3d90b2f1a7c306bdd512025f416b6b5c3124",
+        "created_at": "2026-12-30T07:36:54.496Z",
+        "feedback_ref": "l2:7c2fee5692fab1acb344018e6e0c3d90b2f1a7c306bdd512025f416b6b5c3124",
+        "graph_revision": 1,
+        "input_refs": [
+          "l2:5e64cf3a2d5e5409aedfc31d0c2426640788c9948d1367798784cab55954835e"
+        ],
+        "invocation_id": "core02a-offline:L2:10",
+        "no_progress": false,
+        "node_id": "probe",
+        "node_version": 1,
+        "output_refs": [
+          "l2:874449511526981aee8dac5eb741a5d929e517c34b641b7d878cdd4fc1d65f55"
+        ],
+        "production_enabled": false,
+        "role": "L2",
+        "round": 3,
+        "run_id": "core02a-offline",
+        "state_ref": "l2:stop:UNKNOWN:False",
+        "task_id": "synthetic-local-decisions",
+        "tokens_used": 0,
+        "training_eligible": false,
+        "validator_refs": [
+          "l2:d066faf9299c3f27c5e19bf9cfc7ee43f2241ba381c8ac6e6b9a1253d2d6754e"
+        ],
+        "work_item_id": "node-round:6bc57414ef7c7253a747f4b25016d8551649d8af702937d169d792cc5604b9e2"
+      },
+      "training_eligible": false,
+      "work_status": "DONE"
+    },
+    "reject_stop_closure": "closure requires an atomic node and a local result",
+    "invalid_binding": {
+      "receipt": {
+        "business_status": "FAIL",
+        "node_closed": false,
+        "production_enabled": false,
+        "proposal": null,
+        "request": null,
+        "round": {
+          "attempt": 1,
+          "candidate_id": "candidate:465b17c6f8609df7bb070d7a0e328edea97eff739c6bc1877a5a27d146c18112",
+          "change_kind": null,
+          "change_ref": null,
+          "created_at": "2026-12-30T07:36:56.828Z",
+          "feedback_ref": null,
+          "graph_revision": 1,
+          "input_refs": [
+            "l2:b3a7dfcbb5eecde7f8ce2a056774f4637a7954ef270af16dd514d6f9fdf2aaac"
+          ],
+          "invocation_id": "core02a-offline:L2:11",
+          "no_progress": false,
+          "node_id": "probe",
+          "node_version": 1,
+          "output_refs": [
+            "l2:0f127c9179abfd5463e8e680e48483137c67bf1b3169a642da96ee1192f55b1c"
+          ],
+          "production_enabled": false,
+          "role": "L2",
+          "round": 1,
+          "run_id": "core02a-offline",
+          "state_ref": "l2:binding:FAIL:False",
+          "task_id": "synthetic-invalid-binding",
+          "tokens_used": 0,
+          "training_eligible": false,
+          "validator_refs": [
+            "l2:5b8d649dab1c9f727bf22047ea0e8a31c0e3ddb9ab6b1f45dcd33d701b1daf60"
+          ],
+          "work_item_id": "node-round:23f46558e8c280a135c8818e5cbcaf76d7ee030b34622bcbbad6341e0cc977ad"
+        },
+        "training_eligible": false,
+        "work_status": "DONE"
+      },
+      "node": {
+        "run_id": "core02a-offline",
+        "task_id": "synthetic-invalid-binding",
+        "node_id": "probe",
+        "status": "FAILED_TERMINAL",
+        "reason": "FAILED_TERMINAL",
+        "graph_revision": 1,
+        "node_version": 1,
+        "graph_status": "READY",
+        "claim_count": 1,
+        "active_work_item_id": null,
+        "error": "independent fixture check failed",
+        "updated_at": "2026-12-30T07:36:57.407Z",
+        "training_eligible": false,
+        "production_enabled": false
+      }
+    }
+  }
+}

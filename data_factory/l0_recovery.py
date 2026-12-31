@@ -211,8 +211,22 @@ CREATE TABLE IF NOT EXISTS l0_rec_requests (
     production_enabled INTEGER NOT NULL DEFAULT 0 CHECK(production_enabled=0),
     UNIQUE(run_id, request_invocation_id)
 );
-CREATE UNIQUE INDEX IF NOT EXISTS l0_rec_requests_one_waiting
+CREATE TABLE IF NOT EXISTS l0_rec_abandonments (
+    request_id TEXT PRIMARY KEY, reason TEXT NOT NULL, created_at TEXT NOT NULL
+);
+DROP INDEX IF EXISTS l0_rec_requests_one_waiting;
+CREATE INDEX IF NOT EXISTS l0_rec_requests_waiting
     ON l0_rec_requests(run_id, task_id, node_id) WHERE status='WAITING';
+CREATE TRIGGER IF NOT EXISTS l0_rec_requests_active_unique BEFORE INSERT ON l0_rec_requests
+WHEN NEW.status='WAITING' AND EXISTS (
+    SELECT 1 FROM l0_rec_requests AS old
+    WHERE old.run_id=NEW.run_id AND old.task_id=NEW.task_id AND old.node_id=NEW.node_id
+      AND old.status='WAITING'
+      AND old.request_id NOT IN (SELECT request_id FROM l0_rec_abandonments)
+)
+BEGIN
+    SELECT RAISE(ABORT, 'node already has an active L0 request');
+END;
 CREATE INDEX IF NOT EXISTS l0_rec_requests_node
     ON l0_rec_requests(run_id, task_id, node_id, status);
 CREATE TABLE IF NOT EXISTS l0_rec_steps (
@@ -363,7 +377,8 @@ class L0NodeQueue(NodeQueue):
                 return None
             row = db.execute(
                 "SELECT request_id FROM l0_rec_requests WHERE run_id=? AND task_id=? "
-                "AND node_id=? AND status='WAITING' LIMIT 1",
+                "AND node_id=? AND status='WAITING' AND request_id NOT IN "
+                "(SELECT request_id FROM l0_rec_abandonments) LIMIT 1",
                 (self.run_id, task_id, node_id),
             ).fetchone()
         return None if row is None else row[0]
@@ -378,7 +393,8 @@ class L0NodeQueue(NodeQueue):
                 return {}
             rows = db.execute(
                 "SELECT node_id, request_id FROM l0_rec_requests WHERE run_id=? "
-                "AND task_id=? AND status='WAITING'",
+                "AND task_id=? AND status='WAITING' AND request_id NOT IN "
+                "(SELECT request_id FROM l0_rec_abandonments)",
                 (self.run_id, task_id),
             ).fetchall()
         return {node_id: request_id for node_id, request_id in rows}
@@ -456,7 +472,12 @@ class L0Recovery:
             "WHERE run_id=? AND request_id=?",
             (self.run_id, request_id),
         ).fetchone()
-        return None if row is None else _request_dict(row)
+        if row is None:
+            return None
+        value = _request_dict(row)
+        if db.execute("SELECT 1 FROM l0_rec_abandonments WHERE request_id=?", (request_id,)).fetchone():
+            value["status"] = "ABANDONED"
+        return value
 
     def _get_request_by_invocation(self, db, invocation_id):
         row = db.execute(
@@ -464,12 +485,13 @@ class L0Recovery:
             "WHERE run_id=? AND request_invocation_id=?",
             (self.run_id, invocation_id),
         ).fetchone()
-        return None if row is None else _request_dict(row)
+        return None if row is None else self._get_request(db, _request_dict(row)["request_id"])
 
     def _waiting_request_for_node(self, db, task_id, node_id):
         row = db.execute(
             f"SELECT {', '.join(REQUEST_COLUMNS)} FROM l0_rec_requests "
             "WHERE run_id=? AND task_id=? AND node_id=? AND status='WAITING' "
+            "AND request_id NOT IN (SELECT request_id FROM l0_rec_abandonments) "
             "ORDER BY created_at, request_id LIMIT 1",
             (self.run_id, task_id, node_id),
         ).fetchone()
@@ -1306,6 +1328,29 @@ class L0Recovery:
             raise error
         return value
 
+    def abandon(self, request_id, *, reason, retry):
+        """Settle an unanswered request without manufacturing a factual response."""
+        _identifier("reason", reason)
+        with closing(self.store.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            request = self._get_request(db, request_id)
+            if request is None or request["status"] != "WAITING":
+                raise ValueError("only a waiting request may be abandoned")
+            now = _utc_now()
+            db.execute("INSERT INTO l0_rec_abandonments VALUES (?,?,?)", (request_id, reason, now))
+            self._log_event(db, task_id=request["task_id"], node_id=request["node_id"],
+                            request_id=request_id, event="L0_ABANDONED", detail={"reason": reason})
+        task_id, node_id = request["task_id"], request["node_id"]
+        self.queue.sync(task_id)
+        work = self.queue.get(request["work_item_id"])
+        node = self.queue.get_node(task_id, node_id)
+        if (work["status"] == "FAILED_RETRYABLE" and node["status"] == "FAILED_RETRYABLE"
+                and work["node_version"] == node["node_version"]):
+            if retry:
+                self.queue.retry(work["work_item_id"])
+            else:
+                self.queue.finalize_failure(work["work_item_id"], error=reason)
+
     def get_request(self, request_id):
         _identifier("request_id", request_id)
         with closing(self.store.connect()) as db:
@@ -1343,7 +1388,8 @@ class L0Recovery:
             _identifier("task_id", task_id)
         query = (
             f"SELECT {', '.join(REQUEST_COLUMNS)} FROM l0_rec_requests "
-            "WHERE run_id=? AND status='WAITING'"
+            "WHERE run_id=? AND status='WAITING' "
+            "AND request_id NOT IN (SELECT request_id FROM l0_rec_abandonments)"
         )
         args = [self.run_id]
         if task_id is not None:

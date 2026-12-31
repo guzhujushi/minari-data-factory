@@ -2,6 +2,7 @@
 
 import sqlite3
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import replace
 from tempfile import TemporaryDirectory
@@ -10,6 +11,9 @@ from unittest.mock import patch
 from data_factory.common.storage import Store
 from data_factory.l3_composition import (
     FAILURE_TARGETS,
+    FLOW_COLUMNS,
+    ORDER_COLUMNS,
+    WORK_COLUMNS,
     CompositionConflict,
     CompositionRewriteRejected,
     L3Authorization,
@@ -20,18 +24,27 @@ from data_factory.l3_composition import (
     L3EligibilityRejected,
     L3FlowbackRejected,
     L3InvocationConflict,
+    contains_private_failure_value,
+    public_failure_observation,
+    read_l2_failure,
 )
 from data_factory.node_graph import (
     Atomicity,
     Dependency,
     Node,
     NodeEvidence,
+    NodeGraph,
     Obligation,
     Port,
     Scope,
 )
 from data_factory.node_queue import NodeQueue
-from data_factory.node_rounds import NodeRounds, RoundBudget
+from data_factory.node_rounds import (
+    NodeRounds,
+    RoundBudget,
+    RoundBudgetExceeded,
+    RoundCauseRejected,
+)
 from data_factory.role_queue import RoleQueue
 
 
@@ -53,14 +66,15 @@ def leaf(node_id, parent, *, reads=("source",), writes=None, outputs=(VALUE,),
 
 
 def composite(node_id, children=(), *, checks=("compose",), writes=(),
-              obligation_id="all", requirement="Complete all", mode="AND"):
+              reads=("source",), obligation_id="all", requirement="Complete all",
+              mode="AND"):
     obligations = ()
     if children:
         obligations = (Obligation(
             obligation_id, requirement, tuple(children), mode, tuple(checks),
         ),)
     return Node(
-        node_id, f"Contract for {node_id}", Scope(("source",), tuple(writes)),
+        node_id, f"Contract for {node_id}", Scope(tuple(reads), tuple(writes)),
         ("independent",), COMPOSITE if obligations else ATOMIC,
         constraints=("read one source",), obligations=obligations,
     )
@@ -116,18 +130,22 @@ class L3CompositionTests(unittest.TestCase):
         self.directory = directory.name
         self.store = Store(self.directory)
 
-    def _stack(self, graph, *, task_id="task"):
+    def _stack(self, graph, *, task_id="task", max_claims=3, budget=None):
         queue = NodeQueue(self.store, run_id="run", max_claims=10)
         queue.create_graph(task_id, graph)
         rounds = NodeRounds(
             self.store, run_id="run",
-            budget=RoundBudget(30, 20_000, 8, 4), queue=queue,
+            budget=budget or RoundBudget(30, 20_000, 8, 4), queue=queue,
         )
-        l3 = L3Composition(self.store, run_id="run", queue=queue, rounds=rounds)
+        l3 = L3Composition(
+            self.store, run_id="run", queue=queue, rounds=rounds,
+            max_claims=max_claims,
+        )
         return queue, rounds, l3
 
     def _claim(self, l3, node_id, *, task_id="task", invocation=None, writes=None,
-               behavior_verified=True, behavior_ref=None, evidence_refs=None):
+               reads=("source",), behavior_verified=True, behavior_ref=None,
+               evidence_refs=None):
         auth_writes = writes if writes is not None else (f"region:{node_id}",)
         return l3.claim_implementation(
             worker="l3-worker", task_id=task_id, node_id=node_id,
@@ -138,7 +156,7 @@ class L3CompositionTests(unittest.TestCase):
             behavior_evidence_refs=(evidence_refs if evidence_refs is not None
                                     else (f"ver:behavior:{node_id}",)),
             authorization=L3Authorization(
-                f"auth:{task_id}:{node_id}", reads=("source",), writes=auth_writes,
+                f"auth:{task_id}:{node_id}", reads=reads, writes=auth_writes,
             ),
         )
 
@@ -682,6 +700,10 @@ class L3CompositionTests(unittest.TestCase):
         self.assertTrue(closed["root_closed"])
         self.assertTrue(closed["root_business_pass"])
         self.assertEqual(closed["status"], "PASS")
+        self.assertTrue(closed["original_obligations"][0]["mapped"])
+        self.assertTrue(closed["original_obligations"][0]["closed"])
+        self.assertEqual(closed["original_obligations"][0]["matched_obligation_id"], "all")
+        self.assertEqual(closed["original_obligations"][0]["node_id"], "root")
         self.assertTrue(closed["node_results"]["a"]["business_pass"])
         self.assertTrue(closed["node_results"]["b"]["business_pass"])
         self.assertFalse(closed["retroactive_local_endorsement"])
@@ -971,6 +993,728 @@ class L3CompositionTests(unittest.TestCase):
                     "UPDATE l3_comp_orders SET status='FAIL' WHERE order_id=?",
                     (order["order_id"],),
                 )
+
+
+    def test_failed_claim_reclaim_boundary_and_cancel_semantics(self):
+        queue, rounds, l3 = self._stack(solo_graph(), max_claims=2)
+        first = self._claim(l3, "leaf", invocation="inv-1")
+        fail_ref = "validator:fail:leaf:1"
+        failed = self._fail(
+            l3, first, failure_class="behavior", evidence=(fail_ref,),
+        )
+        self.assertEqual(failed["status"], "FAILED")
+        self.assertEqual(l3.works("task", "leaf"), [failed])
+
+        second = self._claim(l3, "leaf", invocation="inv-2")
+        self.assertNotEqual(second["work_item_id"], first["work_item_id"])
+        implementation = {
+            "writes": ("region:leaf",),
+            "patch_refs": ("patch:leaf:2",),
+            "artifact_refs": ("artifact:leaf:2",),
+            "local_checks": {"independent": "local:pass:leaf:2"},
+            "local_passed": True,
+        }
+        # Round 2+ L3 results must cite a real prior-round change cause.
+        with self.assertRaises(RoundCauseRejected):
+            l3.submit_implementation(second["work_item_id"], implementation)
+        self.assertEqual(l3.get_work(second["work_item_id"])["status"], "CLAIMED")
+        self.assertEqual(len(rounds.rounds("task", "leaf")), 1)
+        done = l3.submit_implementation(
+            second["work_item_id"], implementation,
+            change_kind="independent_failure", change_ref=fail_ref,
+            feedback_ref=fail_ref,
+        )
+        self.assertEqual((done["status"], done["local_verification"]), ("DONE", "PASS"))
+        history = rounds.rounds("task", "leaf")
+        self.assertEqual([row["role"] for row in history], ["L3", "L3"])
+        self.assertEqual([row["round"] for row in history], [1, 2])
+        self.assertEqual(history[1]["feedback_ref"], fail_ref)
+        self.assertEqual(l3.works("task", "leaf"), [failed, done])
+
+        # max_claims=2 is exhausted exactly after the second claim.
+        with self.assertRaisesRegex(L3EligibilityRejected, "claim budget exhausted") as exhausted:
+            self._claim(l3, "leaf", invocation="inv-3")
+        self.assertEqual(exhausted.exception.detail["claim_count"], 2)
+        self.assertEqual(exhausted.exception.detail["max_claims"], 2)
+        self.assertEqual(len(l3.works("task", "leaf")), 2)
+        self.assertEqual(l3.events("task")[-1]["event"], "L3_REJECTED")
+
+        # Cancellation settles an unimplemented claim without invented evidence.
+        queue.create_graph("cancel-task", solo_graph())
+        cancelled_claim = self._claim(
+            l3, "leaf", task_id="cancel-task", invocation="inv-cancel",
+        )
+        l3.cancel_implementation(cancelled_claim["work_item_id"], reason="stop requested")
+        cancelled = l3.get_work(cancelled_claim["work_item_id"])
+        self.assertEqual(cancelled["status"], "FAILED")
+        self.assertIsNone(cancelled["local_verification"])
+        self.assertIsNone(cancelled["flowback_id"])
+        self.assertEqual(cancelled["error"], "stop requested")
+        self.assertEqual(rounds.rounds("cancel-task", "leaf"), [])
+        self.assertEqual(l3.flowbacks("cancel-task"), [])
+        self.assertTrue(any(
+            event["event"] == "L3_CANCELLED" for event in l3.events("cancel-task", "leaf")
+        ))
+        with self.assertRaisesRegex(L3InvocationConflict, "already finalized"):
+            l3.submit_implementation(cancelled_claim["work_item_id"], {
+                "writes": ("region:leaf",), "patch_refs": ("patch:cancel",),
+                "local_checks": {"independent": "local:cancel"}, "local_passed": True,
+            })
+        self.assertEqual(l3.get_work(cancelled_claim["work_item_id"])["status"], "FAILED")
+        with self.assertRaises(ValueError):
+            l3.cancel_implementation(cancelled_claim["work_item_id"], reason="again")
+        with self.assertRaises(ValueError):
+            l3.cancel_implementation("l3-work:missing", reason="missing")
+        with self.assertRaises(ValueError):
+            l3.cancel_implementation(second["work_item_id"], reason="done")
+        retry = self._claim(l3, "leaf", task_id="cancel-task", invocation="inv-cancel-2")
+        self.assertEqual(retry["status"], "CLAIMED")
+
+    def test_claim_concurrent_replay_and_cross_task_invocation_conflict(self):
+        queue, rounds, l3 = self._stack(solo_graph())
+        auth = L3Authorization("auth:leaf", reads=("source",), writes=("region:leaf",))
+
+        def claim():
+            return l3.claim_implementation(
+                worker="worker", task_id="task", node_id="leaf",
+                invocation_id="shared-invocation", behavior_ref="behavior:leaf",
+                behavior_verified=True,
+                behavior_evidence_refs=("ver:behavior:leaf",),
+                authorization=auth,
+            )
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            jobs = [pool.submit(claim), pool.submit(claim)]
+            first, second = (job.result() for job in jobs)
+        self.assertEqual(first, second)
+        self.assertEqual(len(l3.works("task")), 1)
+        self.assertEqual(len([event for event in l3.events("task")
+                              if event["event"] == "L3_CLAIMED"]), 1)
+
+        with self.assertRaisesRegex(L3EligibilityRejected, "already has claimed"):
+            self._claim(l3, "leaf", invocation="other-invocation")
+
+        queue.create_graph("other-task", solo_graph())
+        with self.assertRaisesRegex(L3InvocationConflict, "different payload"):
+            l3.claim_implementation(
+                worker="worker", task_id="other-task", node_id="leaf",
+                invocation_id="shared-invocation", behavior_ref="behavior:leaf",
+                behavior_verified=True,
+                behavior_evidence_refs=("ver:behavior:leaf",),
+                authorization=L3Authorization(
+                    "auth:other", reads=("source",), writes=("region:leaf",),
+                ),
+            )
+        self.assertEqual(l3.works("other-task"), [])
+        self.assertTrue(any(
+            event["event"] == "INVOCATION_CONFLICT" for event in l3.events("other-task")
+        ))
+
+    def test_l3_submit_atomic_recovery_and_budget_exhaustion(self):
+        queue, rounds, l3 = self._stack(solo_graph())
+        work = self._claim(l3, "leaf", invocation="inv-atomic")
+        implementation = {
+            "writes": ("region:leaf",),
+            "patch_refs": ("patch:leaf:atomic",),
+            "artifact_refs": ("artifact:leaf:atomic",),
+            "local_checks": {"independent": "local:atomic"},
+            "local_passed": True,
+            "tokens_used": 3,
+        }
+        original_log = l3._log_event
+
+        def crash_after_round_commit(db, **kwargs):
+            if kwargs.get("event") == "L3_COMPLETED":
+                raise RuntimeError("simulated crash after node round commit")
+            return original_log(db, **kwargs)
+
+        with patch.object(l3, "_log_event", side_effect=crash_after_round_commit):
+            with self.assertRaisesRegex(RuntimeError, "simulated crash"):
+                l3.submit_implementation(work["work_item_id"], implementation)
+        claimed = l3.get_work(work["work_item_id"])
+        self.assertEqual(claimed["status"], "CLAIMED")
+        self.assertIsNone(claimed["local_verification"])
+        self.assertIsNone(claimed["round_work_item_id"])
+        history = rounds.rounds("task", "leaf")
+        self.assertEqual(len(history), 1)
+        self.assertEqual(history[0]["role"], "L3")
+        self.assertEqual(rounds.budget("task")["used_invocations"], 1)
+        self.assertIsNone(queue.graphs.load("task").evidence_for("leaf"))
+
+        recovered = l3.submit_implementation(work["work_item_id"], implementation)
+        self.assertEqual((recovered["status"], recovered["local_verification"]),
+                         ("DONE", "PASS"))
+        self.assertEqual(recovered["round_work_item_id"], history[0]["work_item_id"])
+        self.assertEqual(len(rounds.rounds("task", "leaf")), 1)
+        self.assertEqual(rounds.budget("task")["used_invocations"], 1)
+
+        zero_queue, zero_rounds, zero_l3 = self._stack(
+            solo_graph(), task_id="no-budget",
+            budget=RoundBudget(0, 0, 8, 4),
+        )
+        zero_work = self._claim(
+            zero_l3, "leaf", task_id="no-budget", invocation="inv-no-budget",
+        )
+        with self.assertRaises(RoundBudgetExceeded):
+            zero_l3.submit_implementation(zero_work["work_item_id"], {
+                **implementation, "patch_refs": ("patch:zero",),
+                "artifact_refs": ("artifact:zero",),
+            })
+        still_claimed = zero_l3.get_work(zero_work["work_item_id"])
+        self.assertEqual(still_claimed["status"], "CLAIMED")
+        self.assertIsNone(still_claimed["local_verification"])
+        self.assertIsNone(still_claimed["flowback_id"])
+        self.assertEqual(zero_rounds.rounds("no-budget"), [])
+        self.assertEqual(zero_l3.flowbacks("no-budget"), [])
+        self.assertIsNone(zero_queue.graphs.load("no-budget").evidence_for("leaf"))
+        self.assertEqual(zero_rounds.budget("no-budget")["status"], "STOPPED_BUDGET")
+
+    def test_l3_input_boundaries_authorization_and_role_eligibility(self):
+        with self.assertRaises(ValueError):
+            L3Composition(self.store, run_id=" ")
+        for bad in (0, -1, True, 2.0):
+            with self.subTest(max_claims=bad), self.assertRaises(ValueError):
+                L3Composition(self.store, run_id="run", max_claims=bad)
+        other_queue = NodeQueue(self.store, run_id="other", max_claims=10)
+        with self.assertRaisesRegex(ValueError, "queue run_id mismatch"):
+            L3Composition(self.store, run_id="run", queue=other_queue)
+        other_rounds = NodeRounds(
+            self.store, run_id="other", budget=RoundBudget(1, 1, 1, 1),
+        )
+        with self.assertRaisesRegex(ValueError, "rounds run_id mismatch"):
+            L3Composition(self.store, run_id="run", rounds=other_rounds)
+
+        with self.assertRaises(ValueError):
+            L3Authorization("")
+        with self.assertRaisesRegex(ValueError, "collection"):
+            L3Authorization("auth", reads="source")
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            L3Authorization("auth", writes=("region:x", "region:x"))
+        with self.assertRaises(ValueError):
+            L3Authorization("auth", writes=(" ",))
+        authorization = L3Authorization(
+            "auth", reads=("z", "a"), writes=("r2", "r1"),
+        )
+        self.assertEqual(authorization.reads, ("a", "z"))
+        self.assertEqual(authorization.writes, ("r1", "r2"))
+        queue, rounds, l3 = self._stack(solo_graph())
+        with self.assertRaisesRegex(L3AuthorizationRejected, "does not cover node scope"):
+            self._claim(l3, "leaf", reads=("other",), invocation="inv-read-gap")
+        self.assertEqual(l3.works("task"), [])
+
+        for field, bad in (
+            ("worker", " "), ("task_id", " "), ("node_id", " "),
+            ("invocation_id", " "), ("behavior_ref", " "),
+        ):
+            kwargs = dict(
+                worker="worker", task_id="task", node_id="leaf",
+                invocation_id="inv-bad", behavior_ref="behavior:leaf",
+                behavior_verified=True,
+                behavior_evidence_refs=("ver",), authorization=authorization,
+            )
+            kwargs[field] = bad
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                l3.claim_implementation(**kwargs)
+        with self.assertRaisesRegex(ValueError, "explicit true or false"):
+            self._claim(l3, "leaf", behavior_verified="yes", invocation="inv-bool")
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            self._claim(l3, "leaf", evidence_refs=("ver", "ver"),
+                        invocation="inv-dup")
+        for bad in (0, -1, True):
+            with self.subTest(expected_graph_revision=bad), self.assertRaises(ValueError):
+                l3.claim_implementation(
+                    worker="worker", task_id="task", node_id="leaf",
+                    invocation_id="inv-rev", behavior_ref="behavior:leaf",
+                    behavior_verified=True,
+                    behavior_evidence_refs=("ver",), authorization=authorization,
+                    expected_graph_revision=bad,
+                )
+        with self.assertRaisesRegex(L3EligibilityRejected, "graph revision does not match"):
+            l3.claim_implementation(
+                worker="worker", task_id="task", node_id="leaf",
+                invocation_id="inv-rev", behavior_ref="behavior:leaf",
+                behavior_verified=True,
+                behavior_evidence_refs=("ver",), authorization=authorization,
+                expected_graph_revision=2,
+            )
+        self.assertEqual(l3.works("task"), [])
+
+        queue.create_graph("accepted", solo_graph())
+        accepted = self._claim(
+            l3, "leaf", task_id="accepted", invocation="inv-accepted",
+            reads=("source", "extra"), writes=("region:leaf", "extra"),
+        )
+        self.assertEqual(accepted["authorized_reads"], ("extra", "source"))
+        self.assertEqual(accepted["authorized_writes"], ("extra", "region:leaf"))
+        queue.create_graph("exact", solo_graph())
+        exact = l3.claim_implementation(
+            worker="worker", task_id="exact", node_id="leaf",
+            invocation_id="inv-exact", behavior_ref="behavior:leaf",
+            behavior_verified=True, behavior_evidence_refs=("ver",),
+            authorization=L3Authorization(
+                "auth", reads=("source",), writes=("region:leaf",),
+            ),
+            expected_graph_revision=1,
+        )
+        self.assertEqual(exact["status"], "CLAIMED")
+
+        queue.create_graph("already", solo_graph())
+        queue.record_evidence(
+            "already",
+            NodeEvidence("already", "leaf", 1, (("value", "artifact:leaf:v"),),
+                         (("independent", "check:already"),), ()),
+        )
+        with self.assertRaisesRegex(L3EligibilityRejected, "already verified"):
+            l3.claim_implementation(
+                worker="worker", task_id="already", node_id="leaf",
+                invocation_id="inv-already", behavior_ref="behavior:leaf",
+                behavior_verified=True, behavior_evidence_refs=("ver",),
+                authorization=L3Authorization(
+                    "auth", reads=("source",), writes=("region:leaf",),
+                ),
+            )
+        non_atomic_node = Node(
+            "root", "Non-atomic root", Scope(("source",), ()),
+            ("independent",), COMPOSITE,
+        )
+        queue.create_graph("non-atomic", (non_atomic_node,))
+        with self.assertRaisesRegex(L3EligibilityRejected, "not atomic enough"):
+            l3.claim_implementation(
+                worker="worker", task_id="non-atomic", node_id="root",
+                invocation_id="inv-non-atomic", behavior_ref="behavior:root",
+                behavior_verified=True, behavior_evidence_refs=("ver",),
+                authorization=L3Authorization(
+                    "auth", reads=("source",), writes=(),
+                ),
+            )
+
+    def test_submit_and_composition_argument_equivalence_classes(self):
+        queue, rounds, l3 = self._stack(solo_graph(), task_id="submit")
+        work = self._claim(l3, "leaf", task_id="submit", invocation="inv-submit")
+        base = {
+            "writes": ("region:leaf",),
+            "patch_refs": ("patch:leaf",),
+            "local_checks": {"independent": "local:leaf"},
+            "local_passed": True,
+        }
+        with self.assertRaisesRegex(ValueError, "mapping"):
+            l3.submit_implementation(work["work_item_id"], [])
+        with self.assertRaises(ValueError):
+            l3.submit_implementation("", base)
+        with self.assertRaises(ValueError):
+            l3.submit_implementation(work["work_item_id"], base, change_kind=" ")
+        for extra, error in (
+            ({"meta": {"contract": "mutated"}}, L3ContractMutationRejected),
+            ({"meta": {"final_code": "whole"}}, CompositionRewriteRejected),
+            ({"writes": ("region:leaf", "region:leaf")}, ValueError),
+            ({"writes": ()}, L3AuthorizationRejected),
+            ({"patch_refs": (), "artifact_refs": ()}, ValueError),
+            ({"local_checks": {}}, ValueError),
+            ({"local_passed": "true"}, ValueError),
+            ({"tokens_used": -1}, ValueError),
+            ({"tokens_used": True}, ValueError),
+            ({"candidate_id": " "}, ValueError),
+            ({"reason": " "}, ValueError),
+            ({"failure_class": "behavior"}, ValueError),
+        ):
+            payload = {**base, **extra}
+            with self.subTest(extra=extra), self.assertRaises(error):
+                l3.submit_implementation(work["work_item_id"], payload)
+        self.assertEqual(l3.get_work(work["work_item_id"])["status"], "CLAIMED")
+        self.assertEqual(rounds.rounds("submit"), [])
+
+        done = l3.submit_implementation(work["work_item_id"], {
+            "writes": ("region:leaf",),
+            "artifact_refs": ("artifact:leaf:v",),
+            "local_checks": {"independent": "local:leaf"},
+            "local_passed": True,
+            "tokens_used": 0,
+        })
+        self.assertEqual((done["status"], done["local_verification"]), ("DONE", "PASS"))
+        self.assertEqual(done["patch_refs"], ())
+        self.assertEqual(done["artifact_refs"], ("artifact:leaf:v",))
+        history = rounds.rounds("submit", "leaf")
+        self.assertEqual(len(history), 1)
+        self.assertEqual(history[0]["output_refs"], ("artifact:leaf:v",))
+        self.assertEqual(history[0]["tokens_used"], 0)
+
+        invalid_calls = (
+            dict(task_id=" ", invocation_id="c", artifacts=()),
+            dict(task_id="submit", invocation_id=" ", artifacts=()),
+            dict(task_id="submit", invocation_id="c", artifacts="bad"),
+            dict(task_id="submit", invocation_id="c", artifacts=(), graph_revision=0),
+            dict(task_id="submit", invocation_id="c", artifacts=(), graph_revision=True),
+            dict(task_id="submit", invocation_id="c",
+                 artifacts=({"node_id": "leaf", "port": "value"},)),
+            dict(task_id="submit", invocation_id="c",
+                 artifacts=({"node_id": "leaf", "port": "value",
+                             "artifact_ref": "a", "extra": 1},)),
+            dict(task_id="submit", invocation_id="c",
+                 artifacts=({"node_id": "leaf", "port": "value",
+                             "artifact_ref": "a", "port_version": 0},)),
+            dict(task_id="submit", invocation_id="c",
+                 artifacts=({"node_id": "leaf", "port": "value",
+                             "artifact_ref": "a", "port_version": True},)),
+            dict(task_id="submit", invocation_id="c",
+                 artifacts=({"node_id": "leaf", "port": "value",
+                             "artifact_ref": "a", "reads": "source"},)),
+            dict(task_id="submit", invocation_id="c",
+                 artifacts=({"node_id": "leaf", "port": "value",
+                             "artifact_ref": "a", "reads": ("r", "r")},)),
+            dict(task_id="submit", invocation_id="c", artifacts=(),
+                 global_verification=[]),
+            dict(task_id="submit", invocation_id="c", artifacts=(),
+                 global_verification={"passed": "true", "check_refs": ("g",)}),
+            dict(task_id="submit", invocation_id="c", artifacts=(),
+                 global_verification={"passed": True, "check_refs": ()}),
+            dict(task_id="submit", invocation_id="c", artifacts=(),
+                 global_verification={"passed": True, "check_refs": ("g",),
+                                      "extra": 1}),
+            dict(task_id="submit", invocation_id="c", artifacts=(),
+                 original_obligations="Complete"),
+            dict(task_id="submit", invocation_id="c", artifacts=(),
+                 original_obligations=({"obligation_id": None, "requirement": None},)),
+            dict(task_id="submit", invocation_id="c", artifacts=(),
+                 original_obligations=({"requirement": "x", "extra": 1},)),
+            dict(task_id="submit", invocation_id="c", artifacts=(),
+                 extra_inputs="bad"),
+        )
+        for kwargs in invalid_calls:
+            with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                l3.create_composition_order(**kwargs)
+        self.assertEqual(l3.orders("submit"), [])
+        self.assertIsNone(l3.get_order_by_invocation("c"))
+
+    def test_read_l2_failure_projection_redacts_private_oracle_and_rejects_stale_bindings(self):
+        queue, rounds, l3 = self._stack(solo_graph(), task_id="redact")
+        work = self._claim(l3, "leaf", task_id="redact", invocation="inv-redact")
+        evidence_ref = self.store.artifact({
+            "observed": 11, "expected": 999,
+            "sealed_oracle": "PRIVATE_SECRET",
+            "nested": {"oracle_value": "TOKEN123"},
+        })
+        failed = l3.submit_implementation(work["work_item_id"], {
+            "writes": ("region:leaf",), "patch_refs": ("patch:redact",),
+            "local_checks": {"independent": "local:redact"}, "local_passed": False,
+            "failure_class": "behavior", "failure_evidence_refs": (evidence_ref,),
+            "responsible_node_id": "leaf",
+        })
+        graph = queue.graphs.load("redact")
+        node = next(item for item in graph.nodes if item.node_id == "leaf")
+        round_item = rounds.get(failed["round_work_item_id"])
+        with closing(self.store.connect()) as db:
+            resolved = read_l2_failure(db, self.store, graph, node, round_item, evidence_ref)
+        self.assertEqual(resolved["ref"], evidence_ref)
+        self.assertEqual(resolved["independent_failure"]["verdict"], "FAIL")
+        self.assertEqual(resolved["independent_failure"]["work_item_id"], work["work_item_id"])
+        self.assertEqual(resolved["independent_failure"]["flowback_id"], failed["flowback_id"])
+        self.assertEqual(resolved["independent_failure"]["round_work_item_id"],
+                         failed["round_work_item_id"])
+        self.assertEqual(resolved["independent_failure"]["facts"], {"observed": 11})
+        self.assertNotIn("PRIVATE_SECRET", str(resolved))
+        with closing(self.store.connect()) as db:
+            opaque = read_l2_failure(
+                db, self.store, graph, node, round_item, evidence_ref, opaque_ref=True,
+            )
+        self.assertTrue(opaque["ref"].startswith("l3-feedback:"))
+        self.assertNotEqual(opaque["ref"], evidence_ref)
+        self.assertEqual(opaque["independent_failure"]["facts"], {"observed": 11})
+
+        self.assertEqual(public_failure_observation(None), {})
+        self.assertEqual(public_failure_observation({"observed": [1, 2]}), {})
+        self.assertEqual(public_failure_observation({"observed": 11, "expected": 11}), {})
+        self.assertEqual(
+            public_failure_observation({"observed": "val: SECRET", "sealed": "SECRET"}), {},
+        )
+        self.assertEqual(
+            public_failure_observation({"observed": 11, "expected": 12}), {"observed": 11},
+        )
+        self.assertTrue(contains_private_failure_value("x SECRET y", {"sealed_oracle": "SECRET"}))
+        self.assertFalse(contains_private_failure_value(1, {"expected": True}))
+
+        wrong_ref = self.store.artifact({"observed": 11})
+        with closing(self.store.connect()) as db:
+            with self.assertRaisesRegex(L3FlowbackRejected, "not bound to the preceding"):
+                read_l2_failure(db, self.store, graph, node, round_item, wrong_ref)
+            with self.assertRaisesRegex(L3FlowbackRejected, "not bound to the preceding"):
+                read_l2_failure(
+                    db, self.store, graph, node,
+                    {**round_item, "state_ref": "l3:wrong:FAIL"}, evidence_ref,
+                )
+        revised = queue.graphs.revise(
+            "redact", graph.nodes, expected_revision=graph.revision, invalidate=("leaf",),
+        )
+        revised_node = next(item for item in revised.nodes if item.node_id == "leaf")
+        with closing(self.store.connect()) as db:
+            with self.assertRaisesRegex(L3FlowbackRejected, "current graph and node version"):
+                read_l2_failure(db, self.store, revised, revised_node, round_item, evidence_ref)
+
+        queue.create_graph("whole", solo_graph())
+        whole_work = self._claim(l3, "leaf", task_id="whole", invocation="inv-whole")
+        whole_ref = self.store.artifact({"observed": 1, "final_code": "whole-task"})
+        whole_failed = l3.submit_implementation(whole_work["work_item_id"], {
+            "writes": ("region:leaf",), "patch_refs": ("patch:whole",),
+            "local_checks": {"independent": "local:whole"}, "local_passed": False,
+            "failure_class": "behavior", "failure_evidence_refs": (whole_ref,),
+            "responsible_node_id": "leaf",
+        })
+        whole_graph = queue.graphs.load("whole")
+        whole_node = next(item for item in whole_graph.nodes if item.node_id == "leaf")
+        with closing(self.store.connect()) as db:
+            with self.assertRaisesRegex(L3FlowbackRejected, "whole-task content"):
+                read_l2_failure(
+                    db, self.store, whole_graph, whole_node,
+                    rounds.get(whole_failed["round_work_item_id"]), whole_ref,
+                )
+
+        queue.create_graph("unreadable", solo_graph())
+        unreadable_work = self._claim(
+            l3, "leaf", task_id="unreadable", invocation="inv-unreadable",
+        )
+        unreadable_failed = l3.submit_implementation(unreadable_work["work_item_id"], {
+            "writes": ("region:leaf",), "patch_refs": ("patch:unreadable",),
+            "local_checks": {"independent": "local:unreadable"}, "local_passed": False,
+            "failure_class": "behavior", "failure_evidence_refs": ("missing:evidence",),
+            "responsible_node_id": "leaf",
+        })
+        unreadable_graph = queue.graphs.load("unreadable")
+        unreadable_node = next(
+            item for item in unreadable_graph.nodes if item.node_id == "leaf"
+        )
+        with closing(self.store.connect()) as db:
+            with self.assertRaisesRegex(L3FlowbackRejected, "unreadable RD-06 failure evidence"):
+                read_l2_failure(
+                    db, self.store, unreadable_graph, unreadable_node,
+                    rounds.get(unreadable_failed["round_work_item_id"]), "missing:evidence",
+                )
+
+        with TemporaryDirectory() as other_directory:
+            other_store = Store(other_directory)
+            standalone = NodeGraph("standalone", (leaf("leaf", None),))
+            with closing(other_store.connect()) as db:
+                with self.assertRaisesRegex(L3FlowbackRejected, "missing RD-06 failure source"):
+                    read_l2_failure(
+                        db, other_store, standalone, standalone.nodes[0],
+                        {"graph_revision": 1, "node_version": 1}, "any-ref",
+                    )
+
+    def test_composition_conflict_classes_and_scope_wiring(self):
+        queue, rounds, l3 = self._accepted_pipeline()
+        a_artifact = {
+            "node_id": "a", "port": "value", "artifact_ref": "artifact:a:value",
+            "port_version": 1, "graph_revision": 1,
+        }
+        b_artifact = {
+            "node_id": "b", "port": "value", "artifact_ref": "artifact:b:value",
+            "port_version": 1, "graph_revision": 1,
+        }
+        with self.assertRaises(CompositionConflict) as unknown_node:
+            l3.create_composition_order(
+                task_id="task", invocation_id="conf-unknown-node",
+                artifacts=({"node_id": "ghost", "port": "value", "artifact_ref": "x"},),
+            )
+        self.assertEqual(unknown_node.exception.conflict_type, "unknown_node")
+        self.assertEqual(unknown_node.exception.responsible_node_id, "ghost")
+
+        with self.assertRaises(CompositionConflict) as unknown_port:
+            l3.create_composition_order(
+                task_id="task", invocation_id="conf-unknown-port",
+                artifacts=({"node_id": "a", "port": "other", "artifact_ref": "x"},),
+            )
+        self.assertEqual(unknown_port.exception.conflict_type, "unknown_port")
+        self.assertEqual(unknown_port.exception.responsible_node_id, "a")
+
+        with self.assertRaises(CompositionConflict) as duplicate:
+            l3.create_composition_order(
+                task_id="task", invocation_id="conf-duplicate",
+                artifacts=(
+                    a_artifact,
+                    {**a_artifact, "artifact_ref": "artifact:a:other"},
+                ),
+            )
+        self.assertEqual(duplicate.exception.conflict_type, "port_version")
+        self.assertIn("conflicting artifacts", duplicate.exception.detail["reason"])
+
+        with self.assertRaises(CompositionConflict) as unknown_responsible:
+            l3.create_composition_order(
+                task_id="task", invocation_id="conf-global-node",
+                artifacts=(a_artifact, b_artifact),
+                global_verification={
+                    "passed": True, "check_refs": ("g",),
+                    "responsible_node_id": "ghost",
+                },
+            )
+        self.assertEqual(unknown_responsible.exception.conflict_type, "unknown_node")
+        self.assertEqual(unknown_responsible.exception.responsible_node_id, "ghost")
+
+        with self.assertRaises(CompositionConflict) as outside_write:
+            l3.create_composition_order(
+                task_id="task", invocation_id="conf-output-write",
+                artifacts=({**a_artifact, "writes": ["region:outside"]}, b_artifact),
+            )
+        self.assertEqual(outside_write.exception.conflict_type, "scope_overlap")
+        self.assertEqual(outside_write.exception.responsible_node_id, "a")
+        self.assertEqual(outside_write.exception.detail["outside_writes"], ["region:outside"])
+
+        queue.create_graph("noout", solo_graph())
+        noout_work = self._claim(l3, "leaf", task_id="noout", invocation="inv-noout")
+        self._pass(l3, noout_work, artifact="artifact:leaf:value")
+        with self.assertRaises(CompositionConflict) as missing_output:
+            l3.create_composition_order(
+                task_id="noout", invocation_id="conf-noout", artifacts=(),
+            )
+        self.assertEqual(missing_output.exception.conflict_type, "missing_input_artifact")
+        self.assertEqual(missing_output.exception.responsible_node_id, "leaf")
+        self.assertEqual(missing_output.exception.detail["producer_id"], "leaf")
+        self.assertEqual(missing_output.exception.detail["output_port"], "value")
+
+        def scope_graph(*, wired):
+            x = leaf(
+                "x", "root", reads=("source",), writes=("region:shared",),
+                outputs=(VALUE,),
+            )
+            y = leaf(
+                "y", "root", reads=("source", "region:shared"),
+                writes=("region:y",), outputs=(VALUE,),
+                inputs=(INCOMING,) if wired else (),
+                dependencies=(Dependency("x", "value", "incoming"),) if wired else (),
+            )
+            root = composite(
+                "root", ("x", "y"), reads=("source", "region:shared"),
+                writes=("region:shared", "region:y"),
+            )
+            return (root, x, y)
+
+        for task_name, wired in (("unwired", False), ("wired", True)):
+            queue.create_graph(task_name, scope_graph(wired=wired))
+            x_work = self._claim(
+                l3, "x", task_id=task_name, invocation=f"{task_name}-x",
+                writes=("region:shared",),
+            )
+            self._pass(
+                l3, x_work, writes=("region:shared",),
+                artifact="artifact:x:value",
+            )
+            if wired:
+                queue.record_evidence(task_name, self._evidence(
+                    "x", outputs=(("value", "artifact:x:value"),), task_id=task_name,
+                ))
+            y_work = self._claim(
+                l3, "y", task_id=task_name, invocation=f"{task_name}-y",
+                reads=("source", "region:shared"), writes=("region:y",),
+            )
+            self._pass(l3, y_work, writes=("region:y",), artifact="artifact:y:value")
+            artifacts = (
+                {"node_id": "x", "port": "value", "artifact_ref": "artifact:x:value",
+                 "port_version": 1, "graph_revision": 1},
+                {"node_id": "y", "port": "value", "artifact_ref": "artifact:y:value",
+                 "port_version": 1, "graph_revision": 1},
+            )
+            if wired:
+                order = l3.create_composition_order(
+                    task_id=task_name, invocation_id=f"{task_name}-order",
+                    artifacts=artifacts,
+                )
+                self.assertEqual(order["status"], "UNKNOWN")
+                self.assertEqual(order["bindings"], [{
+                    "producer_id": "x", "output_port": "value",
+                    "input_port": "incoming", "consumer_id": "y",
+                    "artifact_ref": "artifact:x:value",
+                    "port_version": 1, "graph_revision": 1,
+                }])
+                self.assertEqual(
+                    order["node_inputs"], {"y": {"incoming": "artifact:x:value"}},
+                )
+                self.assertIn("region:shared", order["scopes"]["y"]["reads"])
+            else:
+                with self.assertRaises(CompositionConflict) as unwired:
+                    l3.create_composition_order(
+                        task_id=task_name, invocation_id=f"{task_name}-order",
+                        artifacts=artifacts,
+                    )
+                self.assertEqual(unwired.exception.conflict_type, "scope_overlap")
+                self.assertEqual(unwired.exception.responsible_node_id, "x")
+                self.assertEqual(unwired.exception.responsible_nodes, ("x", "y"))
+                self.assertEqual(unwired.exception.detail["writer_id"], "x")
+                self.assertEqual(unwired.exception.detail["reader_id"], "y")
+                self.assertEqual(unwired.exception.detail["resource"], ["region:shared"])
+
+    def test_storage_constraints_keep_training_and_production_closed(self):
+        queue, rounds, l3 = self._accepted_pipeline()
+        queue.record_evidence(
+            "task", self._evidence("b", outputs=(("value", "artifact:b:value"),)),
+        )
+        queue.record_evidence(
+            "task", self._evidence("root", checks=("independent", "compose")),
+        )
+        failed_order = l3.create_composition_order(
+            task_id="task", invocation_id="comp-fail",
+            artifacts=self._artifacts_a_b(),
+            original_obligations=("Complete all",),
+            global_verification={
+                "passed": False, "check_refs": ("global:fail",),
+                "responsible_node_id": "b",
+            },
+        )
+        self.assertEqual(failed_order["status"], "FAIL")
+        self.assertIsNotNone(failed_order["flowback_id"])
+        self.assertFalse(failed_order["training_eligible"])
+        self.assertFalse(failed_order["production_enabled"])
+        flowback = l3.get_flowback(failed_order["flowback_id"])
+        self.assertFalse(flowback["training_eligible"])
+        self.assertFalse(flowback["production_enabled"])
+
+        with closing(self.store.connect()) as db:
+            work_row = db.execute(
+                f"SELECT {', '.join(WORK_COLUMNS)} FROM l3_comp_work "
+                "WHERE task_id='task' AND status='DONE' LIMIT 1"
+            ).fetchone()
+            self.assertIsNotNone(work_row)
+            work_base = dict(zip(WORK_COLUMNS, work_row))
+            flow_row = db.execute(
+                f"SELECT {', '.join(FLOW_COLUMNS)} FROM l3_comp_flows "
+                "WHERE task_id='task' AND work_item_id IS NULL LIMIT 1"
+            ).fetchone()
+            self.assertIsNotNone(flow_row)
+            flow_base = dict(zip(FLOW_COLUMNS, flow_row))
+            order_row = db.execute(
+                f"SELECT {', '.join(ORDER_COLUMNS)} FROM l3_comp_orders "
+                "WHERE task_id='task' LIMIT 1"
+            ).fetchone()
+            self.assertIsNotNone(order_row)
+            order_base = dict(zip(ORDER_COLUMNS, order_row))
+            cases = (
+                ("l3_comp_work", WORK_COLUMNS, work_base,
+                 {"work_item_id": "clone-work-training",
+                  "invocation_id": "clone-work-training-inv"},
+                 "training_eligible"),
+                ("l3_comp_work", WORK_COLUMNS, work_base,
+                 {"work_item_id": "clone-work-production",
+                  "invocation_id": "clone-work-production-inv"},
+                 "production_enabled"),
+                ("l3_comp_flows", FLOW_COLUMNS, flow_base,
+                 {"flowback_id": "clone-flow-training"}, "training_eligible"),
+                ("l3_comp_flows", FLOW_COLUMNS, flow_base,
+                 {"flowback_id": "clone-flow-production"}, "production_enabled"),
+                ("l3_comp_orders", ORDER_COLUMNS, order_base,
+                 {"order_id": "clone-order-training",
+                  "invocation_id": "clone-order-training-inv"},
+                 "training_eligible"),
+                ("l3_comp_orders", ORDER_COLUMNS, order_base,
+                 {"order_id": "clone-order-production",
+                  "invocation_id": "clone-order-production-inv"},
+                 "production_enabled"),
+            )
+            for table, columns, base, identity, flag in cases:
+                with self.subTest(table=table, flag=flag):
+                    values = {**base, **identity, flag: 1}
+                    sql = (
+                        f"INSERT INTO {table} ({', '.join(columns)}) "
+                        f"VALUES ({', '.join('?' for _ in columns)})"
+                    )
+                    with self.assertRaises(sqlite3.IntegrityError):
+                        db.execute(sql, tuple(values[column] for column in columns))
+                    db.rollback()
 
 
 if __name__ == "__main__":

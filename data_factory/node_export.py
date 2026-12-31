@@ -1,7 +1,7 @@
 """RD-10 per-node isolated training view export from RD-09 read-only stores.
 
-This module only reads RD-09 run Stores (index.sqlite + content-addressed
-artifacts under ``artifacts/``) and writes an isolated offline export.  It
+The RD-10 training view reads RD-09 Stores (index.sqlite + content-addressed
+artifacts under ``artifacts/``). The role/1 view writes isolated diagnostics.  It
 never uses ``Store`` on a source run (that can create tables), performs no
 teacher calls, never reads credentials, and keeps every row at
 ``training_eligible=False`` / ``production_enabled=False`` with formal export
@@ -17,6 +17,7 @@ The export layers are:
 from __future__ import annotations
 
 import argparse
+from contextlib import closing
 import hashlib
 import re
 import sqlite3
@@ -24,6 +25,7 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
 from .common.schema import ROOT, canonical, digest, parse
+from .l3_composition import contains_private_failure_value, public_failure_observation
 
 SCHEMA_VERSION = "rd10-node-view-0.1"
 EXPORT_SCHEMA_VERSION = "rd10-node-export-0.1"
@@ -1393,6 +1395,191 @@ def consume_rows(rows: Sequence[Mapping[str, Any]]) -> dict:
         "excluded_count": len(excluded),
         "excluded_reason_counts": excluded_counts,
     }
+
+
+def export_recursive_diagnostics(
+    store_root: Path | str, destination: Path | str, *, run_id: str, task_id: str,
+    forbidden_tokens: Mapping[str, Iterable[str]] | None = None,
+) -> dict:
+    """Export one offline role/1 dispatch trace as quarantined audit rows."""
+    root = Path(store_root).resolve()
+    with closing(_connect_readonly(root)) as db:
+        db.execute("BEGIN")
+        found = db.execute(
+            "SELECT status FROM recursive_tasks WHERE run_id=? AND task_id=?", (run_id, task_id),
+        ).fetchone()
+        if found is None:
+            raise ValueError("unknown recursive diagnostic task")
+        events = db.execute(
+            "SELECT id,node_id,event,payload FROM recursive_events "
+            "WHERE run_id=? AND task_id=? ORDER BY id", (run_id, task_id),
+        ).fetchall()
+
+        rounds = {
+            item["invocation_id"].removeprefix("l3-round:"): item
+            for item in db.execute(
+                "SELECT * FROM node_round_items WHERE run_id=? AND task_id=?", (run_id, task_id),
+            )
+        }
+
+    invoked = {}
+    returned = {}
+    decisions = {}
+    checks = {}
+    interrupted = set()
+    dispatch = None
+    dispatch_calls = {}
+    for event in events:
+        payload = parse(event["payload"])
+        kind = event["event"]
+        if kind == "DISPATCH":
+            dispatch = event["id"]
+        elif kind == "SETTLED" and payload["outcome"] == "INTERRUPTED":
+            interrupted.update(dispatch_calls.get(payload["dispatch"], ()))
+        elif kind == "INVOKED":
+            invoked[event["id"]] = (event["node_id"], payload)
+            dispatch_calls.setdefault(dispatch, []).append(event["id"])
+        elif kind == "RETURNED":
+            if payload["invoked"] in returned:
+                raise ValueError("duplicate role/1 return")
+            returned[payload["invoked"]] = payload
+        elif kind == "DECISION":
+            if payload["invocation_id"] in decisions:
+                raise ValueError("duplicate role/1 decision")
+            decisions[payload["invocation_id"]] = payload
+        elif kind in ("LOCAL_CHECKED", "IMPLEMENTATION_CHECKED", "TOOL_LOOKUP",
+                      "INTERACTION_RECORDED", "DIRECT", "GRAPH_REVISED", "DOWNSTREAM_L2"):
+            if payload.get("invocation_id"):
+                checks.setdefault(payload["invocation_id"], {})[kind] = payload
+    if not returned.keys() <= invoked.keys():
+        raise ValueError("role/1 return has no invocation")
+
+    group = group_id_for(task_id)
+    rows = []
+    matched = set()
+    excluded = []
+    attempts = {}
+    task_status = found["status"]
+    for seq, (node_id, call) in invoked.items():
+        layer = call["role"]
+        invocation = "recursive:" + digest([run_id, task_id, seq])
+        request = _read_artifact(root, call["request_ref"])
+        result = returned.get(seq)
+        decision = decisions.get(invocation)
+        raw = _read_artifact(root, result["raw_ref"]) if result else None
+        identity = {"invocation_id": invocation, "task_id": task_id, "node_id": node_id, "role": layer,
+                    **{key: call[key] for key in ("work_item_id", "node_version", "graph_revision")}}
+        if raw is not None and (
+            any(raw[key] != value for key, value in identity.items())
+            or canonical(raw["request"]) != canonical(request)
+        ):
+            raise ValueError("role/1 stored request or identity mismatch")
+        if decision is not None:
+            if result is None or decision["raw_ref"] != result["raw_ref"]:
+                raise ValueError("role/1 decision has no matching return")
+            _read_artifact(root, decision["adapted_ref"])
+            matched.add(invocation)
+        count_key = (node_id, layer)
+        attempts[count_key] = attempts.get(count_key, 0) + 1
+        round_item = rounds.get(invocation)
+        if (seq in interrupted or raw is None or decision is None
+                or (layer in ("L2", "L3") and round_item is None)):
+            reason = ("interrupted_dispatch" if seq in interrupted else
+                      "missing_return" if raw is None else
+                      "missing_decision" if decision is None else "missing_role_round")
+            excluded.append({**identity, "request_ref": call["request_ref"], "reason": reason})
+            continue
+
+        feedback = request.get("feedback")
+        if isinstance(feedback, dict) and "independent_failure" in feedback:
+            failure = feedback["independent_failure"]
+            raw_facts = failure.get("facts")
+            if contains_private_failure_value(raw["response"], raw_facts):
+                excluded.append({**identity, "request_ref": call["request_ref"],
+                                 "reason": "private_failure_evidence_in_response"})
+                continue
+            failure["facts"] = public_failure_observation(raw_facts)
+            if _HEX_REF.fullmatch(feedback.get("ref", "")):
+                feedback["ref"] = "l3-feedback:" + digest(failure["flowback_id"])
+
+        recorded = checks.get(invocation, {})
+        local = recorded.get("LOCAL_CHECKED", recorded.get("IMPLEMENTATION_CHECKED", {}))
+        status = local.get("status", "UNKNOWN")
+        validators = _json_list(round_item["validator_refs"]) if round_item else []
+        if local.get("semantic_ref"):
+            validators.append(local["semantic_ref"])
+        direct_evidence = recorded.get("DIRECT", {}).get("evidence_ref")
+        if direct_evidence:
+            _read_artifact(root, direct_evidence)
+            validators.append(direct_evidence)
+        if layer == "L1" and not validators:
+            excluded.append({**identity, "request_ref": call["request_ref"],
+                             "reason": "missing_decomposition_receipt"})
+            continue
+        if layer == "L0":
+            sources = recorded.get("TOOL_LOOKUP", {}).get("sources", [])
+            sources += recorded.get("DOWNSTREAM_L2", {}).get("source_refs", [])
+            validators.extend(sources)
+            if sources:
+                status = "PASS"
+        if layer == "L1" and "GRAPH_REVISED" in recorded:
+            status = "PASS"
+        round_no = round_item["round"] if round_item else attempts[count_key]
+        attempt = round_item["attempt"] if round_item else attempts[count_key]
+        receipt = _read_artifact(root, local["receipt_ref"]) if "receipt_ref" in local else {}
+        output_refs = [decision["adapted_ref"]]
+        if round_item:
+            output_refs.extend(_json_list(round_item["output_refs"]))
+        result_ref = recorded.get("INTERACTION_RECORDED", {}).get("result_ref")
+        if result_ref:
+            _read_artifact(root, result_ref)
+            output_refs.append(result_ref)
+        row = _finalize_row({
+            **identity, "schema_version": SCHEMA_VERSION,
+            "export_id": export_id_for(run_id=run_id, layer=layer, root_task_id=task_id, node_id=node_id,
+                                       invocation_key=invocation, round_no=round_no, attempt_no=attempt),
+            "run_id": run_id, "source_store": _store_label(root), "root_task_id": task_id,
+            "layer": layer, "row_kind": "diagnostic_gap" if decision["action"] == "ask" else
+            {"L0": "interaction_recovery", "L1": "decomposition_decision",
+             "L2": "local_decision", "L3": "local_implementation"}[layer],
+            "group_id": group, "group_split": split_for_group(group),
+            "call_id": str(seq), "round": round_no, "attempt": attempt,
+            "request_ref": call["request_ref"], "response_ref": result["raw_ref"],
+            "raw_ref": result["raw_ref"], "adapted_ref": decision["adapted_ref"],
+            "feedback_ref": feedback.get("ref") if isinstance(feedback, dict) else
+            round_item["feedback_ref"] if round_item else None,
+            "input_refs": [call["request_ref"], *(_json_list(round_item["input_refs"]) if round_item else [])],
+            "output_refs": output_refs,
+            "validator_refs": validators,
+            "input": request, "output": raw["response"],
+            "validator": {"verdict": status},
+            "provenance": {"adapter": raw["schema"], "candidate_id": raw["candidate_id"],
+                           "decision": decision["action"], "source_kind": "offline_scripted",
+                           "round_work_item_id": round_item["work_item_id"] if round_item else None},
+            "outcome": {"quarantine_reasons": ["offline_scripted_teacher"],
+                        "task_outcome": {"VERIFIED": "PASS", "FAIL": "FAIL"}.get(task_status, "UNKNOWN"),
+                        "business_status": status, "node_closed": receipt.get("node_closed")},
+            **BOUNDARY,
+        })
+        errors = validate_node_row(row)
+        if errors:
+            excluded.append({**identity, "request_ref": call["request_ref"],
+                             "reason": "consumer_validation", "errors": errors})
+        else:
+            rows.append(row)
+    if decisions.keys() != matched:
+        raise ValueError("role/1 decision has no matching invocation")
+    leak = (leak_scan(rows, forbidden_tokens, skip_output_layers=())
+            if forbidden_tokens is not None else {"status": "NOT_RUN"})
+    if leak["status"] == "FAIL":
+        raise ValueError("recursive diagnostic export failed the leak scan")
+    rendered = "".join(canonical(row) + "\n" for row in rows)
+    with Path(destination).open("x", encoding="utf-8") as handle:
+        handle.write(rendered)
+    return {"calls": len(invoked), "returns": len(returned), "decisions": len(decisions),
+            "row_count": len(rows), "excluded_calls": excluded,
+            "sha256": hashlib.sha256(rendered.encode()).hexdigest(),
+            "leak_check": leak, **BOUNDARY}
 
 
 def export_node_views(store_roots: Sequence[Path | str], destination: Path | str,
