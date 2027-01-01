@@ -24,6 +24,7 @@ from data_factory.l3_composition import (
     L3EligibilityRejected,
     L3FlowbackRejected,
     L3InvocationConflict,
+    L3StaleComposition,
     contains_private_failure_value,
     public_failure_observation,
     read_l2_failure,
@@ -130,6 +131,10 @@ class L3CompositionTests(unittest.TestCase):
         self.directory = directory.name
         self.store = Store(self.directory)
 
+    def ref(self, label):
+        """Materialise a readable Store artifact for a fixture reference label."""
+        return self.store.artifact({"fixture_ref": label})
+
     def _stack(self, graph, *, task_id="task", max_claims=3, budget=None):
         queue = NodeQueue(self.store, run_id="run", max_claims=10)
         queue.create_graph(task_id, graph)
@@ -151,10 +156,10 @@ class L3CompositionTests(unittest.TestCase):
             worker="l3-worker", task_id=task_id, node_id=node_id,
             invocation_id=invocation or f"inv-{node_id}",
             behavior_ref=(behavior_ref if behavior_ref is not None
-                          else f"behavior:{node_id}"),
+                          else self.ref(f"behavior:{node_id}")),
             behavior_verified=behavior_verified,
             behavior_evidence_refs=(evidence_refs if evidence_refs is not None
-                                    else (f"ver:behavior:{node_id}",)),
+                                    else (self.ref(f"ver:behavior:{node_id}"),)),
             authorization=L3Authorization(
                 f"auth:{task_id}:{node_id}", reads=reads, writes=auth_writes,
             ),
@@ -165,9 +170,9 @@ class L3CompositionTests(unittest.TestCase):
         node_id = work["node_id"]
         return l3.submit_implementation(work["work_item_id"], {
             "writes": writes or (f"region:{node_id}",),
-            "patch_refs": (patch or f"patch:{node_id}:1",),
-            "artifact_refs": (artifact or f"artifact:{node_id}:1",),
-            "local_checks": checks or {"independent": f"local:pass:{node_id}"},
+            "patch_refs": (patch or self.ref(f"patch:{node_id}:1"),),
+            "artifact_refs": (artifact or self.ref(f"artifact:{node_id}:1"),),
+            "local_checks": checks or {"independent": self.ref(f"local:pass:{node_id}")},
             "local_passed": True,
             "tokens_used": tokens,
         })
@@ -177,11 +182,11 @@ class L3CompositionTests(unittest.TestCase):
         node_id = work["node_id"]
         payload = {
             "writes": (f"region:{node_id}",),
-            "patch_refs": (f"patch:{node_id}:failed",),
-            "local_checks": {"independent": f"local:fail:{node_id}"},
+            "patch_refs": (self.ref(f"patch:{node_id}:failed"),),
+            "local_checks": {"independent": self.ref(f"local:fail:{node_id}")},
             "local_passed": False,
             "failure_class": failure_class,
-            "failure_evidence_refs": evidence or (f"validator:fail:{node_id}",),
+            "failure_evidence_refs": evidence or (self.ref(f"validator:fail:{node_id}"),),
             "responsible_node_id": responsible or node_id,
         }
         payload.update(extra)
@@ -199,9 +204,9 @@ class L3CompositionTests(unittest.TestCase):
 
     def _artifacts_a_b(self, *, graph_revision=1, port_version=1):
         return (
-            {"node_id": "a", "port": "value", "artifact_ref": "artifact:a:value",
+            {"node_id": "a", "port": "value", "artifact_ref": self.ref("artifact:a:value"),
              "port_version": port_version, "graph_revision": graph_revision},
-            {"node_id": "b", "port": "value", "artifact_ref": "artifact:b:value",
+            {"node_id": "b", "port": "value", "artifact_ref": self.ref("artifact:b:value"),
              "port_version": port_version, "graph_revision": graph_revision},
         )
 
@@ -221,7 +226,7 @@ class L3CompositionTests(unittest.TestCase):
 
         work = self._claim(l3, "a", invocation="inv-a-1")
         self.assertEqual(work["status"], "CLAIMED")
-        self.assertEqual(work["behavior_ref"], "behavior:a")
+        self.assertEqual(work["behavior_ref"], self.ref("behavior:a"))
         self.assertTrue(work["behavior_verified"])
         self.assertEqual(work["authority_ref"], "auth:task:a")
         self.assertEqual(work["authorized_reads"], ("source",))
@@ -238,8 +243,8 @@ class L3CompositionTests(unittest.TestCase):
         with self.assertRaisesRegex(L3AuthorizationRejected, "writes exceed node region"):
             l3.submit_implementation(work["work_item_id"], {
                 "writes": ("region:outside",),
-                "patch_refs": ("patch:a",),
-                "local_checks": {"independent": "local:a"},
+                "patch_refs": (self.ref("patch:a"),),
+                "local_checks": {"independent": self.ref("local:a")},
                 "local_passed": True,
             })
         self.assertEqual(l3.get_work(work["work_item_id"])["status"], "CLAIMED")
@@ -254,8 +259,8 @@ class L3CompositionTests(unittest.TestCase):
         )
         for extra in contract_payloads:
             payload = {
-                "writes": ("region:a",), "patch_refs": ("patch:a",),
-                "local_checks": {"independent": "local:a"}, "local_passed": True,
+                "writes": ("region:a",), "patch_refs": (self.ref("patch:a"),),
+                "local_checks": {"independent": self.ref("local:a")}, "local_passed": True,
                 **extra,
             }
             with self.subTest(extra=extra), self.assertRaisesRegex(
@@ -264,8 +269,8 @@ class L3CompositionTests(unittest.TestCase):
                 l3.submit_implementation(work["work_item_id"], payload)
         with self.assertRaisesRegex(CompositionRewriteRejected, "whole-task rewrite"):
             l3.submit_implementation(work["work_item_id"], {
-                "writes": ("region:a",), "patch_refs": ("patch:a",),
-                "local_checks": {"independent": "local:a"}, "local_passed": True,
+                "writes": ("region:a",), "patch_refs": (self.ref("patch:a"),),
+                "local_checks": {"independent": self.ref("local:a")}, "local_passed": True,
                 "whole_task_rewrite": True,
             })
         self.assertEqual(l3.get_work(work["work_item_id"])["status"], "CLAIMED")
@@ -276,8 +281,8 @@ class L3CompositionTests(unittest.TestCase):
         queue.revise_graph("task", revised, expected_revision=1)
         with self.assertRaisesRegex(L3EligibilityRejected, "contract changed since claim"):
             l3.submit_implementation(work["work_item_id"], {
-                "writes": ("region:a",), "patch_refs": ("patch:a",),
-                "local_checks": {"independent": "local:a"}, "local_passed": True,
+                "writes": ("region:a",), "patch_refs": (self.ref("patch:a"),),
+                "local_checks": {"independent": self.ref("local:a")}, "local_passed": True,
             })
         self.assertEqual(l3.get_work(work["work_item_id"])["status"], "CLAIMED")
         self.assertEqual(rounds.rounds("task"), [])
@@ -289,9 +294,9 @@ class L3CompositionTests(unittest.TestCase):
         queue, rounds, l3 = self._stack(solo_graph())
         claim_args = dict(
             worker="l3-worker", task_id="task", node_id="leaf",
-            invocation_id="inv-leaf-1", behavior_ref="behavior:leaf",
+            invocation_id="inv-leaf-1", behavior_ref=self.ref("behavior:leaf"),
             behavior_verified=True,
-            behavior_evidence_refs=("ver:behavior:leaf",),
+            behavior_evidence_refs=(self.ref("ver:behavior:leaf"),),
             authorization=L3Authorization(
                 "auth:task:leaf", reads=("source",), writes=("region:leaf",),
             ),
@@ -304,15 +309,15 @@ class L3CompositionTests(unittest.TestCase):
 
         implementation = {
             "writes": ("region:leaf",),
-            "patch_refs": ("patch:leaf:1",),
-            "artifact_refs": ("artifact:leaf:value",),
-            "local_checks": {"independent": "local:check:leaf"},
+            "patch_refs": (self.ref("patch:leaf:1"),),
+            "artifact_refs": (self.ref("artifact:leaf:value"),),
+            "local_checks": {"independent": self.ref("local:check:leaf")},
             "local_passed": True,
             "tokens_used": 12,
         }
         with self.assertRaisesRegex(L3CompositionError, "every verification condition"):
             l3.submit_implementation(work["work_item_id"], {
-                **implementation, "local_checks": {"other": "local:other"},
+                **implementation, "local_checks": {"other": self.ref("local:other")},
             })
         self.assertEqual(l3.get_work(work["work_item_id"])["status"], "CLAIMED")
         self.assertEqual(rounds.rounds("task", "leaf"), [])
@@ -322,9 +327,9 @@ class L3CompositionTests(unittest.TestCase):
         self.assertEqual(done["local_verification"], "PASS")
         self.assertFalse(done["business_pass"])
         self.assertEqual(done["writes"], ("region:leaf",))
-        self.assertEqual(done["patch_refs"], ("patch:leaf:1",))
-        self.assertEqual(done["artifact_refs"], ("artifact:leaf:value",))
-        self.assertEqual(done["local_checks"], {"independent": "local:check:leaf"})
+        self.assertEqual(done["patch_refs"], (self.ref("patch:leaf:1"),))
+        self.assertEqual(done["artifact_refs"], (self.ref("artifact:leaf:value"),))
+        self.assertEqual(done["local_checks"], {"independent": self.ref("local:check:leaf")})
         self.assertEqual(done["graph_revision"], 1)
         self.assertEqual(done["node_version"], 1)
         self.assertIsNone(queue.graphs.load("task").evidence_for("leaf"))
@@ -343,12 +348,13 @@ class L3CompositionTests(unittest.TestCase):
         self.assertEqual(l3_round["node_id"], "leaf")
         self.assertEqual(l3_round["graph_revision"], 1)
         self.assertEqual(l3_round["node_version"], 1)
-        self.assertIn("behavior:leaf", l3_round["input_refs"])
-        self.assertIn("ver:behavior:leaf", l3_round["input_refs"])
-        self.assertEqual(
-            l3_round["output_refs"], ("artifact:leaf:value", "patch:leaf:1"),
+        self.assertIn(self.ref("behavior:leaf"), l3_round["input_refs"])
+        self.assertIn(self.ref("ver:behavior:leaf"), l3_round["input_refs"])
+        self.assertCountEqual(
+            l3_round["output_refs"],
+            (self.ref("artifact:leaf:value"), self.ref("patch:leaf:1")),
         )
-        self.assertEqual(l3_round["validator_refs"], ("local:check:leaf",))
+        self.assertEqual(l3_round["validator_refs"], (self.ref("local:check:leaf"),))
         self.assertEqual(l3_round["tokens_used"], 12)
         self.assertEqual(l3_round["work_item_id"], done["round_work_item_id"])
         self.assertTrue(any(
@@ -362,7 +368,7 @@ class L3CompositionTests(unittest.TestCase):
         self.assertEqual(rounds.budget("task")["used_invocations"], 1)
         with self.assertRaisesRegex(L3InvocationConflict, "already finalized"):
             l3.submit_implementation(work["work_item_id"], {
-                **implementation, "artifact_refs": ("artifact:leaf:conflict",),
+                **implementation, "artifact_refs": (self.ref("artifact:leaf:conflict"),),
             })
         self.assertEqual(l3.get_work(work["work_item_id"]), done)
         self.assertEqual(len(rounds.rounds("task", "leaf")), 1)
@@ -375,11 +381,11 @@ class L3CompositionTests(unittest.TestCase):
         }
         base = {
             "writes": ("region:c",),
-            "patch_refs": ("patch:c:failed",),
-            "local_checks": {"independent": "local:fail:c"},
+            "patch_refs": (self.ref("patch:c:failed"),),
+            "local_checks": {"independent": self.ref("local:fail:c")},
             "local_passed": False,
             "failure_class": "context",
-            "failure_evidence_refs": ("validator:fail:c",),
+            "failure_evidence_refs": (self.ref("validator:fail:c"),),
             "responsible_node_id": "c",
         }
         work_id = claims["c"]["work_item_id"]
@@ -404,7 +410,7 @@ class L3CompositionTests(unittest.TestCase):
         for node_id, failure_class, responsible, target_role in cases:
             failed = self._fail(
                 l3, claims[node_id], failure_class=failure_class,
-                evidence=(f"validator:fail:{node_id}",), responsible=responsible,
+                evidence=(self.ref(f"validator:fail:{node_id}"),), responsible=responsible,
             )
             failed_works[node_id] = failed
             self.assertEqual(failed["status"], "FAILED")
@@ -418,7 +424,7 @@ class L3CompositionTests(unittest.TestCase):
             self.assertEqual(flow["target_role"], FAILURE_TARGETS[failure_class])
             self.assertEqual(flow["node_id"], node_id)
             self.assertEqual(flow["responsible_node_id"], responsible)
-            self.assertEqual(flow["evidence_refs"], (f"validator:fail:{node_id}",))
+            self.assertEqual(flow["evidence_refs"], (self.ref(f"validator:fail:{node_id}"),))
             self.assertEqual(flow["work_item_id"], failed["work_item_id"])
             self.assertEqual(flow["status"], "OPEN")
             self.assertFalse(flow["training_eligible"])
@@ -426,7 +432,7 @@ class L3CompositionTests(unittest.TestCase):
             node_rounds = rounds.rounds("task", node_id)
             self.assertEqual(len(node_rounds), 1)
             self.assertEqual(node_rounds[0]["role"], "L3")
-            self.assertIn(f"validator:fail:{node_id}", node_rounds[0]["validator_refs"])
+            self.assertIn(self.ref(f"validator:fail:{node_id}"), node_rounds[0]["validator_refs"])
         self.assertEqual(
             [flow["target_role"] for flow in l3.flowbacks("task")],
             ["L2", "L1", "L0"],
@@ -436,9 +442,9 @@ class L3CompositionTests(unittest.TestCase):
         follow_up = rounds.submit(
             task_id="task", node_id="b", role="L2", invocation_id="inv-b-l2",
             candidate_id="cand-b-l2",
-            input_refs=("behavior:b", evidence_ref),
+            input_refs=(self.ref("behavior:b"), evidence_ref),
             output_refs=("output:b:l2",),
-            validator_refs=("validator:b:l2:pass",),
+            validator_refs=(self.ref("validator:b:l2:pass"),),
             feedback_ref=evidence_ref, change_kind="feedback",
             change_ref=evidence_ref, state_ref="state:b:l2",
         )
@@ -449,10 +455,10 @@ class L3CompositionTests(unittest.TestCase):
     def test_composition_wires_ports_dependencies_and_scopes_and_rejects_rewrite(self):
         queue, rounds, l3 = self._stack(pipeline_graph())
         work_a = self._claim(l3, "a", invocation="inv-a")
-        done_a = self._pass(l3, work_a, artifact="artifact:a:value")
+        done_a = self._pass(l3, work_a, artifact=self.ref("artifact:a:value"))
         queue.record_evidence(
             "task",
-            self._evidence("a", outputs=(("value", "artifact:a:value"),)),
+            self._evidence("a", outputs=(("value", self.ref("artifact:a:value")),)),
         )
         work_b = self._claim(l3, "b", invocation="inv-b")
         with self.assertRaises(CompositionConflict) as early:
@@ -462,7 +468,7 @@ class L3CompositionTests(unittest.TestCase):
             )
         self.assertEqual(early.exception.conflict_type, "not_terminal")
         self.assertEqual(early.exception.responsible_node_id, "b")
-        done_b = self._pass(l3, work_b, artifact="artifact:b:value")
+        done_b = self._pass(l3, work_b, artifact=self.ref("artifact:b:value"))
         self.assertEqual(done_a["status"], "DONE")
         self.assertEqual(done_b["status"], "DONE")
 
@@ -470,7 +476,7 @@ class L3CompositionTests(unittest.TestCase):
             task_id="task", invocation_id="comp-1", graph_revision=1,
             artifacts=self._artifacts_a_b(),
             original_obligations=("Complete all",),
-            global_verification={"passed": True, "check_refs": ("global:check:1",)},
+            global_verification={"passed": True, "check_refs": (self.ref("global:check:1"),)},
         )
         self.assertEqual(order["kind"], "WIRING_COMPOSITION")
         self.assertTrue(order["deterministic"])
@@ -487,13 +493,13 @@ class L3CompositionTests(unittest.TestCase):
             "output_port": "value",
             "input_port": "incoming",
             "consumer_id": "b",
-            "artifact_ref": "artifact:a:value",
+            "artifact_ref": self.ref("artifact:a:value"),
             "port_version": 1,
             "graph_revision": 1,
         }])
-        self.assertEqual(order["node_inputs"], {"b": {"incoming": "artifact:a:value"}})
-        self.assertEqual(order["node_outputs"]["a"], {"value": "artifact:a:value"})
-        self.assertEqual(order["node_outputs"]["b"], {"value": "artifact:b:value"})
+        self.assertEqual(order["node_inputs"], {"b": {"incoming": self.ref("artifact:a:value")}})
+        self.assertEqual(order["node_outputs"]["a"], {"value": self.ref("artifact:a:value")})
+        self.assertEqual(order["node_outputs"]["b"], {"value": self.ref("artifact:b:value")})
         self.assertEqual(order["scopes"]["a"]["writes"], ["region:a"])
         self.assertEqual(order["scopes"]["b"]["writes"], ["region:b"])
         self.assertTrue(order["node_results"]["a"]["business_pass"])
@@ -512,7 +518,7 @@ class L3CompositionTests(unittest.TestCase):
             task_id="task", invocation_id="comp-1", graph_revision=1,
             artifacts=self._artifacts_a_b(),
             original_obligations=("Complete all",),
-            global_verification={"passed": True, "check_refs": ("global:check:1",)},
+            global_verification={"passed": True, "check_refs": (self.ref("global:check:1"),)},
         )
         self.assertEqual(same, order)
         with self.assertRaisesRegex(L3InvocationConflict, "different payload"):
@@ -520,7 +526,7 @@ class L3CompositionTests(unittest.TestCase):
                 task_id="task", invocation_id="comp-1", graph_revision=1,
                 artifacts=self._artifacts_a_b(),
                 global_verification={"passed": False,
-                                     "check_refs": ("global:check:1",)},
+                                     "check_refs": (self.ref("global:check:1"),)},
             )
         with self.assertRaisesRegex(CompositionRewriteRejected, "whole-task rewrite"):
             l3.create_composition_order(
@@ -533,22 +539,22 @@ class L3CompositionTests(unittest.TestCase):
     def _accepted_pipeline(self):
         queue, rounds, l3 = self._stack(pipeline_graph())
         work_a = self._claim(l3, "a", invocation="inv-a")
-        self._pass(l3, work_a, artifact="artifact:a:value")
+        self._pass(l3, work_a, artifact=self.ref("artifact:a:value"))
         queue.record_evidence(
-            "task", self._evidence("a", outputs=(("value", "artifact:a:value"),)),
+            "task", self._evidence("a", outputs=(("value", self.ref("artifact:a:value")),)),
         )
         work_b = self._claim(l3, "b", invocation="inv-b")
-        self._pass(l3, work_b, artifact="artifact:b:value")
+        self._pass(l3, work_b, artifact=self.ref("artifact:b:value"))
         return queue, rounds, l3
 
     def test_composition_conflicts_identify_responsible_nodes(self):
         queue, rounds, l3 = self._accepted_pipeline()
         a_artifact = {
-            "node_id": "a", "port": "value", "artifact_ref": "artifact:a:value",
+            "node_id": "a", "port": "value", "artifact_ref": self.ref("artifact:a:value"),
             "port_version": 1, "graph_revision": 1,
         }
         b_artifact = {
-            "node_id": "b", "port": "value", "artifact_ref": "artifact:b:value",
+            "node_id": "b", "port": "value", "artifact_ref": self.ref("artifact:b:value"),
             "port_version": 1, "graph_revision": 1,
         }
         with self.assertRaises(CompositionConflict) as missing:
@@ -602,18 +608,18 @@ class L3CompositionTests(unittest.TestCase):
             writes=("region:shared",),
         )
         self._pass(l3, work_x, writes=("region:shared",),
-                   artifact="artifact:x:value")
+                   artifact=self.ref("artifact:x:value"))
         self._pass(l3, work_y, writes=("region:shared",),
-                   artifact="artifact:y:value")
+                   artifact=self.ref("artifact:y:value"))
         with self.assertRaises(CompositionConflict) as overlap:
             l3.create_composition_order(
                 task_id="overlap", invocation_id="conf-scope",
                 artifacts=(
                     {"node_id": "x", "port": "value",
-                     "artifact_ref": "artifact:x:value",
+                     "artifact_ref": self.ref("artifact:x:value"),
                      "port_version": 1, "graph_revision": 1},
                     {"node_id": "y", "port": "value",
-                     "artifact_ref": "artifact:y:value",
+                     "artifact_ref": self.ref("artifact:y:value"),
                      "port_version": 1, "graph_revision": 1},
                 ),
             )
@@ -628,14 +634,14 @@ class L3CompositionTests(unittest.TestCase):
             VALUE, Port("other", "result"),
         ))))
         queue.record_evidence("task", self._evidence("leaf", outputs=(
-            ("value", "artifact:leaf:value"), ("other", "artifact:leaf:other"),
+            ("value", self.ref("artifact:leaf:value")), ("other", self.ref("artifact:leaf:other")),
         )))
         queue.record_evidence("task", self._evidence("root", checks=("independent", "compose")))
-        value = {"node_id": "leaf", "port": "value", "artifact_ref": "artifact:leaf:value"}
-        other = {"node_id": "leaf", "port": "other", "artifact_ref": "artifact:leaf:other"}
+        value = {"node_id": "leaf", "port": "value", "artifact_ref": self.ref("artifact:leaf:value")}
+        other = {"node_id": "leaf", "port": "other", "artifact_ref": self.ref("artifact:leaf:other")}
         inputs = {
             "task_id": "task", "graph_revision": 1,
-            "global_verification": {"passed": True, "check_refs": ("global:check",)},
+            "global_verification": {"passed": True, "check_refs": (self.ref("global:check"),)},
         }
         valid = l3.create_composition_order(
             **inputs, invocation_id="valid", artifacts=(value, other),
@@ -675,7 +681,7 @@ class L3CompositionTests(unittest.TestCase):
             task_id="task", invocation_id="comp-unclosed",
             artifacts=self._artifacts_a_b(),
             original_obligations=("Complete all",),
-            global_verification={"passed": True, "check_refs": ("global:check:1",)},
+            global_verification={"passed": True, "check_refs": (self.ref("global:check:1"),)},
         )
         self.assertFalse(unclosed["root_closed"])
         self.assertFalse(unclosed["root_business_pass"])
@@ -686,7 +692,7 @@ class L3CompositionTests(unittest.TestCase):
 
         works_before = l3.works("task")
         queue.record_evidence(
-            "task", self._evidence("b", outputs=(("value", "artifact:b:value"),)),
+            "task", self._evidence("b", outputs=(("value", self.ref("artifact:b:value")),)),
         )
         queue.record_evidence(
             "task", self._evidence("root", checks=("independent", "compose")),
@@ -695,7 +701,7 @@ class L3CompositionTests(unittest.TestCase):
             task_id="task", invocation_id="comp-closed",
             artifacts=self._artifacts_a_b(),
             original_obligations=("Complete all",),
-            global_verification={"passed": True, "check_refs": ("global:check:2",)},
+            global_verification={"passed": True, "check_refs": (self.ref("global:check:2"),)},
         )
         self.assertTrue(closed["root_closed"])
         self.assertTrue(closed["root_business_pass"])
@@ -728,7 +734,7 @@ class L3CompositionTests(unittest.TestCase):
             artifacts=self._artifacts_a_b(),
             original_obligations=("Complete all",),
             global_verification={
-                "passed": False, "check_refs": ("global:fail:1",),
+                "passed": False, "check_refs": (self.ref("global:fail:1"),),
                 "responsible_node_id": "b",
             },
         )
@@ -740,14 +746,14 @@ class L3CompositionTests(unittest.TestCase):
         self.assertEqual(global_flow["failure_class"], "behavior")
         self.assertEqual(global_flow["target_role"], "L2")
         self.assertEqual(global_flow["responsible_node_id"], "b")
-        self.assertEqual(global_flow["evidence_refs"], ("global:fail:1",))
+        self.assertEqual(global_flow["evidence_refs"], (self.ref("global:fail:1"),))
         self.assertEqual(global_flow["order_id"], global_fail["order_id"])
 
         missing_original = l3.create_composition_order(
             task_id="task", invocation_id="comp-missing-original",
             artifacts=self._artifacts_a_b(),
             original_obligations=("Missing requirement",),
-            global_verification={"passed": True, "check_refs": ("global:check:3",)},
+            global_verification={"passed": True, "check_refs": (self.ref("global:check:3"),)},
         )
         self.assertEqual(missing_original["status"], "FAIL")
         self.assertFalse(missing_original["root_business_pass"])
@@ -760,11 +766,11 @@ class L3CompositionTests(unittest.TestCase):
         queue.create_graph("or-task", or_graph())
         work_fast = self._claim(l3, "fast", task_id="or-task", invocation="inv-or-fast")
         work_slow = self._claim(l3, "slow", task_id="or-task", invocation="inv-or-slow")
-        self._pass(l3, work_fast, artifact="artifact:fast:value")
-        self._pass(l3, work_slow, artifact="artifact:slow:value")
+        self._pass(l3, work_fast, artifact=self.ref("artifact:fast:value"))
+        self._pass(l3, work_slow, artifact=self.ref("artifact:slow:value"))
         queue.record_evidence(
             "or-task",
-            self._evidence("fast", outputs=(("value", "artifact:fast:value"),),
+            self._evidence("fast", outputs=(("value", self.ref("artifact:fast:value")),),
                            task_id="or-task"),
         )
         queue.record_evidence(
@@ -776,14 +782,14 @@ class L3CompositionTests(unittest.TestCase):
             task_id="or-task", invocation_id="comp-or",
             artifacts=(
                 {"node_id": "fast", "port": "value",
-                 "artifact_ref": "artifact:fast:value",
+                 "artifact_ref": self.ref("artifact:fast:value"),
                  "port_version": 1, "graph_revision": 1},
                 {"node_id": "slow", "port": "value",
-                 "artifact_ref": "artifact:slow:value",
+                 "artifact_ref": self.ref("artifact:slow:value"),
                  "port_version": 1, "graph_revision": 1},
             ),
             original_obligations=("Pick one verified alternative",),
-            global_verification={"passed": True, "check_refs": ("global:or:1",)},
+            global_verification={"passed": True, "check_refs": (self.ref("global:or:1"),)},
         )
         self.assertTrue(order["root_closed"])
         self.assertEqual(order["status"], "PASS")
@@ -818,46 +824,46 @@ class L3CompositionTests(unittest.TestCase):
         queue, rounds, l3 = self._stack(pipeline_graph())
         work_a = self._claim(l3, "a", invocation="inv-a")
         impl_a = {
-            "writes": ("region:a",), "patch_refs": ("patch:a:1",),
-            "artifact_refs": ("artifact:a:value",),
-            "local_checks": {"independent": "local:pass:a"}, "local_passed": True,
+            "writes": ("region:a",), "patch_refs": (self.ref("patch:a:1"),),
+            "artifact_refs": (self.ref("artifact:a:value"),),
+            "local_checks": {"independent": self.ref("local:pass:a")}, "local_passed": True,
             "tokens_used": 11,
         }
         done_a = l3.submit_implementation(work_a["work_item_id"], impl_a)
         queue.record_evidence(
-            "task", self._evidence("a", outputs=(("value", "artifact:a:value"),)),
+            "task", self._evidence("a", outputs=(("value", self.ref("artifact:a:value")),)),
         )
         work_b = self._claim(l3, "b", invocation="inv-b")
         fail_impl_b = {
-            "writes": ("region:b",), "patch_refs": ("patch:b:failed",),
-            "local_checks": {"independent": "local:fail:b"}, "local_passed": False,
+            "writes": ("region:b",), "patch_refs": (self.ref("patch:b:failed"),),
+            "local_checks": {"independent": self.ref("local:fail:b")}, "local_passed": False,
             "failure_class": "behavior",
-            "failure_evidence_refs": ("validator:fail:b",),
+            "failure_evidence_refs": (self.ref("validator:fail:b"),),
             "responsible_node_id": "b", "tokens_used": 5,
         }
         failed_b = l3.submit_implementation(work_b["work_item_id"], fail_impl_b)
 
         queue.create_graph("ready", pipeline_graph())
         work_r1 = self._claim(l3, "a", task_id="ready", invocation="inv-ready-a")
-        self._pass(l3, work_r1, artifact="artifact:a:value")
+        self._pass(l3, work_r1, artifact=self.ref("artifact:a:value"))
         queue.record_evidence(
             "ready",
-            self._evidence("a", outputs=(("value", "artifact:a:value"),),
+            self._evidence("a", outputs=(("value", self.ref("artifact:a:value")),),
                            task_id="ready"),
         )
         work_r2 = self._claim(l3, "b", task_id="ready", invocation="inv-ready-b")
-        self._pass(l3, work_r2, artifact="artifact:b:value")
+        self._pass(l3, work_r2, artifact=self.ref("artifact:b:value"))
         artifacts_ready = (
-            {"node_id": "a", "port": "value", "artifact_ref": "artifact:a:value",
+            {"node_id": "a", "port": "value", "artifact_ref": self.ref("artifact:a:value"),
              "port_version": 1, "graph_revision": 1},
-            {"node_id": "b", "port": "value", "artifact_ref": "artifact:b:value",
+            {"node_id": "b", "port": "value", "artifact_ref": self.ref("artifact:b:value"),
              "port_version": 1, "graph_revision": 1},
         )
         order = l3.create_composition_order(
             task_id="ready", invocation_id="comp-ready", graph_revision=1,
             artifacts=artifacts_ready,
             original_obligations=("Complete all",),
-            global_verification={"passed": True, "check_refs": ("global:2",)},
+            global_verification={"passed": True, "check_refs": (self.ref("global:2"),)},
         )
 
         existing_tables = (
@@ -908,8 +914,8 @@ class L3CompositionTests(unittest.TestCase):
 
         same_claim = reopened.claim_implementation(
             worker="l3-worker", task_id="task", node_id="a", invocation_id="inv-a",
-            behavior_ref="behavior:a", behavior_verified=True,
-            behavior_evidence_refs=("ver:behavior:a",),
+            behavior_ref=self.ref("behavior:a"), behavior_verified=True,
+            behavior_evidence_refs=(self.ref("ver:behavior:a"),),
             authorization=L3Authorization(
                 "auth:task:a", reads=("source",), writes=("region:a",),
             ),
@@ -918,9 +924,9 @@ class L3CompositionTests(unittest.TestCase):
         with self.assertRaisesRegex(L3InvocationConflict, "different payload"):
             reopened.claim_implementation(
                 worker="other-worker", task_id="task", node_id="a",
-                invocation_id="inv-a", behavior_ref="behavior:a",
+                invocation_id="inv-a", behavior_ref=self.ref("behavior:a"),
                 behavior_verified=True,
-                behavior_evidence_refs=("ver:behavior:a",),
+                behavior_evidence_refs=(self.ref("ver:behavior:a"),),
                 authorization=L3Authorization(
                     "auth:task:a", reads=("source",), writes=("region:a",),
                 ),
@@ -938,13 +944,13 @@ class L3CompositionTests(unittest.TestCase):
         with self.assertRaisesRegex(L3InvocationConflict, "already finalized"):
             reopened.submit_implementation(
                 work_a["work_item_id"],
-                {**impl_a, "patch_refs": ("patch:a:conflict",)},
+                {**impl_a, "patch_refs": (self.ref("patch:a:conflict"),)},
             )
         replayed_order = reopened.create_composition_order(
             task_id="ready", invocation_id="comp-ready", graph_revision=1,
             artifacts=artifacts_ready,
             original_obligations=("Complete all",),
-            global_verification={"passed": True, "check_refs": ("global:2",)},
+            global_verification={"passed": True, "check_refs": (self.ref("global:2"),)},
         )
         self.assertEqual(replayed_order, order)
         self.assertEqual(len(reopened.orders("ready")), 1)
@@ -952,7 +958,7 @@ class L3CompositionTests(unittest.TestCase):
             reopened.create_composition_order(
                 task_id="ready", invocation_id="comp-ready", graph_revision=1,
                 artifacts=artifacts_ready,
-                global_verification={"passed": False, "check_refs": ("global:2",)},
+                global_verification={"passed": False, "check_refs": (self.ref("global:2"),)},
             )
         for record in (
             same_claim,
@@ -993,12 +999,22 @@ class L3CompositionTests(unittest.TestCase):
                     "UPDATE l3_comp_orders SET status='FAIL' WHERE order_id=?",
                     (order["order_id"],),
                 )
+            with self.assertRaises(sqlite3.DatabaseError):
+                db.execute(
+                    "UPDATE l3_comp_events SET event='REWRITTEN' "
+                    "WHERE event_id=(SELECT MIN(event_id) FROM l3_comp_events)",
+                )
+            with self.assertRaises(sqlite3.DatabaseError):
+                db.execute(
+                    "DELETE FROM l3_comp_events "
+                    "WHERE event_id=(SELECT MIN(event_id) FROM l3_comp_events)",
+                )
 
 
     def test_failed_claim_reclaim_boundary_and_cancel_semantics(self):
         queue, rounds, l3 = self._stack(solo_graph(), max_claims=2)
         first = self._claim(l3, "leaf", invocation="inv-1")
-        fail_ref = "validator:fail:leaf:1"
+        fail_ref = self.ref("validator:fail:leaf:1")
         failed = self._fail(
             l3, first, failure_class="behavior", evidence=(fail_ref,),
         )
@@ -1009,9 +1025,9 @@ class L3CompositionTests(unittest.TestCase):
         self.assertNotEqual(second["work_item_id"], first["work_item_id"])
         implementation = {
             "writes": ("region:leaf",),
-            "patch_refs": ("patch:leaf:2",),
-            "artifact_refs": ("artifact:leaf:2",),
-            "local_checks": {"independent": "local:pass:leaf:2"},
+            "patch_refs": (self.ref("patch:leaf:2"),),
+            "artifact_refs": (self.ref("artifact:leaf:2"),),
+            "local_checks": {"independent": self.ref("local:pass:leaf:2")},
             "local_passed": True,
         }
         # Round 2+ L3 results must cite a real prior-round change cause.
@@ -1057,8 +1073,8 @@ class L3CompositionTests(unittest.TestCase):
         ))
         with self.assertRaisesRegex(L3InvocationConflict, "already finalized"):
             l3.submit_implementation(cancelled_claim["work_item_id"], {
-                "writes": ("region:leaf",), "patch_refs": ("patch:cancel",),
-                "local_checks": {"independent": "local:cancel"}, "local_passed": True,
+                "writes": ("region:leaf",), "patch_refs": (self.ref("patch:cancel"),),
+                "local_checks": {"independent": self.ref("local:cancel")}, "local_passed": True,
             })
         self.assertEqual(l3.get_work(cancelled_claim["work_item_id"])["status"], "FAILED")
         with self.assertRaises(ValueError):
@@ -1077,9 +1093,9 @@ class L3CompositionTests(unittest.TestCase):
         def claim():
             return l3.claim_implementation(
                 worker="worker", task_id="task", node_id="leaf",
-                invocation_id="shared-invocation", behavior_ref="behavior:leaf",
+                invocation_id="shared-invocation", behavior_ref=self.ref("behavior:leaf"),
                 behavior_verified=True,
-                behavior_evidence_refs=("ver:behavior:leaf",),
+                behavior_evidence_refs=(self.ref("ver:behavior:leaf"),),
                 authorization=auth,
             )
 
@@ -1098,9 +1114,9 @@ class L3CompositionTests(unittest.TestCase):
         with self.assertRaisesRegex(L3InvocationConflict, "different payload"):
             l3.claim_implementation(
                 worker="worker", task_id="other-task", node_id="leaf",
-                invocation_id="shared-invocation", behavior_ref="behavior:leaf",
+                invocation_id="shared-invocation", behavior_ref=self.ref("behavior:leaf"),
                 behavior_verified=True,
-                behavior_evidence_refs=("ver:behavior:leaf",),
+                behavior_evidence_refs=(self.ref("ver:behavior:leaf"),),
                 authorization=L3Authorization(
                     "auth:other", reads=("source",), writes=("region:leaf",),
                 ),
@@ -1115,9 +1131,9 @@ class L3CompositionTests(unittest.TestCase):
         work = self._claim(l3, "leaf", invocation="inv-atomic")
         implementation = {
             "writes": ("region:leaf",),
-            "patch_refs": ("patch:leaf:atomic",),
-            "artifact_refs": ("artifact:leaf:atomic",),
-            "local_checks": {"independent": "local:atomic"},
+            "patch_refs": (self.ref("patch:leaf:atomic"),),
+            "artifact_refs": (self.ref("artifact:leaf:atomic"),),
+            "local_checks": {"independent": self.ref("local:atomic")},
             "local_passed": True,
             "tokens_used": 3,
         }
@@ -1136,16 +1152,17 @@ class L3CompositionTests(unittest.TestCase):
         self.assertIsNone(claimed["local_verification"])
         self.assertIsNone(claimed["round_work_item_id"])
         history = rounds.rounds("task", "leaf")
-        self.assertEqual(len(history), 1)
-        self.assertEqual(history[0]["role"], "L3")
-        self.assertEqual(rounds.budget("task")["used_invocations"], 1)
+        self.assertEqual(history, [])
+        self.assertIsNone(rounds.budget("task"))
         self.assertIsNone(queue.graphs.load("task").evidence_for("leaf"))
 
         recovered = l3.submit_implementation(work["work_item_id"], implementation)
         self.assertEqual((recovered["status"], recovered["local_verification"]),
                          ("DONE", "PASS"))
+        history = rounds.rounds("task", "leaf")
+        self.assertEqual(len(history), 1)
+        self.assertEqual(history[0]["role"], "L3")
         self.assertEqual(recovered["round_work_item_id"], history[0]["work_item_id"])
-        self.assertEqual(len(rounds.rounds("task", "leaf")), 1)
         self.assertEqual(rounds.budget("task")["used_invocations"], 1)
 
         zero_queue, zero_rounds, zero_l3 = self._stack(
@@ -1157,8 +1174,8 @@ class L3CompositionTests(unittest.TestCase):
         )
         with self.assertRaises(RoundBudgetExceeded):
             zero_l3.submit_implementation(zero_work["work_item_id"], {
-                **implementation, "patch_refs": ("patch:zero",),
-                "artifact_refs": ("artifact:zero",),
+                **implementation, "patch_refs": (self.ref("patch:zero"),),
+                "artifact_refs": (self.ref("artifact:zero"),),
             })
         still_claimed = zero_l3.get_work(zero_work["work_item_id"])
         self.assertEqual(still_claimed["status"], "CLAIMED")
@@ -1208,7 +1225,7 @@ class L3CompositionTests(unittest.TestCase):
         ):
             kwargs = dict(
                 worker="worker", task_id="task", node_id="leaf",
-                invocation_id="inv-bad", behavior_ref="behavior:leaf",
+                invocation_id="inv-bad", behavior_ref=self.ref("behavior:leaf"),
                 behavior_verified=True,
                 behavior_evidence_refs=("ver",), authorization=authorization,
             )
@@ -1224,7 +1241,7 @@ class L3CompositionTests(unittest.TestCase):
             with self.subTest(expected_graph_revision=bad), self.assertRaises(ValueError):
                 l3.claim_implementation(
                     worker="worker", task_id="task", node_id="leaf",
-                    invocation_id="inv-rev", behavior_ref="behavior:leaf",
+                    invocation_id="inv-rev", behavior_ref=self.ref("behavior:leaf"),
                     behavior_verified=True,
                     behavior_evidence_refs=("ver",), authorization=authorization,
                     expected_graph_revision=bad,
@@ -1232,7 +1249,7 @@ class L3CompositionTests(unittest.TestCase):
         with self.assertRaisesRegex(L3EligibilityRejected, "graph revision does not match"):
             l3.claim_implementation(
                 worker="worker", task_id="task", node_id="leaf",
-                invocation_id="inv-rev", behavior_ref="behavior:leaf",
+                invocation_id="inv-rev", behavior_ref=self.ref("behavior:leaf"),
                 behavior_verified=True,
                 behavior_evidence_refs=("ver",), authorization=authorization,
                 expected_graph_revision=2,
@@ -1249,7 +1266,7 @@ class L3CompositionTests(unittest.TestCase):
         queue.create_graph("exact", solo_graph())
         exact = l3.claim_implementation(
             worker="worker", task_id="exact", node_id="leaf",
-            invocation_id="inv-exact", behavior_ref="behavior:leaf",
+            invocation_id="inv-exact", behavior_ref=self.ref("behavior:leaf"),
             behavior_verified=True, behavior_evidence_refs=("ver",),
             authorization=L3Authorization(
                 "auth", reads=("source",), writes=("region:leaf",),
@@ -1261,13 +1278,13 @@ class L3CompositionTests(unittest.TestCase):
         queue.create_graph("already", solo_graph())
         queue.record_evidence(
             "already",
-            NodeEvidence("already", "leaf", 1, (("value", "artifact:leaf:v"),),
+            NodeEvidence("already", "leaf", 1, (("value", self.ref("artifact:leaf:v")),),
                          (("independent", "check:already"),), ()),
         )
         with self.assertRaisesRegex(L3EligibilityRejected, "already verified"):
             l3.claim_implementation(
                 worker="worker", task_id="already", node_id="leaf",
-                invocation_id="inv-already", behavior_ref="behavior:leaf",
+                invocation_id="inv-already", behavior_ref=self.ref("behavior:leaf"),
                 behavior_verified=True, behavior_evidence_refs=("ver",),
                 authorization=L3Authorization(
                     "auth", reads=("source",), writes=("region:leaf",),
@@ -1281,7 +1298,7 @@ class L3CompositionTests(unittest.TestCase):
         with self.assertRaisesRegex(L3EligibilityRejected, "not atomic enough"):
             l3.claim_implementation(
                 worker="worker", task_id="non-atomic", node_id="root",
-                invocation_id="inv-non-atomic", behavior_ref="behavior:root",
+                invocation_id="inv-non-atomic", behavior_ref=self.ref("behavior:root"),
                 behavior_verified=True, behavior_evidence_refs=("ver",),
                 authorization=L3Authorization(
                     "auth", reads=("source",), writes=(),
@@ -1293,8 +1310,8 @@ class L3CompositionTests(unittest.TestCase):
         work = self._claim(l3, "leaf", task_id="submit", invocation="inv-submit")
         base = {
             "writes": ("region:leaf",),
-            "patch_refs": ("patch:leaf",),
-            "local_checks": {"independent": "local:leaf"},
+            "patch_refs": (self.ref("patch:leaf"),),
+            "local_checks": {"independent": self.ref("local:leaf")},
             "local_passed": True,
         }
         with self.assertRaisesRegex(ValueError, "mapping"):
@@ -1325,17 +1342,17 @@ class L3CompositionTests(unittest.TestCase):
 
         done = l3.submit_implementation(work["work_item_id"], {
             "writes": ("region:leaf",),
-            "artifact_refs": ("artifact:leaf:v",),
-            "local_checks": {"independent": "local:leaf"},
+            "artifact_refs": (self.ref("artifact:leaf:v"),),
+            "local_checks": {"independent": self.ref("local:leaf")},
             "local_passed": True,
             "tokens_used": 0,
         })
         self.assertEqual((done["status"], done["local_verification"]), ("DONE", "PASS"))
         self.assertEqual(done["patch_refs"], ())
-        self.assertEqual(done["artifact_refs"], ("artifact:leaf:v",))
+        self.assertEqual(done["artifact_refs"], (self.ref("artifact:leaf:v"),))
         history = rounds.rounds("submit", "leaf")
         self.assertEqual(len(history), 1)
-        self.assertEqual(history[0]["output_refs"], ("artifact:leaf:v",))
+        self.assertEqual(history[0]["output_refs"], (self.ref("artifact:leaf:v"),))
         self.assertEqual(history[0]["tokens_used"], 0)
 
         invalid_calls = (
@@ -1394,8 +1411,8 @@ class L3CompositionTests(unittest.TestCase):
             "nested": {"oracle_value": "TOKEN123"},
         })
         failed = l3.submit_implementation(work["work_item_id"], {
-            "writes": ("region:leaf",), "patch_refs": ("patch:redact",),
-            "local_checks": {"independent": "local:redact"}, "local_passed": False,
+            "writes": ("region:leaf",), "patch_refs": (self.ref("patch:redact"),),
+            "local_checks": {"independent": self.ref("local:redact")}, "local_passed": False,
             "failure_class": "behavior", "failure_evidence_refs": (evidence_ref,),
             "responsible_node_id": "leaf",
         })
@@ -1453,8 +1470,8 @@ class L3CompositionTests(unittest.TestCase):
         whole_work = self._claim(l3, "leaf", task_id="whole", invocation="inv-whole")
         whole_ref = self.store.artifact({"observed": 1, "final_code": "whole-task"})
         whole_failed = l3.submit_implementation(whole_work["work_item_id"], {
-            "writes": ("region:leaf",), "patch_refs": ("patch:whole",),
-            "local_checks": {"independent": "local:whole"}, "local_passed": False,
+            "writes": ("region:leaf",), "patch_refs": (self.ref("patch:whole"),),
+            "local_checks": {"independent": self.ref("local:whole")}, "local_passed": False,
             "failure_class": "behavior", "failure_evidence_refs": (whole_ref,),
             "responsible_node_id": "leaf",
         })
@@ -1471,21 +1488,23 @@ class L3CompositionTests(unittest.TestCase):
         unreadable_work = self._claim(
             l3, "leaf", task_id="unreadable", invocation="inv-unreadable",
         )
+        unreadable_ref = self.ref("validator:unreadable")
         unreadable_failed = l3.submit_implementation(unreadable_work["work_item_id"], {
-            "writes": ("region:leaf",), "patch_refs": ("patch:unreadable",),
-            "local_checks": {"independent": "local:unreadable"}, "local_passed": False,
-            "failure_class": "behavior", "failure_evidence_refs": ("missing:evidence",),
+            "writes": ("region:leaf",), "patch_refs": (self.ref("patch:unreadable"),),
+            "local_checks": {"independent": self.ref("local:unreadable")}, "local_passed": False,
+            "failure_class": "behavior", "failure_evidence_refs": (unreadable_ref,),
             "responsible_node_id": "leaf",
         })
         unreadable_graph = queue.graphs.load("unreadable")
         unreadable_node = next(
             item for item in unreadable_graph.nodes if item.node_id == "leaf"
         )
+        (self.store.root / "artifacts" / (unreadable_ref + ".json")).unlink()
         with closing(self.store.connect()) as db:
             with self.assertRaisesRegex(L3FlowbackRejected, "unreadable RD-06 failure evidence"):
                 read_l2_failure(
                     db, self.store, unreadable_graph, unreadable_node,
-                    rounds.get(unreadable_failed["round_work_item_id"]), "missing:evidence",
+                    rounds.get(unreadable_failed["round_work_item_id"]), unreadable_ref,
                 )
 
         with TemporaryDirectory() as other_directory:
@@ -1501,11 +1520,11 @@ class L3CompositionTests(unittest.TestCase):
     def test_composition_conflict_classes_and_scope_wiring(self):
         queue, rounds, l3 = self._accepted_pipeline()
         a_artifact = {
-            "node_id": "a", "port": "value", "artifact_ref": "artifact:a:value",
+            "node_id": "a", "port": "value", "artifact_ref": self.ref("artifact:a:value"),
             "port_version": 1, "graph_revision": 1,
         }
         b_artifact = {
-            "node_id": "b", "port": "value", "artifact_ref": "artifact:b:value",
+            "node_id": "b", "port": "value", "artifact_ref": self.ref("artifact:b:value"),
             "port_version": 1, "graph_revision": 1,
         }
         with self.assertRaises(CompositionConflict) as unknown_node:
@@ -1529,7 +1548,7 @@ class L3CompositionTests(unittest.TestCase):
                 task_id="task", invocation_id="conf-duplicate",
                 artifacts=(
                     a_artifact,
-                    {**a_artifact, "artifact_ref": "artifact:a:other"},
+                    {**a_artifact, "artifact_ref": self.ref("artifact:a:other")},
                 ),
             )
         self.assertEqual(duplicate.exception.conflict_type, "port_version")
@@ -1540,7 +1559,7 @@ class L3CompositionTests(unittest.TestCase):
                 task_id="task", invocation_id="conf-global-node",
                 artifacts=(a_artifact, b_artifact),
                 global_verification={
-                    "passed": True, "check_refs": ("g",),
+                    "passed": False, "check_refs": (self.ref("global:check"),),
                     "responsible_node_id": "ghost",
                 },
             )
@@ -1558,7 +1577,7 @@ class L3CompositionTests(unittest.TestCase):
 
         queue.create_graph("noout", solo_graph())
         noout_work = self._claim(l3, "leaf", task_id="noout", invocation="inv-noout")
-        self._pass(l3, noout_work, artifact="artifact:leaf:value")
+        self._pass(l3, noout_work, artifact=self.ref("artifact:leaf:value"))
         with self.assertRaises(CompositionConflict) as missing_output:
             l3.create_composition_order(
                 task_id="noout", invocation_id="conf-noout", artifacts=(),
@@ -1593,21 +1612,21 @@ class L3CompositionTests(unittest.TestCase):
             )
             self._pass(
                 l3, x_work, writes=("region:shared",),
-                artifact="artifact:x:value",
+                artifact=self.ref("artifact:x:value"),
             )
             if wired:
                 queue.record_evidence(task_name, self._evidence(
-                    "x", outputs=(("value", "artifact:x:value"),), task_id=task_name,
+                    "x", outputs=(("value", self.ref("artifact:x:value")),), task_id=task_name,
                 ))
             y_work = self._claim(
                 l3, "y", task_id=task_name, invocation=f"{task_name}-y",
                 reads=("source", "region:shared"), writes=("region:y",),
             )
-            self._pass(l3, y_work, writes=("region:y",), artifact="artifact:y:value")
+            self._pass(l3, y_work, writes=("region:y",), artifact=self.ref("artifact:y:value"))
             artifacts = (
-                {"node_id": "x", "port": "value", "artifact_ref": "artifact:x:value",
+                {"node_id": "x", "port": "value", "artifact_ref": self.ref("artifact:x:value"),
                  "port_version": 1, "graph_revision": 1},
-                {"node_id": "y", "port": "value", "artifact_ref": "artifact:y:value",
+                {"node_id": "y", "port": "value", "artifact_ref": self.ref("artifact:y:value"),
                  "port_version": 1, "graph_revision": 1},
             )
             if wired:
@@ -1619,11 +1638,11 @@ class L3CompositionTests(unittest.TestCase):
                 self.assertEqual(order["bindings"], [{
                     "producer_id": "x", "output_port": "value",
                     "input_port": "incoming", "consumer_id": "y",
-                    "artifact_ref": "artifact:x:value",
+                    "artifact_ref": self.ref("artifact:x:value"),
                     "port_version": 1, "graph_revision": 1,
                 }])
                 self.assertEqual(
-                    order["node_inputs"], {"y": {"incoming": "artifact:x:value"}},
+                    order["node_inputs"], {"y": {"incoming": self.ref("artifact:x:value")}},
                 )
                 self.assertIn("region:shared", order["scopes"]["y"]["reads"])
             else:
@@ -1642,7 +1661,7 @@ class L3CompositionTests(unittest.TestCase):
     def test_storage_constraints_keep_training_and_production_closed(self):
         queue, rounds, l3 = self._accepted_pipeline()
         queue.record_evidence(
-            "task", self._evidence("b", outputs=(("value", "artifact:b:value"),)),
+            "task", self._evidence("b", outputs=(("value", self.ref("artifact:b:value")),)),
         )
         queue.record_evidence(
             "task", self._evidence("root", checks=("independent", "compose")),
@@ -1652,7 +1671,7 @@ class L3CompositionTests(unittest.TestCase):
             artifacts=self._artifacts_a_b(),
             original_obligations=("Complete all",),
             global_verification={
-                "passed": False, "check_refs": ("global:fail",),
+                "passed": False, "check_refs": (self.ref("global:fail"),),
                 "responsible_node_id": "b",
             },
         )
@@ -1715,6 +1734,282 @@ class L3CompositionTests(unittest.TestCase):
                     with self.assertRaises(sqlite3.IntegrityError):
                         db.execute(sql, tuple(values[column] for column in columns))
                     db.rollback()
+
+
+    def test_claim_replay_and_terminal_replay_check_full_payload(self):
+        queue, rounds, l3 = self._stack(solo_graph())
+        work = self._claim(l3, "leaf", invocation="inv-replay")
+        with self.assertRaisesRegex(L3InvocationConflict, "different payload"):
+            self._claim(l3, "leaf", invocation="inv-replay", behavior_verified=False)
+        self.assertEqual(l3.works("task", "leaf"), [work])
+        self.assertTrue(any(
+            event["event"] == "INVOCATION_CONFLICT" for event in l3.events("task")
+        ))
+        implementation = {
+            "writes": ("region:leaf",),
+            "patch_refs": (self.ref("patch:leaf:1"),),
+            "artifact_refs": (self.ref("artifact:leaf:value"),),
+            "local_checks": {"independent": self.ref("local:pass:leaf")},
+            "local_passed": True,
+            "tokens_used": 5,
+        }
+        done = l3.submit_implementation(work["work_item_id"], implementation)
+        self.assertEqual(done["status"], "DONE")
+        with self.assertRaisesRegex(L3InvocationConflict, "already finalized"):
+            l3.submit_implementation(
+                work["work_item_id"], {**implementation, "tokens_used": 999},
+            )
+        self.assertEqual(l3.get_work(work["work_item_id"]), done)
+
+    def test_submit_rejects_node_verified_after_claim(self):
+        queue, rounds, l3 = self._stack(solo_graph())
+        work = self._claim(l3, "leaf", invocation="inv-verified-after")
+        queue.record_evidence(
+            "task",
+            self._evidence("leaf", outputs=(("value", self.ref("artifact:leaf:value")),)),
+        )
+        with self.assertRaisesRegex(L3EligibilityRejected, "already verified"):
+            l3.submit_implementation(work["work_item_id"], {
+                "writes": ("region:leaf",),
+                "patch_refs": (self.ref("patch:leaf:1"),),
+                "local_checks": {"independent": self.ref("local:pass:leaf")},
+                "local_passed": True,
+            })
+        self.assertEqual(l3.get_work(work["work_item_id"])["status"], "CLAIMED")
+        self.assertEqual(rounds.rounds("task", "leaf"), [])
+        self.assertTrue(any(
+            event["event"] == "L3_REJECTED" for event in l3.events("task")
+        ))
+
+    def test_unreadable_evidence_and_global_check_references_are_rejected(self):
+        queue, rounds, l3 = self._stack(pipeline_graph())
+        work_a = self._claim(l3, "a", invocation="inv-a")
+        missing_ref = "0" * 64
+        rejected_cases = (
+            ("patch", {
+                "writes": ("region:a",), "patch_refs": (missing_ref,),
+                "local_checks": {"independent": self.ref("local:pass:a")},
+                "local_passed": True,
+            }, L3CompositionError, "unreadable"),
+            ("artifact", {
+                "writes": ("region:a",), "patch_refs": (self.ref("patch:a:1"),),
+                "artifact_refs": (missing_ref,),
+                "local_checks": {"independent": self.ref("local:pass:a")},
+                "local_passed": True,
+            }, L3CompositionError, "unreadable"),
+            ("local-check", {
+                "writes": ("region:a",), "patch_refs": (self.ref("patch:a:1"),),
+                "local_checks": {"independent": missing_ref},
+                "local_passed": True,
+            }, L3CompositionError, "unreadable"),
+            ("failure-evidence", {
+                "writes": ("region:a",), "patch_refs": (self.ref("patch:a:1"),),
+                "local_checks": {"independent": self.ref("local:fail:a")},
+                "local_passed": False, "failure_class": "behavior",
+                "failure_evidence_refs": (missing_ref,), "responsible_node_id": "a",
+            }, L3FlowbackRejected, "unreadable"),
+        )
+        for label, payload, error_cls, regex in rejected_cases:
+            with self.subTest(label=label), self.assertRaisesRegex(error_cls, regex):
+                l3.submit_implementation(work_a["work_item_id"], payload)
+            self.assertEqual(l3.get_work(work_a["work_item_id"])["status"], "CLAIMED")
+            self.assertEqual(rounds.rounds("task", "a"), [])
+        self.assertGreaterEqual(
+            sum(event["event"] == "L3_REJECTED" for event in l3.events("task")),
+            len(rejected_cases),
+        )
+
+        queue.record_evidence(
+            "task",
+            self._evidence("a", outputs=(("value", self.ref("artifact:a:value")),)),
+        )
+        work_b = self._claim(l3, "b", invocation="inv-b")
+        self._pass(l3, work_b, artifact=self.ref("artifact:b:value"))
+        artifacts = (
+            {"node_id": "a", "port": "value",
+             "artifact_ref": "1" * 64,
+             "port_version": 1, "graph_revision": 1},
+            {"node_id": "b", "port": "value",
+             "artifact_ref": self.ref("artifact:b:value"),
+             "port_version": 1, "graph_revision": 1},
+        )
+        with self.assertRaises(CompositionConflict) as unreadable:
+            l3.create_composition_order(
+                task_id="task", invocation_id="comp-unreadable",
+                artifacts=artifacts,
+            )
+        self.assertEqual(unreadable.exception.conflict_type, "unreadable_artifact")
+        self.assertEqual(unreadable.exception.responsible_node_id, "a")
+        self.assertIsNone(l3.get_order_by_invocation("comp-unreadable"))
+
+        readable = (
+            {"node_id": "a", "port": "value",
+             "artifact_ref": self.ref("artifact:a:value"),
+             "port_version": 1, "graph_revision": 1},
+            {"node_id": "b", "port": "value",
+             "artifact_ref": self.ref("artifact:b:value"),
+             "port_version": 1, "graph_revision": 1},
+        )
+        with self.assertRaises(CompositionConflict) as bad_global:
+            l3.create_composition_order(
+                task_id="task", invocation_id="comp-unreadable-global",
+                artifacts=readable,
+                global_verification={
+                    "passed": True, "check_refs": ("2" * 64,),
+                },
+            )
+        self.assertEqual(bad_global.exception.conflict_type, "unreadable_global_check")
+        self.assertIsNone(l3.get_order_by_invocation("comp-unreadable-global"))
+        self.assertTrue(any(
+            event["event"] == "COMPOSITION_REJECTED" for event in l3.events("task")
+        ))
+
+    def test_requirement_flowback_uses_unmet_obligation_evidence(self):
+        queue, rounds, l3 = self._stack(solo_graph())
+        queue.record_evidence(
+            "task",
+            self._evidence("leaf", outputs=(("value", self.ref("artifact:leaf:value")),)),
+        )
+        queue.record_evidence(
+            "task", self._evidence("root", checks=("independent", "compose")),
+        )
+        artifacts = ({
+            "node_id": "leaf", "port": "value",
+            "artifact_ref": self.ref("artifact:leaf:value"),
+            "port_version": 1, "graph_revision": 1,
+        },)
+        global_ref = self.ref("global:check")
+        order = l3.create_composition_order(
+            task_id="task", invocation_id="comp-requirement",
+            artifacts=artifacts,
+            original_obligations=("Missing requirement",),
+            global_verification={"passed": True, "check_refs": (global_ref,)},
+        )
+        self.assertEqual(order["status"], "FAIL")
+        flow = l3.get_flowback(order["flowback_id"])
+        self.assertEqual(flow["failure_class"], "requirement")
+        self.assertEqual(flow["target_role"], "L1")
+        self.assertNotIn(global_ref, flow["evidence_refs"])
+        self.assertIn("original-obligation:Missing requirement", flow["evidence_refs"])
+        self.assertEqual(order["primary_failure"]["branch"], "original_obligation")
+        self.assertEqual(len(order["failures"]), 1)
+        self.assertEqual(
+            order["failures"][0]["evidence_refs"],
+            ["original-obligation:Missing requirement"],
+        )
+        both = l3.create_composition_order(
+            task_id="task", invocation_id="comp-global-and-requirement",
+            artifacts=artifacts,
+            original_obligations=("Missing requirement",),
+            global_verification={
+                "passed": False, "check_refs": (self.ref("global:fail"),),
+                "responsible_node_id": "leaf",
+            },
+        )
+        self.assertEqual(both["status"], "FAIL")
+        self.assertEqual(both["primary_failure"]["branch"], "global")
+        self.assertEqual({item["branch"] for item in both["failures"]},
+                         {"global", "original_obligation"})
+        self.assertEqual(
+            l3.get_flowback(both["flowback_id"])["evidence_refs"],
+            (self.ref("global:fail"),),
+        )
+
+    def test_extra_inputs_duplicates_null_fields_and_input_events(self):
+        queue, rounds, l3 = self._accepted_pipeline()
+        extra = {"note": self.ref("artifact:extra")}
+        order = l3.create_composition_order(
+            task_id="task", invocation_id="comp-extra",
+            artifacts=self._artifacts_a_b(),
+            extra_inputs=extra,
+        )
+        self.assertEqual(order["extra_inputs"], extra)
+        self.assertEqual(order["partial_result"]["reason"], "root_not_closed")
+        self.assertEqual(order["partial_result"]["terminal_nodes"], ["a", "b"])
+        self.assertEqual(
+            set(order["partial_result"]["local_outputs"]), {"a", "b"},
+        )
+        replay = l3.create_composition_order(
+            task_id="task", invocation_id="comp-extra",
+            artifacts=self._artifacts_a_b(),
+            extra_inputs=extra,
+        )
+        self.assertEqual(replay, order)
+        a_artifact = self._artifacts_a_b()[0]
+        with self.assertRaisesRegex(ValueError, "does not accept null"):
+            l3.create_composition_order(
+                task_id="task", invocation_id="comp-null",
+                artifacts=({**a_artifact, "port_version": None},),
+            )
+        with self.assertRaises(L3CompositionError):
+            l3.create_composition_order(
+                task_id="task", invocation_id="comp-bad-extra",
+                artifacts=self._artifacts_a_b(),
+                extra_inputs={" ": self.ref("artifact:extra")},
+            )
+        self.assertTrue(any(
+            event["event"] == "COMPOSITION_REJECTED" for event in l3.events("task")
+        ))
+        folded = l3.create_composition_order(
+            task_id="task", invocation_id="comp-fold",
+            artifacts=(a_artifact, a_artifact, self._artifacts_a_b()[1]),
+        )
+        self.assertEqual(folded["status"], "UNKNOWN")
+        # A bound invalid payload leaves an L3_REJECTED event; envelope errors do not.
+        work_a = l3.works("task", "a")[0]
+        events_before = len(l3.events("task"))
+        with self.assertRaises(ValueError):
+            l3.submit_implementation(" ", {"writes": ("region:leaf",)})
+        self.assertEqual(len(l3.events("task")), events_before)
+        with self.assertRaises(ValueError):
+            l3.submit_implementation(work_a["work_item_id"], [])
+        self.assertEqual(l3.events("task")[-1]["event"], "L3_REJECTED")
+        self.assertEqual(len(l3.events("task")), events_before + 1)
+
+    def test_composition_replay_after_graph_revision_is_stale_or_historical(self):
+        queue, rounds, l3 = self._stack(solo_graph())
+        queue.record_evidence(
+            "task",
+            self._evidence("leaf", outputs=(("value", self.ref("artifact:leaf:value")),)),
+        )
+        queue.record_evidence(
+            "task", self._evidence("root", checks=("independent", "compose")),
+        )
+        artifacts = ({
+            "node_id": "leaf", "port": "value",
+            "artifact_ref": self.ref("artifact:leaf:value"),
+            "port_version": 1, "graph_revision": 1,
+        },)
+        global_ref = self.ref("global:check:1")
+        inputs = {
+            "task_id": "task", "invocation_id": "comp-history",
+            "artifacts": artifacts,
+            "original_obligations": ("Complete all",),
+            "global_verification": {"passed": True, "check_refs": (global_ref,)},
+        }
+        order = l3.create_composition_order(**inputs, graph_revision=1)
+        self.assertEqual(order["status"], "PASS")
+
+        nodes = list(solo_graph())
+        nodes[1] = replace(nodes[1], contract="Changed contract")
+        queue.revise_graph("task", nodes, expected_revision=1)
+        self.assertEqual(queue.graphs.load("task").revision, 2)
+        with self.assertRaises(L3StaleComposition) as stale:
+            l3.create_composition_order(**inputs)
+        self.assertEqual(stale.exception.detail["reason_code"], "STALE_COMPOSITION")
+        with self.assertRaises(L3StaleComposition):
+            l3.create_composition_order(**inputs, graph_revision=2)
+        historical = l3.create_composition_order(**inputs, graph_revision=1)
+        self.assertTrue(historical["historical"])
+        self.assertEqual(historical["current_graph_revision"], 2)
+        self.assertEqual(historical["order_id"], order["order_id"])
+        self.assertNotIn("historical", l3.get_order(order["order_id"]))
+        with self.assertRaisesRegex(L3InvocationConflict, "different payload"):
+            l3.create_composition_order(
+                **{**inputs, "extra_inputs": {"note": self.ref("artifact:extra")}},
+                graph_revision=1,
+            )
+        self.assertEqual(len(l3.orders("task")), 1)
 
 
 if __name__ == "__main__":

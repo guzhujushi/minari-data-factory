@@ -68,11 +68,13 @@ ROOT_CHECK = rd09.ROOT_CHECK
 BOUNDARY = {
     "training_eligible": False,
     "production_enabled": False,
+    "source_kind": "fixed_template_control",
     "formal_export_allowed": False,
 }
 DB_BOUNDARY = {
     "training_eligible": False,
     "production_enabled": False,
+    "source_kind": "fixed_template_control",
 }
 
 TARGET_MANIFESTS = {
@@ -3993,6 +3995,7 @@ def run_trial(
     transport: Any = None,
     verbose: bool = False,
     preflight_only: bool = False,
+    production: bool = False,
     target_ids: Sequence[str] | None = None,
     toolchain_config: ToolchainConfig | None = None,
 ) -> dict:
@@ -4002,6 +4005,9 @@ def run_trial(
     The default total call budget is 12 calls per selected target, with rolling
     per-task reservation and a hard per-task cap of 12.
     """
+    if production:
+        from .recursive_production import reject_legacy_production
+        reject_legacy_production(Store(store_root), "expansion_trial")
     config = rd09._default_config(config_path)
     timeout = float(
         timeout_seconds if timeout_seconds is not None

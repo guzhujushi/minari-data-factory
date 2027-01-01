@@ -1,4 +1,4 @@
-"""Offline role/1 entry point for state-driven execution on the node queue."""
+"""Role/1 runtime for state-driven execution on the node queue."""
 
 from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass
@@ -11,6 +11,7 @@ from jsonschema import ValidationError
 from behavior_proto.validator import validate as validate_behavior
 
 from .common.schema import canonical, digest
+from . import recursive_primitives
 from .l0_recovery import L0Recovery
 from .l1_decomposer import L1Decomposer
 from .l2_reasoner import L2Reasoner
@@ -27,6 +28,7 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS recursive_tasks (
     run_id TEXT, task_id TEXT, entry TEXT NOT NULL, input_ref TEXT NOT NULL,
     deadline REAL NOT NULL, status TEXT NOT NULL, limits TEXT NOT NULL,
+    route_ref TEXT,
     PRIMARY KEY(run_id, task_id)
 );
 CREATE TABLE IF NOT EXISTS recursive_events (
@@ -61,6 +63,10 @@ class ToolGrant:
     read: object
 
 
+class ProjectArtifactConflict(ValueError):
+    """Two readable authorized artifacts hold different values for one fact."""
+
+
 class ProjectArtifacts:
     """Look up only task-authorized content-addressed project objects."""
 
@@ -79,7 +85,7 @@ class ProjectArtifacts:
             facts = value.get("facts", {})
             if fact in facts:
                 if fact in observed and canonical(observed[fact]) != canonical(facts[fact]):
-                    raise ValueError("conflicting project artifact facts")
+                    raise ProjectArtifactConflict("conflicting project artifact facts")
                 observed[fact] = facts[fact]
                 sources.append(ref)
         return observed, tuple(sources)
@@ -87,6 +93,14 @@ class ProjectArtifacts:
 
 class Stopped(ValueError):
     pass
+
+
+class TeacherUnavailable(ValueError):
+    """A dispatch has no accepted model result."""
+
+    def __init__(self, message, *, category="CONFIGURATION_BLOCKED"):
+        super().__init__(message)
+        self.category = category
 
 
 class RecursiveRuntime:
@@ -97,9 +111,13 @@ class RecursiveRuntime:
     A Store and run ID identify the execution across process restarts.
     """
 
+    guarded_entry = False
+    wire_version = VERSION
+
     def __init__(self, store, *, run_id, teacher, checker, limits=None,
                  assess_parts=None, project_artifacts=None, tools=None,
-                 implementation_order=None, implementation_check=None, primitive_allowlist=None):
+                 implementation_order=None, implementation_check=None, primitive_allowlist=None,
+                 primitive_projector=None):
         self.store = store
         self.run_id = run_id
         self.teacher = teacher
@@ -109,6 +127,7 @@ class RecursiveRuntime:
         self.tools = dict(tools or {})
         self.implementation_order = implementation_order
         self.implementation_check = implementation_check
+        self.primitive_projector = primitive_projector
         self.l0 = L0Recovery(store, run_id=run_id, max_claims=self.limits.max_node_rounds)
         self.queue = self.l0.queue
         self.l1 = L1Decomposer(
@@ -133,6 +152,9 @@ class RecursiveRuntime:
                                 max_claims=self.limits.max_node_rounds)
         with closing(store.connect()) as db, db:
             db.executescript(SCHEMA)
+            db.execute("BEGIN IMMEDIATE")
+            if "route_ref" not in {row[1] for row in db.execute("PRAGMA table_info(recursive_tasks)")}:
+                db.execute("ALTER TABLE recursive_tasks ADD COLUMN route_ref TEXT")
 
     @contextmanager
     def _lock(self, task_id):
@@ -144,15 +166,20 @@ class RecursiveRuntime:
     def _task(self, task_id):
         with closing(self.store.connect()) as db:
             row = db.execute(
-                "SELECT entry,input_ref,deadline,status,limits FROM recursive_tasks "
+                "SELECT entry,input_ref,deadline,status,limits,route_ref FROM recursive_tasks "
                 "WHERE run_id=? AND task_id=?", (self.run_id, task_id),
             ).fetchone()
         if row is None:
             raise KeyError(task_id)
-        return dict(zip(("entry", "input_ref", "deadline", "status", "limits"), row))
+        return dict(zip(("entry", "input_ref", "deadline", "status", "limits", "route_ref"), row))
 
     def start(self, task_id, root, *, requirements, entry="L1"):
         """Register one root with a trusted entry selection."""
+        return self._start(task_id, root, requirements=requirements, entry=entry, route_ref=None)
+
+    def _start(self, task_id, root, *, requirements, entry, route_ref):
+        if bool(route_ref) != self.guarded_entry:
+            raise ValueError("guarded admission requires a durable route")
         if entry not in ("L0", "L1", "L2", "L3"):
             raise ValueError("unknown task entry")
         if entry in ("L2", "L3") and not root.atomicity.is_atomic:
@@ -167,16 +194,29 @@ class RecursiveRuntime:
                 raise ValueError("task ID already belongs to a different or revised graph")
             with closing(self.store.connect()) as db, db:
                 cursor = db.execute(
-                    "INSERT OR IGNORE INTO recursive_tasks VALUES(?,?,?,?,?,?,?)",
-                    (self.run_id, task_id, entry, ref, time() + self.limits.max_seconds, "ACTIVE", limits),
+                    "INSERT OR IGNORE INTO recursive_tasks "
+                    "(run_id,task_id,entry,input_ref,deadline,status,limits,route_ref) VALUES(?,?,?,?,?,?,?,?)",
+                    (self.run_id, task_id, entry, ref, time() + self.limits.max_seconds, "ACTIVE", limits,
+                     route_ref),
                 )
-                created = cursor.rowcount
-            if created:
-                self._event(task_id, root.node_id, "ADMITTED", entry=entry, input_ref=ref)
+                if cursor.rowcount:
+                    admission = {"entry": entry, "input_ref": ref}
+                    if route_ref:
+                        admission["route_ref"] = route_ref
+                    self._insert_event(db, task_id, root.node_id, "ADMITTED", admission)
             item = self._task(task_id)
-            if (item["entry"], item["input_ref"], item["limits"]) != (entry, ref, limits):
+            if (item["entry"], item["input_ref"], item["limits"], item["route_ref"]) != (
+                entry, ref, limits, route_ref,
+            ):
                 raise ValueError("task ID already has a different admission")
         return graph
+
+    def _evidence(self, ref):
+        """Read independent evidence, mapping unreadable references to rejections."""
+        try:
+            return self.store.read(ref)
+        except (KeyError, OSError) as error:
+            raise ValueError("independent check evidence is unavailable") from error
 
     def _insert_event(self, db, task_id, node_id, event, payload):
         cursor = db.execute("INSERT INTO recursive_events VALUES(NULL,?,?,?,?,?,?)",
@@ -204,10 +244,32 @@ class RecursiveRuntime:
                                {"status": status, "reason": reason})
         return status
 
-    def _call(self, task_id, node_id, role, visible, *, work, adapt, before=None):
+    def _project_teacher(self, task_id, node_id, role, visible):
+        return visible, {}
+
+    def _decide(self, task_id, node_id, role, visible, *, invocation, max_bytes, seconds,
+                purpose=None, candidate_batch=None):
+        return self.teacher.decide(role, visible, max_tokens=max_bytes, timeout=seconds)
+
+    def _validate_route(self, task_id, task):
+        if bool(task["route_ref"]) != self.guarded_entry:
+            raise ValueError("task must use its original guarded or offline entry")
+
+    def _call(self, task_id, node_id, role, visible, *, work, adapt, before=None,
+              purpose=None, prepare=None, candidate_batch=None, scoring_attempt=None):
         task = self._task(task_id)
+        visible, provenance = self._project_teacher(task_id, node_id, role, visible)
+        if prepare is not None:
+            visible = prepare(visible)
         input_tokens = len(canonical(visible).encode())
+        byte_input = {"input_byte_proxy": input_tokens} if self.guarded_entry else {"input_tokens": input_tokens}
         envelope = {key: work[key] for key in ("work_item_id", "node_version", "graph_revision")}
+        if purpose is not None:
+            envelope.update(purpose=purpose, candidate_batch=candidate_batch, scoring_attempt=scoring_attempt)
+        if role == "L2" and purpose not in ("quality", "alignment"):
+            retrieval_ref = work.get("retrieval_evidence_ref")
+            if retrieval_ref is not None:
+                provenance = {**provenance, "retrieval_evidence_ref": retrieval_ref}
         request_ref = self.store.artifact(visible)
         with closing(self.store.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
@@ -215,7 +277,7 @@ class RecursiveRuntime:
             if seconds <= 0:
                 raise Stopped("time budget exhausted")
             sequence = self._insert_event(db, task_id, node_id, "INVOKED", {
-                "role": role, "request_ref": request_ref, "input_tokens": input_tokens, **envelope,
+                "role": role, "request_ref": request_ref, **byte_input, **envelope, **provenance,
             })
             invocation = "recursive:" + digest([self.run_id, task_id, sequence])
             output_budget = self.l1.rounds.reserve_invocation(
@@ -227,32 +289,41 @@ class RecursiveRuntime:
                 if error is not None:
                     raise error
         candidate = "candidate:" + digest(invocation)
-        response = self.teacher.decide(role, json.loads(canonical(visible)),
-                                       max_tokens=output_budget, timeout=seconds)
+        response = self._decide(task_id, node_id, role, json.loads(canonical(visible)),
+                                invocation=invocation, max_bytes=output_budget,
+                                seconds=task["deadline"] - time(),
+                                **({"purpose": purpose, "candidate_batch": candidate_batch}
+                                   if purpose is not None else {}))
         tokens = input_tokens + len(canonical(response).encode())
+        byte_total = {"byte_proxy": tokens} if self.guarded_entry else {"tokens": tokens}
         raw_ref = self.store.artifact({
-            "schema": VERSION, "role": role, "task_id": task_id, "node_id": node_id,
+            "schema": self.wire_version, "role": role, "task_id": task_id, "node_id": node_id,
             "invocation_id": invocation, "candidate_id": candidate, "request": visible,
-            "response": response, **envelope, **BOUNDARY,
+            "response": response, **envelope, **provenance, **BOUNDARY,
         })
         with closing(self.store.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             self.l1.rounds.settle_invocation(db, invocation, tokens=tokens)
             self._insert_event(db, task_id, node_id, "RETURNED", {
                 "role": role, "invoked": sequence, "raw_ref": raw_ref,
-                "invocation_id": invocation, "tokens": tokens,
+                "invocation_id": invocation, **byte_total,
             })
         if tokens - input_tokens > output_budget or time() >= task["deadline"]:
             raise Stopped("teacher exceeded token or time budget")
         try:
-            validate_output(role, response)
+            if purpose not in ("quality", "alignment"):
+                validate_output(role, response, version=self.wire_version)
         except ValidationError as error:
             raise ValueError(f"{role} response violates role Schema ({error.validator})") from error
+        if role in ("L1", "L2") and purpose not in ("quality", "alignment"):
+            recursive_primitives.nomination_input(response, visible)
         adapted = adapt(response)
-        metadata = {"uses", "scope", "primitives", "notes"}
+        metadata = {"uses", "scope", "primitives", "notes", "primitive_nomination"}
         if role == "L2":
             metadata.add("implement")
-        action = next(key for key in response if key not in metadata)
+        action = purpose if purpose in ("quality", "alignment") else next(
+            key for key in response if key not in metadata
+        )
         self._event(task_id, node_id, "DECISION", role=role, action=action,
                     invocation_id=invocation, candidate_id=candidate, raw_ref=raw_ref,
                     adapted_ref=self.store.artifact(adapted), **envelope)
@@ -280,17 +351,26 @@ class RecursiveRuntime:
         """Dispatch one ready action, or return WAITING or the durable terminal state."""
         with self._lock(task_id):
             task = self._task(task_id)
+            self._validate_route(task_id, task)
             if task["status"] != "ACTIVE":
                 return task["status"]
             if task["limits"] != canonical(asdict(self.limits)):
                 raise ValueError("resume requires the original budget limits")
             graph = self.queue.graphs.load(task_id)
             events = self.events(task_id)
-            self._reconcile_legacy_usage(task_id, events)
+            if not self.guarded_entry:
+                self._reconcile_legacy_usage(task_id, events)
             started = {item["id"]: item for item in events if item["event"] == "DISPATCH"}
             settled = {item["dispatch"] for item in events if item["event"] == "SETTLED"}
             for dispatch in sorted(started.keys() - settled):
+                if self.guarded_entry:
+                    item = started[dispatch]
+                    self._interrupt_claim(task_id, item["node_id"], "dispatch interrupted")
+                    self._event(task_id, item["node_id"], "SETTLED", dispatch=dispatch,
+                                outcome="INTERRUPTED", node_version=item["node_version"])
+                    return self._finish(task_id, item["node_id"], "INTERRUPTED", "dispatch interrupted")
                 self._settle_interruption(task_id, started[dispatch])
+            events = self.events(task_id)
             if time() >= task["deadline"]:
                 return self._finish(task_id, graph.root_id, "STOPPED_BUDGET", "time budget exhausted")
             self.queue.sync(task_id)
@@ -309,15 +389,18 @@ class RecursiveRuntime:
                 interaction = task["entry"] == "L0" and root_status == "DONE" and any(
                     event["event"] == "INTERACTION_RECORDED" for event in events
                 )
-                return self._finish(task_id, graph.root_id,
-                                    "INTERACTION_DONE" if interaction else "UNKNOWN",
-                                    "local interaction recorded" if interaction else "root has no verified result")
+                if interaction:
+                    return self._finish(task_id, graph.root_id, "INTERACTION_DONE",
+                                        "local interaction recorded")
+                return self._unclosed_terminal(task_id, graph, events, queue_nodes)
             nodes = {node.node_id: node for node in graph.nodes}
             # Active local reasoning is runnable. L0 holds are visible as WAITING.
             runnable = [item for item in queue_nodes if item["status"] in ("READY", "CLAIMED")]
             if not runnable and not self.l0.pending_requests(task_id):
-                status = "FAIL" if self._business_failed(graph, queue_nodes) else "UNKNOWN"
-                return self._finish(task_id, graph.root_id, status, "no executable node")
+                if self._business_failed(graph, queue_nodes):
+                    return self._finish(task_id, graph.root_id, "FAIL", "independent business check failed")
+                return self._unclosed_terminal(task_id, graph, events, queue_nodes,
+                                               reason="no executable node")
             ready = sorted(runnable, key=lambda item: (
                 item["status"] != "CLAIMED", item["claim_count"], item["node_id"],
             ))
@@ -344,8 +427,11 @@ class RecursiveRuntime:
                             else self.queue.claim(worker="recursive", task_id=task_id, node_id=node.node_id))
                     self._advance(task, graph, node, work, events)
             except (Stopped, RoundBudgetExceeded) as error:
-                self._fail_claim(work, str(error))
+                if not self.guarded_entry:
+                    self._fail_claim(work, str(error))
                 outcome = self._finish(task_id, node.node_id, "STOPPED_BUDGET", str(error))
+            except TeacherUnavailable as error:
+                outcome = self._finish(task_id, node.node_id, "UNKNOWN", str(error))
             except (ValueError, ValidationError) as error:
                 self._fail_claim(work, str(error))
                 for item in self.l3.works(task_id, node.node_id):
@@ -364,6 +450,15 @@ class RecursiveRuntime:
         while (status := self.step(task_id)) == "PROGRESSED":
             pass
         return status
+
+    def _interrupt_claim(self, task_id, node_id, reason):
+        state = self.queue.get_node(task_id, node_id)
+        work_id = state["active_work_item_id"]
+        if work_id and self.queue.get(work_id)["status"] == "CLAIMED":
+            self.queue.interrupt(work_id, error=reason)
+        for work in self.l3.works(task_id, node_id):
+            if work["status"] == "CLAIMED":
+                self.l3.cancel_implementation(work["work_item_id"], reason=reason)
 
     def _fail_claim(self, work, reason):
         if work and self.queue.get(work["work_item_id"])["status"] == "CLAIMED":
@@ -386,6 +481,27 @@ class RecursiveRuntime:
             return
         self._reason(graph, node, work, previous[-1] if previous else None)
 
+    def _unclosed_terminal(self, task_id, graph, events, queue_nodes, *,
+                           reason="root has no verified result"):
+        """Settle a root without closure using the most specific accepted receipt."""
+        states = {item["node_id"]: item for item in queue_nodes}
+        versions = {node.node_id: graph.node_version(node.node_id) for node in graph.nodes}
+        for event in events:
+            node_id = event.get("node_id")
+            if (event["event"] == "STOPPED_NO_PROGRESS"
+                    and event.get("node_version") == versions.get(node_id)):
+                return self._finish(task_id, graph.root_id, "STOPPED_NO_PROGRESS",
+                                    "repeated local state without new evidence")
+        for event in events:
+            node_id = event.get("node_id")
+            state = states.get(node_id)
+            if (event["event"] == "SETTLED" and event.get("outcome") == "INTERRUPTED"
+                    and event.get("node_version") == versions.get(node_id)
+                    and state is not None and state["status"] == "FAILED_TERMINAL"):
+                return self._finish(task_id, graph.root_id, "INTERRUPTED",
+                                    "interrupted dispatch could not be recovered")
+        return self._finish(task_id, graph.root_id, "UNKNOWN", reason)
+
     def _settle_interruption(self, task_id, dispatch):
         node_id = dispatch["node_id"]
         reason = "dispatch interrupted before settlement"
@@ -402,7 +518,8 @@ class RecursiveRuntime:
         for work in self.l3.works(task_id, node_id):
             if work["status"] == "CLAIMED" and work["node_version"] == dispatch["node_version"]:
                 self.l3.cancel_implementation(work["work_item_id"], reason=reason)
-        self._event(task_id, node_id, "SETTLED", dispatch=dispatch["id"], outcome="INTERRUPTED")
+        self._event(task_id, node_id, "SETTLED", dispatch=dispatch["id"], outcome="INTERRUPTED",
+                    node_version=dispatch.get("node_version"))
 
     def _business_failed(self, graph, queue_nodes):
         failed = {item["node_id"] for item in queue_nodes if item["status"] == "FAILED_TERMINAL"}
@@ -420,9 +537,9 @@ class RecursiveRuntime:
         request = {"description": self.store.read(task["input_ref"])["requirements"],
                    "requested_fact": None}
         visible = l0_input(request, observation=None)
-        visible["tools"] = ["project_artifact", *(
+        visible["tools"] = (["project_artifact"] if "project" in node.scope.reads else []) + [
             tool for tool, grant in self.tools.items() if grant.resource in node.scope.reads
-        )]
+        ]
         raw, answer, invocation, _, _ = self._call(
             task_id, node_id, "L0", visible, work=work,
             adapt=lambda raw: l0_answer(raw, request, observed_facts={}, source_refs=()),
@@ -482,8 +599,9 @@ class RecursiveRuntime:
                 "node_version": graph.node_version(node_id), "atomicity": asdict(node.atomicity),
             })
             self._event(task_id, node_id, "DIRECT", invocation_id=invocation, evidence_ref=evidence_ref)
-            return
-        self._admit_split(graph, node, proposal, invocation, candidate=candidate)
+        else:
+            self._admit_split(graph, node, proposal, invocation, candidate=candidate)
+        recursive_primitives.stage_nomination(self, task_id, node_id, invocation, raw)
 
     def _admit_split(self, graph, node, proposal, invocation, *, candidate=None, feedback_ref=None):
         task_id, node_id = graph.task_id, node.node_id
@@ -526,23 +644,43 @@ class RecursiveRuntime:
                     "independent_failure" if receipt["business_status"] == "FAIL" else "feedback")
         return {"feedback_ref": ref, "change_kind": kind}
 
+    @staticmethod
+    def _l2_visible(projection, *, change_kind):
+        return l2_input(projection)
+
+    _l2_output = staticmethod(l2_output)
+
+    def _local_candidate(self, graph, node, role, work, visible, *, adapt, check, before=None):
+        return self._call(graph.task_id, node.node_id, role, visible, work=work, adapt=adapt, before=before)
+
     def _reason(self, graph, node, work, previous):
         task_id, node_id = graph.task_id, node.node_id
         budget = self.l1.rounds.budget(task_id, node_id)
         if budget and (not budget["remaining_rounds"] or budget["status"] != "ACTIVE"):
             raise Stopped("node round budget exhausted")
         allowed = self.l2.primitive_allowlist.get((task_id, node_id, work["node_version"]), ())
-        projected = self.l2.project(task_id, node_id, primitive_refs=tuple(allowed),
-                                    **self._cause(graph, node, previous))
+        cause = self._cause(graph, node, previous)
+        retrieval = {}
+        if self.primitive_projector is not None:
+            allowed, candidates, ref = recursive_primitives.retrieve(
+                self.store, self.primitive_projector, graph, node, work, allowed)
+            retrieval = {"primitive_candidates": candidates}
+            work = {**work, "retrieval_evidence_ref": ref}
+            self._event(task_id, node_id, "PRIMITIVE_RETRIEVED", retrieval_evidence_ref=ref,
+                        work_item_id=work["work_item_id"], node_version=work["node_version"])
+        projected = self.l2.project(task_id, node_id, primitive_refs=tuple(allowed), **cause)
         projection = projected["input"]
-        raw, output, invocation, candidate, tokens = self._call(
-            task_id, node_id, "L2", l2_input(projection), work=work,
-            adapt=lambda raw: l2_output(raw, projection),
+        visible = self._l2_visible(projection, change_kind=cause.get("change_kind"))
+        raw, output, invocation, candidate, tokens = self._local_candidate(
+            graph, node, "L2", work, {**visible, **retrieval},
+            adapt=lambda raw: self._l2_output(raw, projection),
+            check=lambda output: self.l2.check_alternative(graph, node, projection, output),
         )
         semantic_ref = None
         if "behavior" in raw:
             semantic_ref = self._check_behavior(
-                graph, node, raw["behavior"], allowed=allowed, selected=raw.get("primitives", ()),
+                graph, node, raw["behavior"], allowed=allowed,
+                selected=raw["primitives"] if "primitives" in raw else None,
                 invocation=invocation,
             )
         receipt = self.l2.submit(
@@ -551,6 +689,7 @@ class RecursiveRuntime:
             close=("bind" in raw or ("behavior" in raw and "implement" not in raw)),
             tokens_used=tokens,
         )
+        nomination_ref = recursive_primitives.stage_nomination(self, task_id, node_id, invocation, raw)
         round_item = receipt["round"]
         self._event(task_id, node_id, "LOCAL_CHECKED", invocation_id=invocation,
                     receipt_ref=self.store.artifact(receipt), status=receipt["business_status"],
@@ -568,7 +707,8 @@ class RecursiveRuntime:
         budget = self.l1.rounds.budget(task_id, node_id)
         if budget["status"] == "STOPPED_NO_PROGRESS":
             self._fail_claim(work, "repeated local state without new evidence")
-            self._event(task_id, node_id, "STOPPED_NO_PROGRESS", invocation_id=invocation)
+            self._event(task_id, node_id, "STOPPED_NO_PROGRESS", invocation_id=invocation,
+                        node_version=work["node_version"])
             return
         if receipt["request"]:
             gap = receipt["request"]
@@ -605,8 +745,19 @@ class RecursiveRuntime:
                 self._verify_checks(proof)
                 self._implement(graph, node, work, behavior=raw["behavior"],
                                 behavior_ref=self.store.artifact(raw["behavior"]), validator_ref=validator_ref,
-                                semantic_ref=semantic_ref)
-            elif receipt["business_status"] != "FAIL":
+                                semantic_ref=semantic_ref, nomination_ref=nomination_ref)
+            elif receipt["business_status"] == "FAIL":
+                failures = sorted({
+                    str(check["evidence_ref"]) for check in proof.values()
+                    if check.get("verdict") == "FAIL" and check.get("evidence_ref")
+                })
+                self._event(task_id, node_id, "IMPLEMENTATION_DISPATCH", invocation_id=invocation,
+                            status="FLOWBACK", node_version=work["node_version"],
+                            reason_code="independent_failure", failure_evidence_refs=failures)
+            else:
+                self._event(task_id, node_id, "IMPLEMENTATION_DISPATCH", invocation_id=invocation,
+                            status="WAITING_FOR_EVIDENCE", node_version=work["node_version"],
+                            reason_code="checks_incomplete")
                 self._event(task_id, node_id, "IMPLEMENTATION_WAITING_FOR_EVIDENCE",
                             invocation_id=invocation)
 
@@ -659,7 +810,8 @@ class RecursiveRuntime:
         used = {binding["primitive"] for binding in bindings}
         if not used <= set(allowed) or (selected is not None and used != set(selected)):
             raise ValueError("behavior Primitive bindings must match authorized candidates")
-        if any(not binding.get("provider_revision") for binding in bindings):
+        if any(type(binding.get("provider_revision")) is not int
+               or binding["provider_revision"] < 1 for binding in bindings):
             raise ValueError("behavior Primitive lacks a verified provider revision")
         bundle_ref = self.store.artifact(behavior)
         evidence_ref = self.store.artifact({"bundle_ref": bundle_ref, "report": report})
@@ -675,7 +827,7 @@ class RecursiveRuntime:
         for check in checks.values():
             if check["verdict"] != "PASS":
                 raise ValueError("completion requires independent passing checks")
-            self.store.read(check["evidence_ref"])
+            self._evidence(check["evidence_ref"])
 
     def _complete(self, graph, node, work, outputs, checks, result_ref):
         self._verify_checks(checks)
@@ -689,36 +841,73 @@ class RecursiveRuntime:
                     work_item_id=work["work_item_id"], outputs=outputs,
                     checks=dict(evidence.passed_checks), graph_revision=graph.revision)
 
+    def _recovery_decision(self, task_id, node_id, request, work, *, observed, refs,
+                           available, lookup_status):
+        visible = l0_input(request, observation=observed.get(request["requested_fact"]))
+        visible["tools"] = available
+        visible["lookup_status"] = lookup_status
+        raw, answer, invocation, _, _ = self._call(
+            task_id, node_id, "L0", visible, work=work,
+            adapt=lambda raw: l0_answer(raw, request, observed_facts=observed, source_refs=refs),
+        )
+        return next(iter(raw)), answer, invocation
+
     def _recover(self, graph, node, request):
         task_id, node_id = graph.task_id, node.node_id
         request_id, fact = request["request_id"], request["requested_fact"]
         work = self.queue.get(request["work_item_id"])
         steps = self.l0.steps(request_id)
+        authorized_tools = [tool for tool, grant in self.tools.items()
+                            if grant.resource in node.scope.reads]
+        project_authorized = "project" in node.scope.reads
         if not steps:
-            available = ["project_artifact"]
-            call_stage = "project"
+            if project_authorized:
+                available = ["project_artifact"]
+                call_stage = "project"
+            else:
+                available = authorized_tools
+                call_stage = "observe"
             observed, refs = {}, ()
+            lookup_status = "pending" if available else "unavailable"
         else:
             latest = steps[-1]
             payload = latest["payload"]
             observed = payload.get("facts", payload.get("result") or {})
             refs = latest["source_refs"] if observed else ()
-            available = [tool for tool, grant in self.tools.items()
-                         if grant.resource in node.scope.reads] if latest["stage"] == "PROJECT_ARTIFACT" and not refs else []
+            available = authorized_tools if latest["stage"] == "PROJECT_ARTIFACT" and not refs else []
             call_stage = "observe"
-        visible = l0_input(request, observation=observed.get(fact))
-        visible["tools"] = available
-        visible["lookup_status"] = steps[-1]["outcome"] if steps else "unqueried"
-        raw, answer, invocation, _, _ = self._call(
-            task_id, node_id, "L0", visible, work=work,
-            adapt=lambda raw: l0_answer(raw, request, observed_facts=observed, source_refs=refs),
+            lookup_status = latest["outcome"]
+            if latest["stage"] == "PROJECT_ARTIFACT" and latest["outcome"] == "not_found":
+                if payload.get("reason") == "conflict":
+                    lookup_status = "conflict"
+            elif latest["stage"] == "AUTHORIZED_TOOL" and latest["outcome"] == "completed":
+                lookup_status = "found" if observed else "unavailable"
+            elif latest["stage"] == "ASK_USER":
+                lookup_status = "pending"
+        action, answer, invocation = self._recovery_decision(
+            task_id, node_id, request, work, observed=observed, refs=refs,
+            available=available, lookup_status=lookup_status,
         )
-        if "lookup" in raw:
+        if action == "lookup":
             tool = answer["tool"]
             if tool not in available or answer["query"]["fact"] != fact:
                 raise ValueError("lookup is outside the offered tools or request fact")
             if call_stage == "project":
-                facts, sources = self.project_artifacts.lookup(task_id, node.scope, fact)
+                try:
+                    facts, sources = self._lookup_project(task_id, node.scope, fact)
+                except ProjectArtifactConflict:
+                    conflict_ref = self.store.artifact(
+                        {"lookup": "project_artifact", "fact": fact, "found": False,
+                         "reason": "conflict", **BOUNDARY}
+                    )
+                    self.l0.record_project_artifact_lookup(
+                        request_id, invocation_id=invocation, outcome="not_found",
+                        source_refs=(conflict_ref,), artifact_refs=(),
+                        payload={"facts": {}, "reason": "conflict"},
+                    )
+                    self._event(task_id, node_id, "TOOL_LOOKUP", request_id=request_id, tool=tool,
+                                sources=[], conflict=True, invocation_id=invocation)
+                    return
                 source_refs = sources or (self.store.artifact(
                     {"lookup": "project_artifact", "fact": fact, "found": False, **BOUNDARY}
                 ),)
@@ -741,16 +930,28 @@ class RecursiveRuntime:
                 )
             self._event(task_id, node_id, "TOOL_LOOKUP", request_id=request_id, tool=tool,
                         sources=list(sources), invocation_id=invocation)
-        elif "fact" in raw:
+        elif action == "fact":
             response = self.l0.respond(request_id, invocation_id=invocation, **answer)
             self._event(task_id, node_id, "DOWNSTREAM_L2", request_id=request_id,
                         invocation_id=invocation, response_id=response["response_id"], source_refs=list(refs),
                         resumed_from_work_item_id=work["work_item_id"],
                         graph_revision=graph.revision, node_version=graph.node_version(node_id))
-        elif "clarify" in raw:
-            if not steps or available or observed:
+        elif action == "clarify":
+            if available or observed or (not steps and project_authorized):
                 raise ValueError("clarification requires exhausted authorized lookup")
-            if latest["stage"] == "PROJECT_ARTIFACT":
+            latest_stage = latest["stage"] if steps else None
+            if latest_stage is None:
+                empty_ref = self.store.artifact(
+                    {"lookup": "project_artifact", "fact": fact, "found": False,
+                     "reason": "scope", **BOUNDARY}
+                )
+                self.l0.record_project_artifact_lookup(
+                    request_id, invocation_id=invocation + ":project", outcome="not_found",
+                    source_refs=(empty_ref,), artifact_refs=(),
+                    payload={"facts": {}, "reason": "absent"},
+                )
+                latest_stage = "PROJECT_ARTIFACT"
+            if latest_stage == "PROJECT_ARTIFACT":
                 policy = self.store.artifact({"kind": "tool_registry_scope_check", "eligible_tools": []})
                 self.l0.record_authorized_tool_result(
                     request_id, invocation_id=invocation + ":policy", tool_ref="local-tool-registry",
@@ -761,6 +962,9 @@ class RecursiveRuntime:
             self.l0.abandon(request_id, reason=answer["reason"], retry=False)
             self._event(task_id, node_id, "L0_STOPPED", request_id=request_id, reason=answer["reason"])
 
+    def _lookup_project(self, task_id, scope, fact):
+        return self.project_artifacts.lookup(task_id, scope, fact)
+
     def respond(self, request_id, *, invocation_id, task_id, node_id, work_item_id,
                 graph_revision, facts, source_refs):
         """Accept externally supplied facts only after a recorded clarification."""
@@ -768,6 +972,7 @@ class RecursiveRuntime:
         if request is None:
             raise KeyError(request_id)
         with self._lock(request["task_id"]):
+            self._validate_route(request["task_id"], self._task(request["task_id"]))
             if not any(step["stage"] == "ASK_USER" for step in self.l0.steps(request_id)):
                 raise ValueError("request has no pending user clarification")
             existing = self.l0.get_response_by_invocation(invocation_id)
@@ -776,7 +981,10 @@ class RecursiveRuntime:
             if set(facts) != {request["requested_fact"]}:
                 raise ValueError("clarification must answer exactly the requested fact")
             for ref in source_refs:
-                self.store.read(ref)
+                try:
+                    self.store.read(ref)
+                except OSError as error:
+                    raise ValueError("clarification evidence is unavailable") from error
             response = self.l0.respond(
                 request_id, invocation_id=invocation_id, task_id=task_id, node_id=node_id,
                 work_item_id=work_item_id, graph_revision=graph_revision, facts=facts,
@@ -789,19 +997,25 @@ class RecursiveRuntime:
             return response
 
     def _implement(self, graph, node, work, *, behavior=None, behavior_ref=None, validator_ref=None,
-                   semantic_ref=None):
+                   semantic_ref=None, nomination_ref=None):
         task_id, node_id = graph.task_id, node.node_id
         if self.implementation_order is None or self.implementation_check is None:
+            self._event(task_id, node_id, "IMPLEMENTATION_DISPATCH",
+                        status="STOPPED", reason_code="implementation_adapter_unavailable",
+                        node_version=work["node_version"])
             raise ValueError("no trusted local implementation order/checker")
         order = self.implementation_order(graph, node)
         if order is None:
+            self._event(task_id, node_id, "IMPLEMENTATION_DISPATCH",
+                        status="STOPPED", reason_code="no_authorization",
+                        node_version=work["node_version"])
             raise ValueError("no authorization for local implementation")
         if behavior_ref is None:
             behavior_ref = order["behavior_ref"]
-            behavior = self.store.read(behavior_ref)
+            behavior = self._evidence(behavior_ref)
             behavior_evidence = tuple(order["evidence_refs"])
             for ref in behavior_evidence:
-                self.store.read(ref)
+                self._evidence(ref)
             if not behavior_evidence:
                 raise ValueError("direct implementation requires independent behavior evidence")
             semantic_ref = self._check_behavior(
@@ -811,22 +1025,50 @@ class RecursiveRuntime:
             behavior_evidence += (semantic_ref,)
         else:
             behavior_evidence = (validator_ref, semantic_ref)
+        authorization = order["authorization"]
+        self._event(task_id, node_id, "IMPLEMENTATION_DISPATCH",
+                    status="READY", node_version=work["node_version"],
+                    behavior_ref=behavior_ref, semantic_ref=semantic_ref,
+                    validator_refs=[ref for ref in (validator_ref, semantic_ref) if ref],
+                    authorization_ref=getattr(authorization, "authority_ref", None))
         visible = l3_input(
             goal=node.contract, behavior=behavior,
             boundary={"reads": list(node.scope.reads), "writes": list(node.scope.writes)},
             artifact_kind=order["artifact_kind"], dependencies=graph.dependency_outputs(node_id),
             local_checks=node.verification_conditions,
+            implementation_contract=order.get("implementation_contract"),
         )
-        raw, artifact, invocation, candidate, tokens = self._call(
-            task_id, node_id, "L3", visible, work=work,
+        claim = {
+            "worker": "recursive", "task_id": task_id, "node_id": node_id,
+            "behavior_ref": behavior_ref, "behavior_verified": True,
+            "behavior_evidence_refs": behavior_evidence, "authorization": authorization,
+            "expected_graph_revision": graph.revision,
+        }
+        first = []
+
+        def reserve(db, invocation):
+            result = self.l3._claim_in_tx(db, invocation_id=invocation, **claim)
+            first.append(result[0])
+            return result
+
+        def check_alternative(artifact):
+            ref = self.store.artifact(artifact)
+            checked = self.implementation_check(visible, artifact, ref)
+            grant = self.l3._authorization(authorization)
+            if (not set(checked["writes"]) <= set(grant.writes)
+                    or set(checked["outputs"]) != {port.name for port in node.outputs}
+                    or any(output != ref for output in checked["outputs"].values())):
+                raise ValueError("implementation candidate escaped its verified scope")
+            return checked["checks"]
+
+        raw, artifact, invocation, candidate, tokens = self._local_candidate(
+            graph, node, "L3", work, visible,
             adapt=lambda raw: l3_candidate(raw, artifact_kind=order["artifact_kind"]),
-            before=lambda db, invocation: self.l3._claim_in_tx(
-                db, worker="recursive", task_id=task_id, node_id=node_id, invocation_id=invocation,
-                behavior_ref=behavior_ref, behavior_verified=True,
-                behavior_evidence_refs=behavior_evidence, authorization=order["authorization"],
-                expected_graph_revision=graph.revision,
-            ),
+            check=check_alternative, before=reserve,
         )
+        if first[0]["invocation_id"] != invocation:
+            self.l3.cancel_implementation(first[0]["work_item_id"], reason="alternate candidate selected")
+            self.l3.claim_implementation(invocation_id=invocation, **claim)
         l3_work = next(item for item in self.l3.works(task_id, node_id)
                        if item["invocation_id"] == invocation)
         artifact_ref = self.store.artifact(artifact)
@@ -839,7 +1081,7 @@ class RecursiveRuntime:
         needed = set(node.verification_conditions).union(*(d.checks for d in node.obligations))
         passed = set(checks) == needed and all(value["verdict"] == "PASS" for value in checks.values())
         for check in checks.values():
-            self.store.read(check["evidence_ref"])
+            self._evidence(check["evidence_ref"])
         args = {
             "writes": checked["writes"], "patch_refs": (artifact_ref,),
             "local_checks": {key: value["evidence_ref"] for key, value in checks.items()},
@@ -854,6 +1096,18 @@ class RecursiveRuntime:
                 return
             args.update(failure_class="behavior", failure_evidence_refs=failures,
                         responsible_node_id=node_id, reason="independent local implementation check failed")
+        else:
+            outputs = checked["outputs"]
+            if any(ref != artifact_ref for ref in outputs.values()):
+                self._event(task_id, node_id, "OUTPUT_BINDING_REJECTED", invocation_id=invocation,
+                            node_version=work["node_version"], artifact_ref=artifact_ref,
+                            outputs=outputs, local_verification="PASS",
+                            reason_code="OUTPUT_BINDING_REJECTED")
+                self.l3.cancel_implementation(
+                    l3_work["work_item_id"],
+                    reason="output binding rejected: implementation output is not the verified artifact",
+                )
+                raise ValueError("implementation output is not the verified artifact")
         cause = ({"change_kind": "feedback", "change_ref": validator_ref, "feedback_ref": validator_ref}
                  if validator_ref else {})
         result = self.l3.submit_implementation(l3_work["work_item_id"], args, **cause)
@@ -862,8 +1116,8 @@ class RecursiveRuntime:
                     flowback_id=result["flowback_id"], node_version=work["node_version"],
                     validator_refs=list(args["local_checks"].values()))
         if passed:
-            outputs = checked["outputs"]
-            for ref in outputs.values():
-                if ref != artifact_ref:
-                    raise ValueError("implementation output is not the verified artifact")
-            self._complete(graph, node, work, outputs, checks, artifact_ref)
+            recursive_primitives.implementation_feedback(
+                self, graph, node, invocation, order, artifact_ref, checks, nomination_ref,
+                verified_writes=checked["writes"],
+            )
+            self._complete(graph, node, work, checked["outputs"], checks, artifact_ref)

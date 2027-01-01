@@ -286,6 +286,26 @@ class NodeQueueTests(unittest.TestCase):
         self.assertEqual(finalized["status"], "FAILED_TERMINAL")
         self.assertEqual(queue.get_node("task2", "solo")["status"], "FAILED_TERMINAL")
 
+    def test_interrupt_settles_claimed_work_as_interrupted_terminal(self):
+        queue = NodeQueue(self.store, run_id="run")
+        queue.create_graph("task", (node("solo"),))
+        work = queue.claim(worker="w1", task_id="task", node_id="solo")
+        interrupted = queue.interrupt(
+            work["work_item_id"], error="dispatch interrupted before settlement",
+        )
+        self.assertEqual(interrupted["status"], "INTERRUPTED")
+        self.assertIn("dispatch interrupted", interrupted["error"])
+        item = queue.get(work["work_item_id"])
+        self.assertEqual(item["status"], "INTERRUPTED")
+        self.assertEqual(queue.get_node("task", "solo")["status"], "FAILED_TERMINAL")
+        self.assertEqual(queue.get_node("task", "solo")["reason"], "INTERRUPTED")
+        self.assertTrue(any(event["event"] == "INTERRUPTED"
+                            for event in queue.events("task")))
+        with self.assertRaisesRegex(ValueError, "claimed work"):
+            queue.interrupt(work["work_item_id"], error="second interruption")
+        with self.assertRaisesRegex(ValueError, "not dispatchable"):
+            queue.claim(worker="w2", task_id="task", node_id="solo")
+
     def test_done_is_not_verified_until_evidence_is_recorded(self):
         queue = NodeQueue(self.store, run_id="run")
         queue.create_graph("task", pipeline())

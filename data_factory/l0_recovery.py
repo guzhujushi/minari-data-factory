@@ -121,11 +121,9 @@ def _normalise_facts(facts):
     if facts is None:
         raise ValueError("facts must be nonempty factual data")
     value = _json_value("facts", facts)
-    if not isinstance(value, (dict, list)) or not value:
-        raise ValueError("facts must be a nonempty object or list")
+    if not isinstance(value, dict) or not value:
+        raise ValueError("facts must be a nonempty object")
     _check_factual_keys(value)
-    if isinstance(value, list) and any(not isinstance(item, dict) or not item for item in value):
-        raise ValueError("fact list entries must be nonempty objects")
     return value
 
 
@@ -786,6 +784,16 @@ class L0Recovery:
                 if not isinstance(artifact_refs, list) or not artifact_refs:
                     raise ValueError("found project artifact lookup requires artifact_refs")
                 _source_refs(artifact_refs)
+            else:
+                if artifact_refs:
+                    raise ValueError(
+                        "not_found project artifact lookup forbids artifact_refs"
+                    )
+                reason_value = payload_value.get("reason")
+                if reason_value is not None and reason_value not in ("absent", "conflict"):
+                    raise ValueError(
+                        "project artifact not_found reason must be absent or conflict"
+                    )
         elif stage == "AUTHORIZED_TOOL":
             if outcome not in _TOOL_OUTCOMES:
                 raise ValueError("tool outcome must be completed, unavailable, denied or error")
@@ -927,6 +935,30 @@ class L0Recovery:
             return None, L0QueryOrderRejected(
                 reason, event_id=event["event_id"], detail=event["detail"],
             )
+        if stage == "PROJECT_ARTIFACT" and "PROJECT_ARTIFACT" in prior_stages:
+            event = self._log_event(
+                db, task_id=task_id, node_id=node_id, request_id=request_id,
+                event="L0_STEP_REJECTED",
+                detail={"invocation_id": invocation_id, "stage": stage,
+                        "reason": "project artifact lookup is recorded once per request"},
+                now=now,
+            )
+            return None, L0RecoveryError(
+                "project artifact lookup is recorded once per request",
+                event_id=event["event_id"], detail=event["detail"],
+            )
+        if stage == "ASK_USER" and "ASK_USER" in prior_stages:
+            event = self._log_event(
+                db, task_id=task_id, node_id=node_id, request_id=request_id,
+                event="L0_STEP_REJECTED",
+                detail={"invocation_id": invocation_id, "stage": stage,
+                        "reason": "a clarification is already recorded for this request"},
+                now=now,
+            )
+            return None, L0RecoveryError(
+                "a clarification is already recorded for this request",
+                event_id=event["event_id"], detail=event["detail"],
+            )
 
         refs = prepared["source_refs"]
         if not refs and allow_empty_source:
@@ -1033,6 +1065,113 @@ class L0Recovery:
         return error_type(reason, event_id=event_row["event_id"],
                           detail=event_row["detail"])
 
+    def _response_payload(self, db, request, *, facts, source_refs,
+                          source_metadata, extra):
+        if extra:
+            fields = sorted(extra)
+            forbidden = [key for key in fields if _is_forbidden_key(key)]
+            reason = ("forbidden conclusion/answer field" if forbidden
+                      else "unknown response field")
+            raise ValueError(reason)
+        facts_value = _normalise_facts(facts)
+        refs_value = _source_refs(source_refs)
+        metadata_value = _normalise_source_metadata(source_metadata)
+        steps = self._steps_for_request(db, request["request_id"])
+        step_refs = {ref for step in steps for ref in step["source_refs"]}
+        reply_only_refs = set(refs_value) - step_refs
+        has_clarification = any(step["stage"] == "ASK_USER" for step in steps)
+        if reply_only_refs and not has_clarification:
+            raise ValueError(
+                "response source_refs must come from recorded investigation steps"
+            )
+        requested_fact = request["requested_fact"]
+        if requested_fact is not None:
+            if set(facts_value) != {requested_fact}:
+                raise ValueError("facts must contain exactly the requested fact")
+            for step in steps:
+                payload = step["payload"]
+                for container_key in ("facts", "result"):
+                    observed = payload.get(container_key)
+                    if (isinstance(observed, dict)
+                            and requested_fact in observed
+                            and canonical(facts_value[requested_fact])
+                            != canonical(observed[requested_fact])):
+                        raise ValueError(
+                            "fact value does not match the recorded observation"
+                        )
+        else:
+            for step in steps:
+                payload = step["payload"]
+                for container_key in ("facts", "result"):
+                    observed = payload.get(container_key)
+                    if not isinstance(observed, dict):
+                        continue
+                    for name, value in facts_value.items():
+                        if (name in observed
+                                and canonical(value) != canonical(observed[name])):
+                            raise ValueError(
+                                "fact value does not match the recorded observation"
+                            )
+        inherited = self._inherit_source_metadata(db, request["request_id"], refs_value)
+        inherited_by_ref = {}
+        for entry in inherited:
+            inherited_by_ref.setdefault(entry["source_ref"], []).append(entry)
+        if metadata_value is None:
+            metadata_value = tuple(inherited)
+        else:
+            meta_refs = {item["source_ref"] for item in metadata_value}
+            if not meta_refs.issubset(set(refs_value)):
+                raise ValueError(
+                    "source_metadata must reference response source_refs"
+                )
+            seen = set()
+            for index, item in enumerate(metadata_value):
+                unknown = set(item) - {"source_ref", "license", "permissions"}
+                if unknown:
+                    raise ValueError(
+                        "source_metadata[%d] has unknown fields: %s"
+                        % (index, sorted(unknown))
+                    )
+                ref = item["source_ref"]
+                if ref in seen:
+                    raise ValueError("source_metadata contains duplicate source_ref")
+                seen.add(ref)
+                if ref in inherited_by_ref:
+                    normalized = {
+                        "source_ref": ref,
+                        "license": item.get("license"),
+                        "permissions": item.get("permissions"),
+                    }
+                    if not any(
+                        canonical(normalized) == canonical(entry)
+                        for entry in inherited_by_ref[ref]
+                    ):
+                        raise ValueError(
+                            "source_metadata must inherit tool license/permissions unchanged"
+                        )
+                elif ref in reply_only_refs and has_clarification:
+                    continue
+                elif (item.get("license") is not None
+                      or item.get("permissions") is not None):
+                    raise ValueError(
+                        "source_metadata must match the recorded source metadata"
+                    )
+            for entry in inherited:
+                if not any(
+                    item["source_ref"] == entry["source_ref"]
+                    and item.get("license") == entry["license"]
+                    and item.get("permissions") == entry["permissions"]
+                    for item in metadata_value
+                ):
+                    raise ValueError(
+                        "source_metadata must inherit tool license/permissions unchanged"
+                    )
+        return {
+            "facts": facts_value,
+            "source_refs": refs_value,
+            "source_metadata": metadata_value,
+        }
+
     def _validate_response(self, *, request_id, invocation_id, task_id, node_id,
                            work_item_id, graph_revision, facts, source_refs,
                            source_metadata, extra):
@@ -1043,43 +1182,45 @@ class L0Recovery:
             db.execute("BEGIN IMMEDIATE")
             request = self._get_request(db, request_id)
             if request is None:
-                error = KeyError(request_id)
-            elif extra:
-                fields = sorted(extra)
-                forbidden = [key for key in fields if _is_forbidden_key(key)]
-                reason = ("forbidden conclusion/answer field" if forbidden
-                          else "unknown response field")
+                return None, KeyError(request_id), None
+            if task_id != request["task_id"]:
                 error = self._record_rejection(
                     db, request, invocation_id=invocation_id,
-                    event="L0_RESPONSE_REJECTED", reason=reason,
-                    detail={"fields": fields, "forbidden_fields": forbidden},
-                    error_type=L0ResponseRejected,
+                    event="L0_WAKE_REJECTED_TASK_MISMATCH",
+                    reason="response task_id does not match request",
+                    detail={"request_task_id": request["task_id"],
+                            "response_task_id": task_id},
+                    error_type=L0WakeRejected,
                 )
-            else:
+                return None, error, None
+            if node_id != request["node_id"]:
+                error = self._record_rejection(
+                    db, request, invocation_id=invocation_id,
+                    event="L0_WAKE_REJECTED_NODE_MISMATCH",
+                    reason="response node_id does not match request",
+                    detail={"request_node_id": request["node_id"],
+                            "response_node_id": node_id},
+                    error_type=L0WakeRejected,
+                )
+                return None, error, None
+            if work_item_id != request["work_item_id"]:
+                error = self._record_rejection(
+                    db, request, invocation_id=invocation_id,
+                    event="L0_WAKE_REJECTED_WORK_ITEM_MISMATCH",
+                    reason="response work_item_id does not match request",
+                    detail={"request_work_item_id": request["work_item_id"],
+                            "response_work_item_id": work_item_id},
+                    error_type=L0WakeRejected,
+                )
+                return None, error, None
+
+            existing = self._get_response_by_invocation(db, invocation_id)
+            if existing is not None:
                 try:
-                    facts_value = _normalise_facts(facts)
-                    refs_value = _source_refs(source_refs)
-                    metadata_value = _normalise_source_metadata(source_metadata)
-                    inherited_metadata = self._inherit_source_metadata(
-                        db, request_id, refs_value,
+                    payload = self._response_payload(
+                        db, request, facts=facts, source_refs=source_refs,
+                        source_metadata=source_metadata, extra=extra,
                     )
-                    if metadata_value is not None:
-                        meta_refs = {item["source_ref"] for item in metadata_value}
-                        if not meta_refs.issubset(set(refs_value)):
-                            raise ValueError(
-                                "source_metadata must reference response source_refs"
-                            )
-                        for inherited in inherited_metadata:
-                            if not any(
-                                item["source_ref"] == inherited["source_ref"]
-                                and "license" in item and "permissions" in item
-                                and item["license"] == inherited["license"]
-                                and item["permissions"] == inherited["permissions"]
-                                for item in metadata_value
-                            ):
-                                raise ValueError(
-                                    "source_metadata must inherit tool license/permissions unchanged"
-                                )
                 except ValueError as exc:
                     error = self._record_rejection(
                         db, request, invocation_id=invocation_id,
@@ -1087,95 +1228,77 @@ class L0Recovery:
                         error_type=L0ResponseRejected,
                     )
                 else:
-                    if metadata_value is None:
-                        metadata_value = inherited_metadata
-                    existing = self._get_response_by_invocation(db, invocation_id)
-                    if existing is not None:
-                        if self._same_response(
-                            existing, response_invocation_id=invocation_id,
-                            request_id=request_id, task_id=task_id, node_id=node_id,
-                            work_item_id=work_item_id, graph_revision=graph_revision,
-                            facts=facts_value, source_refs=refs_value,
-                            source_metadata=metadata_value,
-                        ):
-                            value = existing
-                        else:
-                            error = self._record_rejection(
-                                db, request, invocation_id=invocation_id,
-                                event="L0_RESPONSE_CONFLICT",
-                                reason="response invocation already recorded with different payload",
-                                detail={"existing_response_id": existing["response_id"]},
-                                error_type=L0InvocationConflict,
-                            )
-                    elif request["status"] != "WAITING":
-                        error = self._record_rejection(
-                            db, request, invocation_id=invocation_id,
-                            event="L0_WAKE_REJECTED_ALREADY_RESOLVED",
-                            reason="request is not WAITING; response already settled",
-                            error_type=L0WakeRejected,
-                        )
-                    elif task_id != request["task_id"]:
-                        error = self._record_rejection(
-                            db, request, invocation_id=invocation_id,
-                            event="L0_WAKE_REJECTED_TASK_MISMATCH",
-                            reason="response task_id does not match request",
-                            detail={"request_task_id": request["task_id"],
-                                    "response_task_id": task_id},
-                            error_type=L0WakeRejected,
-                        )
-                    elif node_id != request["node_id"]:
-                        error = self._record_rejection(
-                            db, request, invocation_id=invocation_id,
-                            event="L0_WAKE_REJECTED_NODE_MISMATCH",
-                            reason="response node_id does not match request",
-                            detail={"request_node_id": request["node_id"],
-                                    "response_node_id": node_id},
-                            error_type=L0WakeRejected,
-                        )
-                    elif work_item_id != request["work_item_id"]:
-                        error = self._record_rejection(
-                            db, request, invocation_id=invocation_id,
-                            event="L0_WAKE_REJECTED_WORK_ITEM_MISMATCH",
-                            reason="response work_item_id does not match request",
-                            detail={"request_work_item_id": request["work_item_id"],
-                                    "response_work_item_id": work_item_id},
-                            error_type=L0WakeRejected,
-                        )
+                    if self._same_response(
+                        existing, response_invocation_id=invocation_id,
+                        request_id=request_id, task_id=task_id, node_id=node_id,
+                        work_item_id=work_item_id, graph_revision=graph_revision,
+                        facts=payload["facts"], source_refs=payload["source_refs"],
+                        source_metadata=payload["source_metadata"],
+                    ):
+                        value = existing
                     else:
-                        graph = self.graphs.load(request["task_id"])
-                        if (graph_revision != request["graph_revision"]
-                                or graph is None
-                                or graph.revision != request["graph_revision"]
-                                or graph.node_version(request["node_id"])
-                                != request["node_version"]):
-                            error = self._record_rejection(
-                                db, request, invocation_id=invocation_id,
-                                event="L0_WAKE_REJECTED_STALE_REVISION",
-                                reason="response or request graph revision is stale",
-                                detail={"request_graph_revision": request["graph_revision"],
-                                        "response_graph_revision": graph_revision,
-                                        "current_graph_revision": (
-                                            graph.revision if graph is not None else None
-                                        )},
-                                error_type=L0WakeRejected,
-                            )
-                        else:
-                            steps = self._steps_for_request(db, request_id)
-                            if not any(
-                                item["stage"] == "PROJECT_ARTIFACT" for item in steps
-                            ):
-                                error = self._record_rejection(
-                                    db, request, invocation_id=invocation_id,
-                                    event="L0_RESPONSE_REJECTED",
-                                    reason="project artifact lookup required before response",
-                                    error_type=L0ResponseRejected,
-                                )
-                            else:
-                                ready = {
-                                    "request": request, "facts": facts_value,
-                                    "source_refs": refs_value,
-                                    "source_metadata": metadata_value,
-                                }
+                        error = self._record_rejection(
+                            db, request, invocation_id=invocation_id,
+                            event="L0_RESPONSE_CONFLICT",
+                            reason="response invocation already recorded with different payload",
+                            detail={"existing_response_id": existing["response_id"]},
+                            error_type=L0InvocationConflict,
+                        )
+                return value, error, None
+
+            if request["status"] != "WAITING":
+                error = self._record_rejection(
+                    db, request, invocation_id=invocation_id,
+                    event="L0_WAKE_REJECTED_ALREADY_RESOLVED",
+                    reason="request is not WAITING; response already settled",
+                    error_type=L0WakeRejected,
+                )
+                return None, error, None
+            graph = self.graphs.load(request["task_id"])
+            if (graph_revision != request["graph_revision"]
+                    or graph is None
+                    or graph.revision != request["graph_revision"]
+                    or graph.node_version(request["node_id"])
+                    != request["node_version"]):
+                error = self._record_rejection(
+                    db, request, invocation_id=invocation_id,
+                    event="L0_WAKE_REJECTED_STALE_REVISION",
+                    reason="response or request graph revision is stale",
+                    detail={"request_graph_revision": request["graph_revision"],
+                            "response_graph_revision": graph_revision,
+                            "current_graph_revision": (
+                                graph.revision if graph is not None else None
+                            )},
+                    error_type=L0WakeRejected,
+                )
+                return None, error, None
+
+            steps = self._steps_for_request(db, request_id)
+            if not any(item["stage"] == "PROJECT_ARTIFACT" for item in steps):
+                error = self._record_rejection(
+                    db, request, invocation_id=invocation_id,
+                    event="L0_RESPONSE_REJECTED",
+                    reason="project artifact lookup required before response",
+                    error_type=L0ResponseRejected,
+                )
+            else:
+                try:
+                    payload = self._response_payload(
+                        db, request, facts=facts, source_refs=source_refs,
+                        source_metadata=source_metadata, extra=extra,
+                    )
+                except ValueError as exc:
+                    error = self._record_rejection(
+                        db, request, invocation_id=invocation_id,
+                        event="L0_RESPONSE_REJECTED", reason=str(exc),
+                        error_type=L0ResponseRejected,
+                    )
+                else:
+                    ready = {
+                        "request": request, "facts": payload["facts"],
+                        "source_refs": payload["source_refs"],
+                        "source_metadata": payload["source_metadata"],
+                    }
         if error is not None:
             return None, error, None
         return value, None, ready
@@ -1347,7 +1470,25 @@ class L0Recovery:
         if (work["status"] == "FAILED_RETRYABLE" and node["status"] == "FAILED_RETRYABLE"
                 and work["node_version"] == node["node_version"]):
             if retry:
-                self.queue.retry(work["work_item_id"])
+                try:
+                    self.queue.retry(work["work_item_id"])
+                except ValueError as exc:
+                    # A retry that the queue rejects (for example exhausted claim
+                    # budget) must not leave a half-settled FAILED_RETRYABLE node.
+                    terminal_reason = (
+                        f"L0 abandoned without retry: {reason} ({exc})"
+                    )
+                    self.queue.finalize_failure(
+                        work["work_item_id"], error=terminal_reason,
+                    )
+                    with closing(self.store.connect()) as db, db:
+                        db.execute("BEGIN IMMEDIATE")
+                        self._log_event(
+                            db, task_id=task_id, node_id=node_id,
+                            request_id=request_id, event="L0_RETRY_BLOCKED",
+                            detail={"reason": reason, "error": str(exc),
+                                    "terminal": True},
+                        )
             else:
                 self.queue.finalize_failure(work["work_item_id"], error=reason)
 

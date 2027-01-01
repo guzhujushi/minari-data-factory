@@ -18,14 +18,20 @@ from __future__ import annotations
 
 import argparse
 from contextlib import closing
+from collections import Counter
 import hashlib
+import os
 import re
+import shutil
 import sqlite3
+import tempfile
+import unicodedata
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
 from .common.schema import ROOT, canonical, digest, parse
 from .l3_composition import contains_private_failure_value, public_failure_observation
+from .role_schema import VERSION as ROLE_SCHEMA_VERSION
 
 SCHEMA_VERSION = "rd10-node-view-0.1"
 EXPORT_SCHEMA_VERSION = "rd10-node-export-0.1"
@@ -36,7 +42,18 @@ ROW_LABELS = (
     "negative_local_failure",
     "diagnostic_gap",
     "quarantine",
+    "unknown",
+    "unverified",
+    "stopped_budget",
+    "stopped_no_progress",
+    "stopped",
+    "interrupted",
 )
+SOURCE_SCHEMA_VERSIONS = (ROLE_SCHEMA_VERSION,)
+_L0_NULL_REASONS = {
+    "round": "l0_role_has_no_round",
+    "attempt": "l0_role_has_no_attempt",
+}
 BOUNDARY = {
     "training_eligible": False,
     "production_enabled": False,
@@ -490,6 +507,8 @@ def _l2_rows(reader: _StoreReader) -> list[dict]:
                 issues.append("missing_feedback_ref")
             elif feedback_ref not in prev_validators:
                 issues.append("feedback_ref_not_prior_validator")
+        elif round_no is not None and int(round_no) == 1 and feedback_ref:
+            issues.append("first_round_feedback_forbidden")
         if feedback_ref:
             block = visible.get("feedback") if isinstance(visible.get("feedback"), dict) else None
             if not block or block.get("ref") != feedback_ref:
@@ -750,6 +769,13 @@ def _l0_rows(reader: _StoreReader) -> list[dict]:
         row["request_id"]: row for row in reader.rows(
             "SELECT * FROM l0_rec_responses WHERE run_id=?", (reader.run_id,))
     }
+    try:
+        abandoned = {
+            row["request_id"]: row for row in reader.rows(
+                "SELECT request_id, reason, created_at FROM l0_rec_abandonments")
+        }
+    except sqlite3.OperationalError:
+        abandoned = {}
     gap_triggers: dict[tuple[str, str, str], dict] = {}
     for submission in reader.rows(
             "SELECT * FROM l2_reason_submissions WHERE run_id=?", (reader.run_id,)):
@@ -769,12 +795,15 @@ def _l0_rows(reader: _StoreReader) -> list[dict]:
         node_id = request_row["node_id"]
         steps = steps_by_request.get(request_id, [])
         response = responses.get(request_id)
-        if request_row.get("status") != "WOKEN":
+        abandoned_row = abandoned.get(request_id)
+        status = "ABANDONED" if abandoned_row is not None else request_row.get("status")
+        if status == "WOKEN":
+            if response is None:
+                issues.append("missing_l0_response")
+        elif status != "ABANDONED":
             issues.append("l0_not_woken")
         if not steps:
             issues.append("missing_l0_steps")
-        if response is None:
-            issues.append("missing_l0_response")
         step_payloads = [
             {
                 "step_id": step["step_id"],
@@ -792,10 +821,20 @@ def _l0_rows(reader: _StoreReader) -> list[dict]:
             for step in steps
         ]
         verdict = (
-            "PASS" if request_row.get("status") == "WOKEN"
+            "PASS" if status == "WOKEN"
             and response is not None and bool(steps) else "UNKNOWN"
         )
-        validator_refs = ["l0_rec_steps:" + str(step["step_id"]) for step in steps]
+        step_refs = ["l0_rec_steps:" + str(step["step_id"]) for step in steps]
+        l0_block = {
+            "request_id": request_id,
+            "request_invocation_id": request_row.get("request_invocation_id"),
+            "action_seq": 1,
+            "step_refs": step_refs,
+            "response_id": (response or {}).get("response_id"),
+            "wake_ref": (
+                "l0-response:" + str(response["response_id"]) if response is not None else None
+            ),
+        }
         request_input = {
             "request_id": request_id,
             "request_invocation_id": request_row.get("request_invocation_id"),
@@ -840,6 +879,8 @@ def _l0_rows(reader: _StoreReader) -> list[dict]:
             "work_item_id": request_row.get("work_item_id"),
             "round": None,
             "attempt": None,
+            "null_reasons": dict(_L0_NULL_REASONS),
+            "l0": l0_block,
             "invocation_id": request_row.get("request_invocation_id"),
             "call_id": None,
             "feedback_ref": None,
@@ -848,15 +889,17 @@ def _l0_rows(reader: _StoreReader) -> list[dict]:
             "change_ref": None,
             "input_refs": [],
             "output_refs": [response_output["response_id"]] if response_output else [],
-            "validator_refs": validator_refs,
+            "validator_refs": [],
             "request_ref": None,
             "response_ref": None,
             "input": {"request": request_input, "steps": step_payloads},
             "output": response_output,
             "validator": {
-                "kind": "l0_recovery_steps",
+                "kind": "l0_recovery_trace",
+                "request_id": request_id,
+                "step_refs": step_refs,
                 "verdict": verdict,
-                "status": request_row.get("status"),
+                "status": status,
                 "response_present": response is not None,
                 "response_kind": (response or {}).get("response_kind"),
                 "steps": step_payloads,
@@ -869,13 +912,16 @@ def _l0_rows(reader: _StoreReader) -> list[dict]:
                 "node_version": request_row.get("node_version"),
                 "created_at": request_row.get("created_at"),
                 "resolved_at": request_row.get("resolved_at"),
+                "abandoned_reason": (abandoned_row or {}).get("reason"),
+                "abandoned_at": (abandoned_row or {}).get("created_at"),
                 "triggered_by_l2": gap_triggers.get((task_id, node_id, request_row.get("gap_key"))),
             },
             "outcome": {
                 "task_outcome": reader.task_outcomes.get(task_id, "UNKNOWN"),
                 "label": "pending",
                 "positive_candidate": False,
-                "business_status": request_row.get("status"),
+                "business_status": status,
+                "settlement_status": "ABANDONED" if status == "ABANDONED" else None,
                 "node_closed": None,
                 "validator_verdict": verdict,
                 "quarantine_reasons": sorted(set(issues)),
@@ -888,23 +934,38 @@ def _l0_rows(reader: _StoreReader) -> list[dict]:
 
 
 def _finalize_row(row: dict) -> dict:
+    """Derive the closed label from this row's scope, evidence and settlement.
+
+    Priority (NE:D-02): quarantine > local independent FAIL > complete role PASS
+    > accepted settlement notice > unverified > diagnostic gap > unknown.  The
+    task-level ``outcome.task_outcome`` is an audit snapshot only and never drives
+    the label; root failure does not propagate into local role rows.
+    """
     outcome = row["outcome"]
     reasons = list(outcome.get("quarantine_reasons") or [])
-    task_outcome = outcome.get("task_outcome")
     verdict = row["validator"].get("verdict")
     is_gap = row.get("row_kind") == "diagnostic_gap" or row.get("output_kind") == "gap"
+    settlement = outcome.get("settlement_status")
     if reasons:
         label, positive = "quarantine", False
-    elif task_outcome != "PASS":
-        label, positive = "negative_task_failure", False
+    elif verdict == "FAIL":
+        label, positive = "negative_local_failure", False
+    elif verdict == "PASS":
+        label, positive = "positive_candidate", True
+    elif settlement in ("STOPPED_BUDGET", "STOPPED_NO_PROGRESS", "STOPPED", "CANCELLED",
+                        "ABANDONED", "INTERRUPTED"):
+        label = {"STOPPED_BUDGET": "stopped_budget",
+                 "STOPPED_NO_PROGRESS": "stopped_no_progress",
+                 "INTERRUPTED": "interrupted"}.get(settlement, "stopped")
+        positive = False
     elif is_gap:
         label, positive = "diagnostic_gap", False
-    elif verdict != "PASS":
-        label, positive = "negative_local_failure", False
+    elif verdict == "UNKNOWN":
+        label, positive = "unknown", False
     else:
-        label, positive = "positive_candidate", True
+        label, positive = "unverified", False
     outcome["label"] = label
-    outcome["positive_candidate"] = positive
+    outcome["positive_candidate"] = positive is True
     outcome["validator_verdict"] = verdict
     return row
 
@@ -1010,6 +1071,18 @@ def store_denominators(store_roots: Sequence[Path | str]) -> dict:
                                 if (receipt.get("round") or {}).get("feedback_ref"))
             result[rid] = {
                 "store_root": reader.label,
+                "l0_step_ids": sorted(
+                    int(row["step_id"]) for row in reader.rows(
+                        "SELECT step_id FROM l0_rec_steps WHERE run_id=?", (rid,))
+                ),
+                "l1_feedback_refs": sorted(
+                    str(row["ref"]) for row in reader.rows(
+                        "SELECT ref FROM l1_decomp_feedback WHERE run_id=?", (rid,))
+                ),
+                "l3_flowback_ids": sorted(
+                    str(row["flowback_id"]) for row in reader.rows(
+                        "SELECT flowback_id FROM l3_comp_flows WHERE run_id=?", (rid,))
+                ),
                 "scalar": {
                     "rd09_school_calls": sum(school.values()),
                     "l1_decomp_events": _count(reader, "l1_decomp_events", rid),
@@ -1041,6 +1114,27 @@ def reconcile_with_store(store_roots: Sequence[Path | str],
     checks = []
     ok = True
     for rid, denom in denominators.items():
+        exported_l0_steps = set()
+        exported_feedback = set()
+        exported_flows = set()
+        for row in rows:
+            if row["run_id"] != rid:
+                continue
+            if row["layer"] == "L0":
+                refs = list(row.get("validator_refs") or [])
+                for ref in (row.get("l0") or {}).get("step_refs") or []:
+                    refs.append(ref)
+                for ref in refs:
+                    match = _STEP_REF.fullmatch(str(ref))
+                    if match:
+                        exported_l0_steps.add(int(match.group(1)))
+            for ref in (row.get("feedback_ref"), (row.get("feedback_evidence") or {}).get("ref")):
+                if isinstance(ref, str):
+                    exported_feedback.add(ref)
+            if row["layer"] == "L3":
+                flowback = (row.get("provenance") or {}).get("flowback_id")
+                if isinstance(flowback, str):
+                    exported_flows.add(flowback)
         exp = exported.get(rid, {layer: 0 for layer in LAYERS})
         pairs = [
             ("L1", exp.get("L1", 0), denom["scalar"]["l1_decomp_events"], "l1_decomp_events"),
@@ -1067,6 +1161,15 @@ def reconcile_with_store(store_roots: Sequence[Path | str],
                       "l2_reason_submissions.round>1"))
         pairs.append(("L1", exported_l1_rev, denom["l1_revision_rows"],
                       "l1_decomp_events.feedback_ref"))
+        stored_steps = set(denom.get("l0_step_ids") or [])
+        stored_feedback = set(denom.get("l1_feedback_refs") or [])
+        stored_flows = set(denom.get("l3_flowback_ids") or [])
+        pairs.append(("L0", len(exported_l0_steps & stored_steps), len(stored_steps),
+                      "l0_rec_steps"))
+        pairs.append(("L1", len(exported_feedback & stored_feedback), len(stored_feedback),
+                      "l1_decomp_feedback"))
+        pairs.append(("L3", len(exported_flows & stored_flows), len(stored_flows),
+                      "l3_comp_flows"))
         for layer, exported_count, denominator, source in pairs:
             matched = exported_count == denominator
             if not matched:
@@ -1079,6 +1182,77 @@ def reconcile_with_store(store_roots: Sequence[Path | str],
     total_school_calls = sum(d["scalar"]["rd09_school_calls"] for d in denominators.values())
     if total_school_rows != total_school_calls:
         ok = False
+    extra_run_ids = sorted(set(exported) - set(denominators))
+    if extra_run_ids:
+        ok = False
+    unaccounted_store_actions = sum(
+        max(0, check["exported"] - check["denominator"]) for check in checks
+    )
+    missing_expected_records = sum(
+        max(0, check["denominator"] - check["exported"]) for check in checks
+    )
+    orphan_l0_steps = []
+    orphan_l1_feedback = []
+    orphan_l3_flows = []
+    for rid, denom in sorted(denominators.items()):
+        run_rows = [row for row in rows if row["run_id"] == rid]
+        step_refs = set()
+        feedback_refs = set()
+        flow_refs = set()
+        for row in run_rows:
+            if row["layer"] == "L0":
+                refs = list(row.get("validator_refs") or [])
+                for ref in (row.get("l0") or {}).get("step_refs") or []:
+                    refs.append(ref)
+                for ref in refs:
+                    match = _STEP_REF.fullmatch(str(ref))
+                    if match:
+                        step_refs.add(int(match.group(1)))
+            for ref in (row.get("feedback_ref"), (row.get("feedback_evidence") or {}).get("ref")):
+                if isinstance(ref, str):
+                    feedback_refs.add(ref)
+            if row["layer"] == "L3":
+                flowback = (row.get("provenance") or {}).get("flowback_id")
+                if isinstance(flowback, str):
+                    flow_refs.add(flowback)
+        orphan_l0_steps.extend(
+            f"{rid}:l0_rec_steps:{step_id}"
+            for step_id in sorted(set(denom.get("l0_step_ids") or []) - step_refs)
+        )
+        orphan_l1_feedback.extend(
+            f"{rid}:{ref}"
+            for ref in sorted(set(denom.get("l1_feedback_refs") or []) - feedback_refs)
+        )
+        orphan_l3_flows.extend(
+            f"{rid}:{ref}"
+            for ref in sorted(set(denom.get("l3_flowback_ids") or []) - flow_refs)
+        )
+    ids = Counter(str(row.get("export_id")) for row in rows)
+    duplicate_action_identities = sorted(eid for eid, count in ids.items() if count > 1)
+    identity_mismatches = sorted(
+        str(row.get("export_id")) for row in rows
+        if row.get("layer") != row.get("role")
+        or row.get("group_id") != group_id_for(str(row.get("root_task_id")))
+        or row.get("group_split") != split_for_group(str(row.get("group_id")))
+    )
+    unbacked_export_records = sorted(
+        str(row.get("export_id")) for row in rows if row.get("run_id") in extra_run_ids
+    )
+    orphans = {
+        "unbacked_export_records": unbacked_export_records,
+        "unaccounted_store_actions": unaccounted_store_actions,
+        "orphan_l0_steps": orphan_l0_steps,
+        "orphan_l1_feedback": orphan_l1_feedback,
+        "orphan_l3_flows": orphan_l3_flows,
+        "missing_expected_records": missing_expected_records,
+        "duplicate_action_identities": duplicate_action_identities,
+        "version_or_identity_mismatches": identity_mismatches,
+    }
+    total_orphans = sum(
+        len(value) if isinstance(value, list) else int(value) for value in orphans.values()
+    )
+    if total_orphans:
+        ok = False
     return {
         "ok": ok,
         "exported_rows": len(rows),
@@ -1087,8 +1261,37 @@ def reconcile_with_store(store_roots: Sequence[Path | str],
         "run_ids": sorted(denominators),
         "denominators_by_run": denominators,
         "checks": checks,
-        "extra_run_ids_in_export": sorted(set(exported) - set(denominators)),
+        "extra_run_ids_in_export": extra_run_ids,
+        "unexplained_orphans": {"total": total_orphans, **orphans},
     }
+
+
+def _normalized_for_scan(text: str) -> str:
+    """NFKC + casefold + whitespace/newline folding used for defence scanning."""
+    folded = unicodedata.normalize("NFKC", text).casefold()
+    return " ".join(folded.split())
+
+
+def _iter_strings(value: Any):
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, Mapping):
+        for key, item in value.items():
+            if isinstance(key, str):
+                yield key
+            yield from _iter_strings(item)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            yield from _iter_strings(item)
+
+
+def _token_matches(strings: Sequence[str], normalized: Sequence[str], token: str) -> bool:
+    normalized_token = _normalized_for_scan(token)
+    if any(token in text for text in strings):
+        return True
+    return bool(normalized_token) and any(
+        normalized_token in text for text in normalized
+    )
 
 
 def leak_scan(rows: Sequence[Mapping[str, Any]],
@@ -1112,9 +1315,10 @@ def leak_scan(rows: Sequence[Mapping[str, Any]],
         scrubbed = dict(row)
         if row.get("layer") in skipped:
             scrubbed.pop("output", None)
-        text = canonical(scrubbed)
+        strings = list(_iter_strings(scrubbed))
+        folded = [_normalized_for_scan(text) for text in strings]
         for token in tokens:
-            if token in text:
+            if _token_matches(strings, folded, token):
                 matches.append({
                     "export_id": row.get("export_id"),
                     "root_task_id": task,
@@ -1128,6 +1332,26 @@ def leak_scan(rows: Sequence[Mapping[str, Any]],
         "skip_output_layers": sorted(skipped),
         "matches": matches,
     }
+
+
+def _manifest_leak_matches(manifest: Mapping[str, Any],
+                           forbidden_tokens_by_task: Mapping[str, Iterable[str]]) -> list:
+    """Scan the pending manifest with the union of every task and wildcard token."""
+    tokens = {
+        str(token)
+        for items in forbidden_tokens_by_task.values()
+        for token in (items or [])
+        if isinstance(token, str) and token
+    }
+    if not tokens:
+        return []
+    strings = list(_iter_strings(manifest))
+    folded = [_normalized_for_scan(text) for text in strings]
+    return [
+        {"scope": "manifest", "token_digest": digest(token)}
+        for token in sorted(tokens)
+        if _token_matches(strings, folded, token)
+    ]
 
 
 def verify_evidence(rows: Sequence[Mapping[str, Any]],
@@ -1190,7 +1414,9 @@ def verify_evidence(rows: Sequence[Mapping[str, Any]],
                         (reader.run_id, ref)).fetchone()
                     if found is None:
                         errors.append(f"{eid}:missing_l0_response")
-                for ref in row.get("validator_refs") or []:
+                step_refs = list((row.get("l0") or {}).get("step_refs") or [])
+                step_refs.extend(row.get("validator_refs") or [])
+                for ref in step_refs:
                     match = _STEP_REF.fullmatch(str(ref))
                     if not match:
                         errors.append(f"{eid}:invalid_l0_step_ref")
@@ -1266,14 +1492,34 @@ def validate_node_row(row: Mapping[str, Any]) -> list[str]:
     if layer in ("L1", "L2", "L3"):
         if isinstance(row.get("validator_refs"), list) and not row["validator_refs"]:
             errors.append("missing_validator_refs")
+    if layer == "L0":
+        if row.get("round") is not None or row.get("attempt") is not None:
+            errors.append("invalid_l0_round_attempt")
+        null_reasons = row.get("null_reasons")
+        if (not isinstance(null_reasons, dict)
+                or null_reasons.get("round") != _L0_NULL_REASONS["round"]
+                or null_reasons.get("attempt") != _L0_NULL_REASONS["attempt"]):
+            errors.append("invalid_l0_null_reasons")
+    elif "null_reasons" in row:
+        errors.append("unexpected_null_reasons")
+    if layer == "L1":
+        if not isinstance(row.get("round"), int) or row["round"] < 1:
+            errors.append("invalid_l1_round")
+        if not isinstance(row.get("attempt"), int) or row["attempt"] < 1:
+            errors.append("invalid_l1_attempt")
     if layer == "L2":
         round_no = row.get("round")
         if not isinstance(round_no, int) or round_no < 1:
             errors.append("invalid_l2_round")
         elif round_no > 1 and not row.get("feedback_ref"):
             errors.append("multi_round_missing_feedback_ref")
+        elif round_no == 1 and row.get("feedback_ref"):
+            errors.append("first_round_feedback_forbidden")
+        if not isinstance(row.get("attempt"), int) or row["attempt"] < 1:
+            errors.append("invalid_l2_attempt")
     if layer == "L3":
-        if not isinstance(row.get("round"), int) or not isinstance(row.get("attempt"), int):
+        if (not isinstance(row.get("round"), int) or not isinstance(row.get("attempt"), int)
+                or row["round"] < 1 or row["attempt"] < 1):
             errors.append("invalid_l3_round_attempt")
     outcome = row.get("outcome")
     if not isinstance(outcome, dict):
@@ -1291,12 +1537,19 @@ def validate_node_row(row: Mapping[str, Any]) -> list[str]:
         if outcome.get("positive_candidate") is True:
             if outcome.get("label") != "positive_candidate":
                 errors.append("positive_label_mismatch")
-            if outcome.get("task_outcome") != "PASS":
-                errors.append("positive_task_not_pass")
             if isinstance(validator, dict) and validator.get("verdict") != "PASS":
                 errors.append("positive_validator_not_pass")
             if reasons:
                 errors.append("positive_with_quarantine")
+        if outcome.get("label") == "positive_candidate" and outcome.get("positive_candidate") is not True:
+            errors.append("positive_label_mismatch")
+        if outcome.get("label") in ("negative_task_failure", "negative_local_failure"):
+            if isinstance(validator, dict) and validator.get("verdict") != "FAIL":
+                errors.append("negative_label_without_fail")
+            if outcome.get("positive_candidate") is not False:
+                errors.append("positive_flag_mismatch")
+        if outcome.get("label") == "quarantine" and not reasons:
+            errors.append("quarantine_without_reason")
     try:
         expected_id = export_id_for(
             run_id=row["run_id"], layer=layer, root_task_id=row["root_task_id"],
@@ -1312,6 +1565,31 @@ def validate_node_row(row: Mapping[str, Any]) -> list[str]:
 
 def consume_rows(rows: Sequence[Mapping[str, Any]]) -> dict:
     rows = list(rows)
+    id_counts = Counter(str(row.get("export_id")) for row in rows)
+    if any(count > 1 for count in id_counts.values()):
+        excluded = []
+        for row in rows:
+            errors = validate_node_row(row)
+            reasons = sorted(set(errors) | {"duplicate_export_id"})
+            outcome = row.get("outcome") if isinstance(row.get("outcome"), dict) else {}
+            excluded.append({
+                "export_id": row.get("export_id"),
+                "layer": row.get("layer"),
+                "label": outcome.get("label"),
+                "reasons": reasons,
+            })
+        reason_counts: dict[str, int] = {}
+        for item in excluded:
+            for reason in item["reasons"]:
+                reason_counts[reason] = reason_counts.get(reason, 0) + 1
+        return {
+            "positive_rows": [],
+            "positive_count": 0,
+            "positive_by_layer": {layer: 0 for layer in LAYERS},
+            "excluded": excluded,
+            "excluded_count": len(excluded),
+            "excluded_reason_counts": reason_counts,
+        }
     by_l2_round: dict[tuple, Mapping[str, Any]] = {}
     by_l2_node: dict[tuple, list[Mapping[str, Any]]] = {}
     for row in rows:
@@ -1331,11 +1609,14 @@ def consume_rows(rows: Sequence[Mapping[str, Any]]) -> dict:
                 reasons.append("quarantined")
             elif label != "positive_candidate" or outcome.get("positive_candidate") is not True:
                 reasons.append("label:" + str(label))
-            elif outcome.get("task_outcome") != "PASS":
-                reasons.append("task_not_pass")
             elif not isinstance(row.get("validator"), dict) or row["validator"].get("verdict") != "PASS":
                 reasons.append("validator_not_pass")
-            elif not row.get("input") or not row.get("output") or not row.get("validator_refs"):
+            elif not row.get("input") or not row.get("output"):
+                reasons.append("missing_evidence")
+            elif row.get("layer") == "L0":
+                if not (row.get("l0") or {}).get("step_refs"):
+                    reasons.append("missing_evidence")
+            elif not row.get("validator_refs"):
                 reasons.append("missing_evidence")
             else:
                 if (row.get("layer") == "L2"
@@ -1347,10 +1628,10 @@ def consume_rows(rows: Sequence[Mapping[str, Any]]) -> dict:
                         reasons.append("invalid_feedback_link")
                 if row.get("layer") == "L3" and row.get("feedback_ref"):
                     key = (row["run_id"], row["root_task_id"], row["node_id"])
-                    l2_validators = [
-                        ref for item in by_l2_node.get(key, [])
-                        for ref in (item.get("validator_refs") or [])
-                    ]
+                    prior = by_l2_node.get(key, [])
+                    latest = (max(prior, key=lambda item: item.get("round") or 0)
+                              if prior else None)
+                    l2_validators = (latest or {}).get("validator_refs") or []
                     if row["feedback_ref"] not in l2_validators:
                         reasons.append("invalid_l3_feedback_ref")
         if reasons:
@@ -1397,6 +1678,168 @@ def consume_rows(rows: Sequence[Mapping[str, Any]]) -> dict:
     }
 
 
+def export_recursive_retriever(
+    store_root: Path | str, destination: Path | str, *, run_id: str, task_id: str,
+    forbidden_tokens: Mapping[str, Iterable[str]] | None = None,
+) -> dict:
+    """Write a quarantined Retriever view from one reconciled guarded snapshot."""
+    from .recursive_primitives import research_rows
+    from .recursive_production import DIAGNOSTIC, diagnostic_receipt
+
+    root = Path(store_root).resolve()
+
+    def read(ref):
+        return _read_artifact(root, ref)
+
+    with closing(_connect_readonly(root)) as db:
+        db.execute("BEGIN")
+        task = db.execute("SELECT * FROM recursive_tasks WHERE run_id=? AND task_id=?",
+                          (run_id, task_id)).fetchone()
+        if not task or not task["route_ref"]:
+            raise ValueError("Retriever export requires a guarded task")
+        events = [{"id": row["id"], "node_id": row["node_id"], "event": row["event"],
+                   "at": row["at"], **parse(row["payload"])} for row in db.execute(
+            "SELECT id,node_id,event,payload,at FROM recursive_events "
+            "WHERE run_id=? AND task_id=? ORDER BY id", (run_id, task_id),
+        )]
+        receipt = diagnostic_receipt(db, read, run_id=run_id, task_id=task_id, task=task, events=events)
+        rows = list(research_rows(read, events, receipt["calls"], run_id=run_id, task_id=task_id,
+                                  source_kind=receipt["source_kind"]))
+    leak = (leak_scan(rows, forbidden_tokens, skip_output_layers=())
+            if forbidden_tokens is not None else {"status": "NOT_RUN"})
+    if leak["status"] == "FAIL":
+        raise ValueError("Retriever view failed the leak scan")
+    rendered = "".join(canonical(row) + "\n" for row in rows)
+    with Path(destination).open("x", encoding="utf-8") as handle:
+        handle.write(rendered)
+    return {"row_count": len(rows), "candidate_count": sum(len(row["candidates"]) for row in rows),
+            "leak_check": leak, "sha256": hashlib.sha256(rendered.encode()).hexdigest(), **DIAGNOSTIC}
+
+
+def export_recursive_scoring(
+    store_root: Path | str, destination: Path | str, *, run_id: str, task_id: str, view: str,
+    forbidden_tokens: Mapping[str, Iterable[str]] | None = None,
+) -> dict:
+    """Export one isolated scoring view from a reconciled guarded snapshot."""
+    from . import incompleteness, recursive_scoring, scoring_material
+    from .recursive_production import DIAGNOSTIC, diagnostic_receipt
+
+    if view not in recursive_scoring.DIMENSIONS:
+        raise ValueError("unknown scoring view")
+    root = Path(store_root).resolve()
+
+    def read(ref):
+        return _read_artifact(root, ref)
+
+    with closing(_connect_readonly(root)) as db:
+        db.execute("BEGIN")
+        task = db.execute("SELECT * FROM recursive_tasks WHERE run_id=? AND task_id=?",
+                          (run_id, task_id)).fetchone()
+        if not task or not task["route_ref"]:
+            raise ValueError("scoring export requires a guarded task")
+        events = [{"id": row["id"], "node_id": row["node_id"], "event": row["event"],
+                   "at": row["at"], **parse(row["payload"])} for row in db.execute(
+            "SELECT id,node_id,event,payload,at FROM recursive_events "
+            "WHERE run_id=? AND task_id=? ORDER BY id", (run_id, task_id),
+        )]
+        receipt = diagnostic_receipt(db, read, run_id=run_id, task_id=task_id, task=task, events=events)
+        origin_ref = receipt["route"]["routing"].get("requirement_record_ref")
+        if origin_ref is None:
+            raise ValueError("scoring export requires a frozen requirement origin")
+        origin = scoring_material.origin(read, origin_ref)
+        _, candidates = recursive_scoring.reconcile(read, receipt["calls"], events, origin_ref=origin_ref)
+        provenance = {"requirement_origin_ref": origin_ref, "requirement_level": origin["level"],
+                      "requirement_purpose": origin["purpose"], "requirements_ref": origin["requirements_ref"],
+                      "run_id": run_id, "root_task_id": task_id, "view": view,
+                      "source_kind": receipt["source_kind"], **DIAGNOSTIC}
+        outcomes = {event["invocation_id"]: event for event in events
+                    if event["event"] in ("LOCAL_CHECKED", "IMPLEMENTATION_CHECKED")
+                    and "invocation_id" in event}
+        calls = {call["invocation_id"]: call for call in receipt["calls"]}
+        attempts = {call["scoring_attempt"]: call for call in receipt["calls"] if "scoring_attempt" in call}
+        rows = []
+        for candidate in candidates.values():
+            if view not in candidate["scores"]:
+                continue
+            score = candidate["scores"][view]
+            judge = calls.get(score["label_invocation_id"])
+            call = candidate["call"]
+            outcome = outcomes.get(call["invocation_id"])
+            committed = outcome["status"] if outcome else None
+            label_status = ("EVIDENCE_BACKED" if score["status"] == "SCORED" and
+                            candidate["verification"] == "PASS" and "selected" in candidate and
+                            (not candidate["selected"] or committed == "PASS") else incompleteness.UNKNOWN)
+            if view == "alignment" and origin["level"] == "R3" and score["status"] == "SCORED":
+                label_status = "AUXILIARY"
+            verification_refs = []
+            if outcome is not None:
+                refs = [outcome["receipt_ref"]] if "receipt_ref" in outcome else outcome["validator_refs"]
+                for ref in refs:
+                    read(ref)
+                verification_refs = refs
+            rows.append({
+                **provenance, "scope": "local", "candidate_id": candidate["candidate_id"],
+                "candidate_ref": call["raw_ref"], "scoring_input": read(judge["request_ref"]) if judge else None,
+                "label_source": judge, "attempt": attempts.get(score["scoring_attempt"]),
+                "score": score, "label_status": label_status,
+                "role": candidate["role"], "node_id": candidate["node_id"],
+                "node_version": candidate["node_version"], "graph_revision": candidate["graph_revision"],
+                "work_item_id": candidate["work_item_id"], "state": candidate["state"],
+                "selected": candidate.get("selected"), "negative_sample": False,
+                "parent_id": candidate["parent_id"], "feedback_ref": candidate.get("feedback_ref"),
+                "verification": candidate["proof"], "committed_verification_refs": verification_refs,
+                "committed_verification": committed,
+            })
+        prefix = scoring_material.records_prefix(run_id, task_id)
+        for row in db.execute(
+            "SELECT id,payload,hash FROM records WHERE channel='quarantine' AND id LIKE ? ORDER BY id",
+            (prefix + "%",),
+        ):
+            link = parse(row["payload"])
+            if digest(link) != row["hash"] or row["id"] != prefix + link["material_ref"]:
+                raise ValueError("unreconciled scoring material")
+            record = read(link["material_ref"])
+            if record["view"] != view:
+                continue
+            if record["scope"] == "counterfactual":
+                scoring_material.checked_pair(read, record, anchor_ref=origin_ref,
+                                              source_kind=receipt["source_kind"])
+                rows.append({**provenance, **record, "material_ref": link["material_ref"]})
+            elif record["scope"] == "root_requirements" and task["status"] == "VERIFIED":
+                revision = receipt["graph_versions"][-1]["revision"]
+                snapshot = parse(db.execute(
+                    "SELECT snapshot FROM node_graph_revisions WHERE run_id=? AND task_id=? AND revision=?",
+                    (run_id, task_id, revision),
+                ).fetchone()["snapshot"])
+                node = next(event["node_id"] for event in events if event["event"] == "ADMITTED")
+                version = snapshot["versions"][node]
+                evidence = parse(db.execute(
+                    "SELECT evidence FROM node_graph_evidence "
+                    "WHERE run_id=? AND task_id=? AND node_id=? AND node_version=? AND recorded_revision<=?",
+                    (run_id, task_id, node, version, revision),
+                ).fetchone()["evidence"])
+                reviewed = scoring_material.checked_root(
+                    read, record, task_id=task_id, anchor_ref=origin_ref, candidate={
+                        "node_id": node, "node_version": version, "graph_revision": revision,
+                        "outputs": dict(evidence["outputs"]), "passed_checks": dict(evidence["passed_checks"]),
+                    },
+                )
+                rows.append({**provenance, **record, "review": reviewed,
+                             "material_ref": link["material_ref"],
+                             "label_status": "AUXILIARY" if origin["level"] == "R3" else reviewed["verdict"]})
+            else:
+                raise ValueError("unreconciled root scoring evidence")
+    leak = (leak_scan(rows, forbidden_tokens, skip_output_layers=())
+            if forbidden_tokens is not None else {"status": "NOT_RUN"})
+    if leak["status"] == "FAIL":
+        raise ValueError("scoring view failed the leak scan")
+    rendered = "".join(canonical(row) + "\n" for row in rows)
+    with Path(destination).open("x", encoding="utf-8") as handle:
+        handle.write(rendered)
+    return {"row_count": len(rows), "view": view, "leak_check": leak,
+            "sha256": hashlib.sha256(rendered.encode()).hexdigest(), **DIAGNOSTIC}
+
+
 def export_recursive_diagnostics(
     store_root: Path | str, destination: Path | str, *, run_id: str, task_id: str,
     forbidden_tokens: Mapping[str, Iterable[str]] | None = None,
@@ -1414,6 +1857,34 @@ def export_recursive_diagnostics(
             "SELECT id,node_id,event,payload FROM recursive_events "
             "WHERE run_id=? AND task_id=? ORDER BY id", (run_id, task_id),
         ).fetchall()
+
+        columns = {row["name"] for row in db.execute("PRAGMA table_info(recursive_tasks)")}
+        if "route_ref" in columns:
+            task = db.execute(
+                "SELECT * FROM recursive_tasks WHERE run_id=? AND task_id=?", (run_id, task_id),
+            ).fetchone()
+            records = [{"id": row["id"], "node_id": row["node_id"], "event": row["event"],
+                        "at": row["at"], **parse(row["payload"])} for row in db.execute(
+                "SELECT id,node_id,event,payload,at FROM recursive_events "
+                "WHERE run_id=? AND task_id=? ORDER BY id", (run_id, task_id),
+            )]
+            guarded = task["route_ref"] or any("route_ref" in record for record in records)
+            if guarded:
+                from .recursive_production import DIAGNOSTIC, diagnostic_receipt
+                receipt = diagnostic_receipt(
+                    db, lambda ref: _read_artifact(root, ref), run_id=run_id, task_id=task_id,
+                    task=task, events=records,
+                )
+                leak = (leak_scan([{**receipt, "root_task_id": task_id}], forbidden_tokens, skip_output_layers=())
+                        if forbidden_tokens is not None else {"status": "NOT_RUN"})
+                if leak["status"] == "FAIL":
+                    raise ValueError("guarded diagnostic export failed the leak scan")
+                rendered = canonical(receipt) + "\n"
+                with Path(destination).open("x", encoding="utf-8") as handle:
+                    handle.write(rendered)
+                return {"row_count": 1, "calls": len(receipt["calls"]),
+                        "sha256": hashlib.sha256(rendered.encode()).hexdigest(),
+                        "leak_check": leak, **DIAGNOSTIC}
 
         rounds = {
             item["invocation_id"].removeprefix("l3-round:"): item
@@ -1467,6 +1938,8 @@ def export_recursive_diagnostics(
         result = returned.get(seq)
         decision = decisions.get(invocation)
         raw = _read_artifact(root, result["raw_ref"]) if result else None
+        if raw is not None and raw.get("schema") not in SOURCE_SCHEMA_VERSIONS:
+            raise ValueError(f"unsupported source schema version: {raw.get('schema')!r}")
         identity = {"invocation_id": invocation, "task_id": task_id, "node_id": node_id, "role": layer,
                     **{key: call[key] for key in ("work_item_id", "node_version", "graph_revision")}}
         if raw is not None and (
@@ -1524,8 +1997,11 @@ def export_recursive_diagnostics(
                 status = "PASS"
         if layer == "L1" and "GRAPH_REVISED" in recorded:
             status = "PASS"
-        round_no = round_item["round"] if round_item else attempts[count_key]
-        attempt = round_item["attempt"] if round_item else attempts[count_key]
+        if layer == "L0":
+            round_no, attempt = None, None
+        else:
+            round_no = round_item["round"] if round_item else attempts[count_key]
+            attempt = round_item["attempt"] if round_item else attempts[count_key]
         receipt = _read_artifact(root, local["receipt_ref"]) if "receipt_ref" in local else {}
         output_refs = [decision["adapted_ref"]]
         if round_item:
@@ -1544,6 +2020,7 @@ def export_recursive_diagnostics(
              "L2": "local_decision", "L3": "local_implementation"}[layer],
             "group_id": group, "group_split": split_for_group(group),
             "call_id": str(seq), "round": round_no, "attempt": attempt,
+            **({"null_reasons": dict(_L0_NULL_REASONS)} if layer == "L0" else {}),
             "request_ref": call["request_ref"], "response_ref": result["raw_ref"],
             "raw_ref": result["raw_ref"], "adapted_ref": decision["adapted_ref"],
             "feedback_ref": feedback.get("ref") if isinstance(feedback, dict) else
@@ -1587,10 +2064,14 @@ def export_node_views(store_roots: Sequence[Path | str], destination: Path | str
     if not store_roots:
         raise ValueError("at least one store root is required")
     rows = build_rows(store_roots)
+    for index, row in enumerate(rows):
+        errors = validate_node_row(row)
+        if errors:
+            raise ValueError(f"node export row {index} failed validation: {errors}")
     directory = Path(destination)
-    directory.mkdir(parents=True, exist_ok=False)
+    if directory.exists() or directory.is_symlink():
+        raise FileExistsError(f"export destination already exists: {directory}")
     nodes_text = "".join(canonical(row) + "\n" for row in rows)
-    (directory / "nodes.jsonl").write_text(nodes_text, encoding="utf-8")
     files = {
         "nodes.jsonl": hashlib.sha256(nodes_text.encode("utf-8")).hexdigest(),
     }
@@ -1611,17 +2092,7 @@ def export_node_views(store_roots: Sequence[Path | str], destination: Path | str
                 "task_outcomes": dict(sorted(reader.task_outcomes.items())),
                 "readonly": True,
             })
-    if forbidden_tokens is None:
-        leak = {
-            "status": "NOT_RUN",
-            "checked_rows": 0,
-            "checked_tokens": 0,
-            "matches": [],
-            "skip_output_layers": ["L3"],
-            "note": "no explicit forbidden token map was supplied",
-        }
-    else:
-        leak = leak_scan(rows, forbidden_tokens, skip_output_layers=("L3",))
+    reconciliation = reconcile_with_store(store_roots, rows)
     manifest = {
         "schema_version": EXPORT_SCHEMA_VERSION,
         "generated_by": "data_factory.node_export",
@@ -1636,11 +2107,40 @@ def export_node_views(store_roots: Sequence[Path | str], destination: Path | str
         "layer_counts": layer_counts,
         "label_counts": dict(sorted(label_counts.items())),
         "groups": group_plan(rows),
-        "reconciliation": reconcile_with_store(store_roots, rows),
-        "leak_check": leak,
+        "reconciliation": reconciliation,
         "files": files,
     }
-    (directory / "manifest.json").write_text(canonical(manifest) + "\n", encoding="utf-8")
+    if not reconciliation["ok"]:
+        raise ValueError("node export failed store reconciliation")
+    if forbidden_tokens is None:
+        leak = {
+            "status": "NOT_RUN",
+            "checked_rows": 0,
+            "checked_tokens": 0,
+            "matches": [],
+            "skip_output_layers": ["L3"],
+            "note": "no explicit forbidden token map was supplied",
+        }
+    else:
+        leak = leak_scan(rows, forbidden_tokens, skip_output_layers=("L3",))
+        manifest_matches = _manifest_leak_matches(manifest, forbidden_tokens)
+        if manifest_matches:
+            leak["matches"] = list(leak["matches"]) + manifest_matches
+            leak["status"] = "FAIL"
+    if leak["status"] == "FAIL":
+        raise ValueError("node export failed the leak scan")
+    manifest["leak_check"] = leak
+    directory.parent.mkdir(parents=True, exist_ok=True)
+    temp = Path(tempfile.mkdtemp(prefix=".node-export-", dir=directory.parent))
+    try:
+        (temp / "nodes.jsonl").write_text(nodes_text, encoding="utf-8")
+        (temp / "manifest.json").write_text(canonical(manifest) + "\n", encoding="utf-8")
+        if directory.exists() or directory.is_symlink():
+            raise FileExistsError(f"export destination already exists: {directory}")
+        os.rename(temp, directory)
+    except BaseException:
+        shutil.rmtree(temp, ignore_errors=True)
+        raise
     return manifest
 
 
@@ -1708,6 +2208,12 @@ class NodeTrainingConsumer:
         expected_digest = (self.manifest.get("files") or {}).get("nodes.jsonl")
         if expected_digest != self.file_digest:
             errors.append("nodes_jsonl_digest_mismatch")
+        leak = self.manifest.get("leak_check")
+        if not isinstance(leak, dict) or leak.get("status") == "FAIL":
+            errors.append("leak_check_failed")
+        reconciliation = self.manifest.get("reconciliation")
+        if not isinstance(reconciliation, dict) or reconciliation.get("ok") is not True:
+            errors.append("reconciliation_failed")
         if self.manifest.get("row_count") != len(self.rows):
             errors.append("row_count_mismatch")
         if self.manifest.get("layer_counts") != self._layer_counts():
@@ -1734,6 +2240,8 @@ class NodeTrainingConsumer:
         return [row for row in self.rows if row["group_split"] == split]
 
     def positive_examples(self, *, split: str | None = None) -> list[dict]:
+        if not self.validation["ok"]:
+            return []
         rows = list(self.consumption["positive_rows"])
         if split is not None:
             rows = [row for row in rows if row["group_split"] == split]

@@ -272,11 +272,11 @@ class NodeExportTest(unittest.TestCase):
         self.assertEqual(manifest["row_count"], 46)
         self.assertEqual(manifest["layer_counts"], {"L0": 2, "L1": 12, "L2": 26, "L3": 6})
         self.assertEqual(manifest["label_counts"], {
-            "diagnostic_gap": 1,
-            "negative_local_failure": 3,
-            "negative_task_failure": 10,
-            "positive_candidate": 32,
+            "diagnostic_gap": 2,
+            "negative_local_failure": 4,
+            "positive_candidate": 40,
         })
+        self.assertEqual(manifest["reconciliation"]["unexplained_orphans"]["total"], 0)
         self.assertEqual(manifest["leak_check"]["status"], "PASS")
         self.assertEqual(manifest["leak_check"]["matches"], [])
         self.assertEqual(len({row["export_id"] for row in self.rows}), 46)
@@ -327,7 +327,12 @@ class NodeExportTest(unittest.TestCase):
             for field in ("export_id", "run_id", "source_store", "root_task_id",
                           "node_id", "work_item_id", "invocation_id"):
                 self.assertTrue(isinstance(row[field], str) and row[field], (row["export_id"], field))
-            self.assertTrue(row["validator_refs"])
+            if row["layer"] == "L0":
+                self.assertTrue(row["l0"]["step_refs"])
+                self.assertEqual(row["validator_refs"], [])
+                self.assertEqual(row["validator"]["kind"], "l0_recovery_trace")
+            else:
+                self.assertTrue(row["validator_refs"])
             self.assertEqual(row["layer"], row["role"])
             self.assertIn("verdict", row["validator"])
             self.assertEqual(self.consumer.evidence["ok"], True, self.consumer.evidence["errors"])
@@ -346,8 +351,12 @@ class NodeExportTest(unittest.TestCase):
         self.assertEqual(len(git_r5), 10)
         self.assertEqual(len(git_r6), 10)
         self.assertTrue(all(row["outcome"]["task_outcome"] == "FAIL" for row in git_r5))
-        self.assertTrue(all(row["outcome"]["label"] == "negative_task_failure" for row in git_r5))
-        self.assertFalse(any(row["outcome"]["positive_candidate"] for row in git_r5))
+        # task_outcome is an audit snapshot; root failure does not propagate into local labels.
+        self.assertFalse(any(row["outcome"]["label"] == "negative_task_failure" for row in git_r5))
+        self.assertEqual(sum(1 for row in git_r5 if row["outcome"]["label"] == "positive_candidate"), 8)
+        self.assertEqual(sum(1 for row in git_r5
+                             if row["outcome"]["label"] == "negative_local_failure"), 1)
+        self.assertEqual(sum(1 for row in git_r5 if row["outcome"]["label"] == "diagnostic_gap"), 1)
         self.assertTrue(all(row["outcome"]["task_outcome"] == "PASS" for row in git_r6))
         self.assertEqual(sum(1 for row in git_r6 if row["outcome"]["label"] == "positive_candidate"), 8)
         self.assertEqual(sum(1 for row in git_r6 if row["outcome"]["label"] == "diagnostic_gap"), 1)
@@ -414,7 +423,7 @@ class NodeExportTest(unittest.TestCase):
             and row["run_id"].endswith("r5")
         ]
         self.assertEqual(len(git_multi), 2)
-        self.assertTrue(all(row["outcome"]["label"] == "negative_task_failure" for row in git_multi))
+        self.assertTrue(all(row["outcome"]["label"] == "positive_candidate" for row in git_multi))
 
     def test_06_inputs_are_historical_visible_snapshots(self):
         stores = {
@@ -521,24 +530,24 @@ class NodeExportTest(unittest.TestCase):
     def test_08_reference_consumer_excludes_non_positive_and_invalid_rows(self):
         report = self.consumer.report()
         self.assertTrue(self.consumer.validation["ok"], self.consumer.validation["errors"])
-        self.assertEqual(report["positive_count"], 32)
-        self.assertEqual(report["positive_by_layer"], {"L0": 1, "L1": 10, "L2": 16, "L3": 5})
-        self.assertEqual(report["excluded_count"], 14)
+        self.assertEqual(report["positive_count"], 40)
+        self.assertEqual(report["positive_by_layer"], {"L0": 2, "L1": 12, "L2": 20, "L3": 6})
+        self.assertEqual(report["excluded_count"], 6)
         self.assertEqual(report["positive_count"] + report["excluded_count"],
                          report["row_count"])
         self.assertEqual(report["excluded_reason_counts"], {
-            "label:diagnostic_gap": 1,
-            "label:negative_local_failure": 3,
-            "label:negative_task_failure": 10,
+            "label:diagnostic_gap": 2,
+            "label:negative_local_failure": 4,
         })
         positive_ids = {row["export_id"] for row in self.consumer.positive_examples()}
-        self.assertEqual(len(positive_ids), 32)
+        self.assertEqual(len(positive_ids), 40)
         for row in self.consumer.positive_examples():
-            self.assertEqual(row["task_outcome"], "PASS")
+            self.assertIn(row["task_outcome"], ("PASS", "FAIL", "UNKNOWN"))
             self.assertEqual(row["group_id"], node_export.group_id_for(row["root_task_id"]))
         for row in self.consumer.consumption["excluded"]:
             self.assertNotIn(row["export_id"], positive_ids)
-        self.assertFalse(any(
+        # Root task failure is an audit snapshot and does not propagate into local labels.
+        self.assertTrue(any(
             row["run_id"] == "rd09-trial-20261230-r5"
             and row["root_task_id"] == "rd09:git-masked-projection-gate"
             for row in self.consumer.positive_examples()
@@ -549,15 +558,16 @@ class NodeExportTest(unittest.TestCase):
         ]
         self.assertEqual(len(plans), 6)
         positive_plans = [row for row in plans if row["outcome"]["positive_candidate"]]
-        self.assertEqual(len(positive_plans), 5)
+        self.assertEqual(len(positive_plans), 6)
         for row in plans:
             self.assertEqual(row["validator"]["verdict"], "PASS")
             self.assertEqual(row["outcome"]["business_status"], "UNKNOWN")
             self.assertIs(row["outcome"]["node_closed"], False)
+            self.assertEqual(row["outcome"]["label"], "positive_candidate")
         for row in positive_plans:
-            self.assertEqual(row["outcome"]["task_outcome"], "PASS")
-        self.assertEqual(sum(
-            1 for row in plans if row["outcome"]["label"] == "negative_task_failure"), 1)
+            self.assertIn(row["outcome"]["task_outcome"], ("PASS", "FAIL"))
+        self.assertFalse(any(row["outcome"]["label"] == "negative_task_failure"
+                             for row in plans))
         base = copy.deepcopy(next(
             row for row in self.rows
             if row["outcome"]["label"] == "positive_candidate" and row["layer"] == "L2"
@@ -569,9 +579,12 @@ class NodeExportTest(unittest.TestCase):
         bad_positive = copy.deepcopy(base)
         bad_positive["validator"]["verdict"] = "FAIL"
         cases.append(("positive_validator_not_pass", bad_positive, "positive_validator_not_pass"))
-        bad_task = copy.deepcopy(base)
-        bad_task["outcome"]["task_outcome"] = "FAIL"
-        cases.append(("positive_task_not_pass", bad_task, "positive_task_not_pass"))
+        bad_flag = copy.deepcopy(base)
+        bad_flag["outcome"]["positive_candidate"] = False
+        cases.append(("positive_label_mismatch", bad_flag, "positive_label_mismatch"))
+        bad_label = copy.deepcopy(base)
+        bad_label["outcome"]["label"] = "unknown"
+        cases.append(("positive_label_mismatch_reverse", bad_label, "positive_label_mismatch"))
         quarantined = copy.deepcopy(base)
         quarantined["outcome"]["quarantine_reasons"] = ["tampered"]
         cases.append(("positive_with_quarantine", quarantined, "positive_with_quarantine"))
@@ -622,10 +635,9 @@ class NodeExportTest(unittest.TestCase):
         self.assertEqual(git_group["task_outcomes"], ["FAIL", "PASS"])
         self.assertEqual(git_group["layers"], {"L0": 2, "L1": 4, "L2": 12, "L3": 2})
         self.assertEqual(git_group["labels"], {
-            "diagnostic_gap": 1,
-            "negative_local_failure": 1,
-            "negative_task_failure": 10,
-            "positive_candidate": 8,
+            "diagnostic_gap": 2,
+            "negative_local_failure": 2,
+            "positive_candidate": 16,
         })
         total_split = sum(
             len(self.consumer.select_split(split))
@@ -653,10 +665,12 @@ class NodeExportTest(unittest.TestCase):
         )
 
         def classify(*, task="PASS", verdict="PASS", row_kind=None,
-                     output_kind=None, reasons=None):
+                     output_kind=None, reasons=None, settlement=None):
             row = copy.deepcopy(template)
             row["outcome"]["task_outcome"] = task
             row["outcome"]["quarantine_reasons"] = list(reasons or [])
+            if settlement is not None:
+                row["outcome"]["settlement_status"] = settlement
             row["validator"]["verdict"] = verdict
             if row_kind is not None:
                 row["row_kind"] = row_kind
@@ -667,10 +681,25 @@ class NodeExportTest(unittest.TestCase):
         cases = (
             ("positive", {}, "positive_candidate", True),
             ("verdict_fail", {"verdict": "FAIL"}, "negative_local_failure", False),
-            ("task_fail", {"task": "FAIL"}, "negative_task_failure", False),
-            ("diagnostic_row", {"row_kind": "diagnostic_gap"}, "diagnostic_gap", False),
-            ("diagnostic_output", {"output_kind": "gap"}, "diagnostic_gap", False),
+            ("task_fail_not_propagated", {"task": "FAIL"}, "positive_candidate", True),
+            ("task_unknown_not_propagated", {"task": "UNKNOWN", "verdict": "FAIL"},
+             "negative_local_failure", False),
+            ("diagnostic_row", {"verdict": "UNKNOWN", "row_kind": "diagnostic_gap"},
+             "diagnostic_gap", False),
+            ("diagnostic_output", {"verdict": "UNKNOWN", "output_kind": "gap"},
+             "diagnostic_gap", False),
             ("quarantine", {"reasons": ["tampered"]}, "quarantine", False),
+            ("quarantine_wins", {"verdict": "PASS", "reasons": ["tampered"]}, "quarantine", False),
+            ("unknown", {"verdict": "UNKNOWN"}, "unknown", False),
+            ("unverified", {"verdict": "NOT_RUN"}, "unverified", False),
+            ("stopped_budget", {"verdict": "UNKNOWN", "settlement": "STOPPED_BUDGET"},
+             "stopped_budget", False),
+            ("stopped_no_progress", {"verdict": "UNKNOWN", "settlement": "STOPPED_NO_PROGRESS"},
+             "stopped_no_progress", False),
+            ("stopped", {"verdict": "UNKNOWN", "settlement": "STOPPED"}, "stopped", False),
+            ("interrupted", {"verdict": "UNKNOWN", "settlement": "INTERRUPTED"}, "interrupted", False),
+            ("settlement_keeps_role_pass", {"verdict": "PASS", "settlement": "STOPPED"},
+             "positive_candidate", True),
         )
         for name, changes, label, positive in cases:
             with self.subTest(case=name):
@@ -777,6 +806,18 @@ class NodeExportTest(unittest.TestCase):
         value = copy.deepcopy(l1)
         value["validator_refs"] = []
         cases.append(("empty_l1_refs", value, "missing_validator_refs"))
+        value = copy.deepcopy(l3)
+        value["round"] = 0
+        cases.append(("l3_round_zero", value, "invalid_l3_round_attempt"))
+        value = copy.deepcopy(l2)
+        value["feedback_ref"] = "l2:" + "0" * 64
+        cases.append(("l2_first_round_feedback", value, "first_round_feedback_forbidden"))
+        value = copy.deepcopy(l2)
+        value["outcome"]["label"] = "unknown"
+        cases.append(("positive_flag_mismatch", value, "positive_label_mismatch"))
+        value = copy.deepcopy(l2)
+        value["outcome"]["positive_candidate"] = False
+        cases.append(("positive_label_not_true", value, "positive_label_mismatch"))
         for name, row, expected in cases:
             with self.subTest(case=name):
                 self.assertIn(expected, node_export.validate_node_row(row))
@@ -840,6 +881,27 @@ class NodeExportTest(unittest.TestCase):
             self.assertFalse(consumer.validation["ok"])
             self.assertIn("duplicate_export_id", consumer.validation["errors"])
             self.assertEqual(consumer.validation["duplicate_export_ids"], [duplicate_id])
+            # Fail-closed: an invalid package exposes zero candidates.
+            self.assertEqual(consumer.positive_examples(), [])
+
+        duplicate = node_export.consume_rows([self.rows[0], self.rows[0]])
+        self.assertEqual(duplicate["positive_count"], 0)
+        self.assertEqual(duplicate["positive_rows"], [])
+        self.assertTrue(all("duplicate_export_id" in item["reasons"]
+                            for item in duplicate["excluded"]))
+
+        round_one = copy.deepcopy(next(
+            row for row in self.rows
+            if row["layer"] == "L2" and row["round"] == 1
+            and row["outcome"]["label"] == "positive_candidate"
+        ))
+        round_one["feedback_ref"] = "l2:" + "0" * 64
+        feedback_first = node_export.consume_rows([round_one])
+        self.assertEqual(feedback_first["positive_count"], 0)
+        self.assertIn(
+            "first_round_feedback_forbidden",
+            {reason for item in feedback_first["excluded"] for reason in item["reasons"]},
+        )
 
     def test_15_group_plan_conserves_rows_and_rejects_conflicting_groups(self):
         plan = node_export.group_plan(self.rows)
@@ -906,6 +968,23 @@ class NodeExportTest(unittest.TestCase):
         self.assertEqual(node_export.leak_scan([l3], {"*": [token]})["status"], "FAIL")
         with self.assertRaises(ValueError):
             node_export.leak_scan([row], ["not-a-mapping"])
+        quoted = copy.deepcopy(row)
+        quoted["input"] = {"system": 'prefix he said "x" then next', "visible": {}}
+        self.assertEqual(
+            node_export.leak_scan([quoted], {"*": ['he said "x"']})["status"], "FAIL")
+        multiline = copy.deepcopy(row)
+        multiline["input"] = {"system": "line one\nline \"two\"", "visible": {}}
+        self.assertEqual(
+            node_export.leak_scan([multiline], {"*": ['line one\nline "two"']})["status"],
+            "FAIL")
+        folded = copy.deepcopy(row)
+        folded["input"] = {"system": "prefix s\\u212Aecr\\u212Aet token", "visible": {}}
+        self.assertEqual(
+            node_export.leak_scan([folded], {"*": ["secret token"]})["status"], "PASS")
+        casefold = copy.deepcopy(row)
+        casefold["input"] = {"system": "prefix SECRET_TOKEN value", "visible": {}}
+        self.assertEqual(
+            node_export.leak_scan([casefold], {"*": ["secret_token"]})["status"], "FAIL")
 
     def test_17_verify_evidence_rejects_missing_events_artifacts_and_steps(self):
         def first(layer):
@@ -935,10 +1014,10 @@ class NodeExportTest(unittest.TestCase):
         row["output_refs"] = ["missing-response"]
         cases.append(("l0_response", row, "missing_l0_response"))
         row = first("L0")
-        row["validator_refs"] = ["bad"]
+        row["l0"]["step_refs"] = ["bad"]
         cases.append(("l0_step_format", row, "invalid_l0_step_ref"))
         row = first("L0")
-        row["validator_refs"] = ["l0_rec_steps:999999"]
+        row["l0"]["step_refs"] = ["l0_rec_steps:999999"]
         cases.append(("l0_step_missing", row, "missing_l0_step"))
         row = first("L2")
         row["run_id"] = "unknown-run"
@@ -976,6 +1055,18 @@ class NodeExportTest(unittest.TestCase):
         orphan["run_id"] = "not-a-store"
         reported = node_export.reconcile_with_store(self.stores, list(self.rows) + [orphan])
         self.assertIn("not-a-store", reported["extra_run_ids_in_export"])
+        self.assertFalse(reported["ok"])
+        self.assertTrue(reported["unexplained_orphans"]["unbacked_export_records"])
+        self.assertEqual(baseline["unexplained_orphans"]["total"], 0)
+        stripped = copy.deepcopy(self.rows)
+        l0_row = next(row for row in stripped if row["layer"] == "L0")
+        l0_row["l0"]["step_refs"] = []
+        l0_row["validator_refs"] = []
+        unpaired = node_export.reconcile_with_store(self.stores, stripped)
+        self.assertFalse(unpaired["ok"])
+        self.assertTrue(unpaired["unexplained_orphans"]["orphan_l0_steps"])
+        self.assertTrue(any(check["source"] == "l0_rec_steps" and not check["matched"]
+                            for check in unpaired["checks"]))
 
     def test_19_export_is_deterministic_separate_and_non_overwriting(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1009,6 +1100,18 @@ class NodeExportTest(unittest.TestCase):
             unscanned = node_export.export_node_views(self.stores, base / "unscanned")
             self.assertNotEqual(unscanned["leak_check"]["status"], "PASS")
             self.assertEqual(unscanned["leak_check"]["matches"], [])
+            leaked_dest = base / "leaked"
+            with self.assertRaisesRegex(ValueError, "leak scan"):
+                node_export.export_node_views(
+                    self.stores, leaked_dest, forbidden_tokens={"*": ["rd10:"]})
+            self.assertFalse(leaked_dest.exists())
+            manifest_dest = base / "manifest-leak"
+            with self.assertRaisesRegex(ValueError, "leak scan"):
+                node_export.export_node_views(
+                    self.stores, manifest_dest,
+                    forbidden_tokens={"*": ["rd10-node-export-0.1"]})
+            self.assertFalse(manifest_dest.exists())
+            self.assertFalse(any(path.name.startswith(".node-export-") for path in base.iterdir()))
 
     def test_20_quarantined_row_is_retained_and_not_trained(self):
         victim = next(
@@ -1111,6 +1214,16 @@ class NodeExportTest(unittest.TestCase):
                 lambda manifest: manifest["files"].update({"nodes.jsonl": "0" * 64}),
                 "nodes_jsonl_digest_mismatch",
             ),
+            (
+                "leak_status",
+                lambda manifest: manifest["leak_check"].update({"status": "FAIL"}),
+                "leak_check_failed",
+            ),
+            (
+                "reconciliation",
+                lambda manifest: manifest["reconciliation"].update({"ok": False}),
+                "reconciliation_failed",
+            ),
         )
         with tempfile.TemporaryDirectory() as tmp:
             for index, (name, mutate, expected) in enumerate(manifest_cases):
@@ -1142,6 +1255,7 @@ class NodeExportTest(unittest.TestCase):
             self.assertFalse(duplicate.validation["ok"])
             self.assertIn("duplicate_export_id", duplicate.validation["errors"])
             self.assertIn(duplicate_id, duplicate.validation["duplicate_export_ids"])
+            self.assertEqual(duplicate.positive_examples(), [])
             leaked = node_export.NodeTrainingConsumer(
                 self.export_dir, forbidden_tokens={"*": ["rd10:"]})
             self.assertFalse(leaked.validation["ok"])
@@ -1163,6 +1277,8 @@ class NodeExportTest(unittest.TestCase):
              "role/1 decision has no matching invocation"),
             ("decision_without_return", [{"role": "L1", "returned": False}], {},
              "role/1 decision has no matching return"),
+            ("unknown_schema_version", [{"role": "L1", "schema": "minari.role/other"}], {},
+             "unsupported source schema version"),
         )
         with tempfile.TemporaryDirectory() as tmp:
             for name, calls, options, expected in cases:
@@ -1278,3 +1394,37 @@ class NodeExportTest(unittest.TestCase):
                 node_export.export_recursive_diagnostics(
                     existing_root, existing, run_id="run", task_id="task")
             self.assertEqual(existing.read_text(encoding="utf-8"), "old-result\n")
+
+    def test_25_abandoned_l0_request_exports_terminal_status(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Path(tmp) / "store"
+            shutil.copytree(STORE_R5, store)
+            db = sqlite3.connect(store / "index.sqlite")
+            try:
+                db.execute(
+                    "CREATE TABLE l0_rec_abandonments ("
+                    "request_id TEXT PRIMARY KEY, reason TEXT NOT NULL, created_at TEXT NOT NULL)")
+                request_id = db.execute(
+                    "SELECT request_id FROM l0_rec_requests WHERE run_id=?",
+                    ("rd09-trial-20261230-r5",)).fetchone()[0]
+                db.execute("INSERT INTO l0_rec_abandonments VALUES (?,?,?)",
+                           (request_id, "no authorized source", "2027-01-01T00:00:00Z"))
+                db.commit()
+            finally:
+                db.close()
+            rows = node_export.build_rows([store])
+            l0_rows = [row for row in rows if row["layer"] == "L0"]
+            self.assertEqual(len(l0_rows), 1)
+            row = l0_rows[0]
+            self.assertEqual(row["outcome"]["business_status"], "ABANDONED")
+            self.assertEqual(row["outcome"]["label"], "stopped")
+            self.assertIs(row["outcome"]["positive_candidate"], False)
+            self.assertEqual(row["provenance"]["abandoned_reason"], "no authorized source")
+            self.assertNotIn("l0_not_woken", row["outcome"]["quarantine_reasons"])
+            self.assertEqual(node_export.validate_node_row(row), [])
+            expected = sum(1 for item in rows
+                           if item["outcome"]["label"] == "positive_candidate")
+            consumption = node_export.consume_rows(rows)
+            self.assertEqual(consumption["positive_count"], expected)
+            self.assertNotIn(row["export_id"],
+                             {item["export_id"] for item in consumption["positive_rows"]})

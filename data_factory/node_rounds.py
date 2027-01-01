@@ -559,21 +559,31 @@ class NodeRounds:
                      output_refs, validator_refs, state_ref):
         if prev is None:
             return False
-        seen = set()
+        seen_refs = set()
+        seen_states = set()
         rows = db.execute(
-            "SELECT output_refs, validator_refs FROM node_round_items "
-            "WHERE run_id=? AND task_id=? AND node_id=?",
+            "SELECT node_version, output_refs, validator_refs, state_ref "
+            "FROM node_round_items WHERE run_id=? AND task_id=? AND node_id=?",
             (self.run_id, task_id, node_id),
         ).fetchall()
-        for output_raw, validator_raw in rows:
-            seen.update(_parse_refs(output_raw))
-            seen.update(_parse_refs(validator_raw))
+        for prior_version, output_raw, validator_raw, prior_state in rows:
+            if prior_version != node_version:
+                continue
+            seen_refs.update(_parse_refs(output_raw))
+            seen_refs.update(_parse_refs(validator_raw))
+            if prior_state is not None:
+                seen_states.add(prior_state)
         new_evidence = any(
-            ref not in seen for ref in (*output_refs, *validator_refs)
+            ref not in seen_refs for ref in (*output_refs, *validator_refs)
         )
-        state_changed = (
-            node_version != prev["node_version"] or state_ref != prev["state_ref"]
+        # A node-version advance establishes a new baseline.  Within the same
+        # node version, a previously observed semantic state is not progress,
+        # even when it reappears after an intervening round.
+        state_changed = node_version != prev["node_version"] or (
+            state_ref is not None and state_ref not in seen_states
         )
+        if node_version == prev["node_version"] and state_ref is None:
+            state_changed = False
         return not (new_evidence or state_changed)
 
     @staticmethod
@@ -640,9 +650,9 @@ class NodeRounds:
             and existing["tokens_used"] == tokens_used
         )
 
-    def _budget_rejection(self, db, *, task_id, node_id, task, node_budget,
-                          reason, offending, next_round, role, invocation_id,
-                          tokens_used, now):
+    def _budget_terminal(self, db, *, task_id, node_id, reason, offending,
+                         detail, now):
+        """Persist the terminal budget mark and its rejection event."""
         db.execute(
             "UPDATE node_round_nodes SET status='STOPPED_BUDGET', updated_at=? "
             "WHERE run_id=? AND task_id=? AND node_id=? AND status='ACTIVE'",
@@ -655,6 +665,14 @@ class NodeRounds:
                 "updated_at=? WHERE run_id=? AND task_id=? AND status='ACTIVE'",
                 (now, self.run_id, task_id),
             )
+        return self._log_event(
+            db, task_id=task_id, node_id=node_id, event="BUDGET_REJECTED",
+            detail=detail, now=now,
+        )
+
+    def _budget_rejection(self, db, *, task_id, node_id, task, node_budget,
+                          reason, offending, next_round, role, invocation_id,
+                          tokens_used, now):
         detail = {
             "reason": reason,
             "invocation_id": invocation_id,
@@ -676,14 +694,34 @@ class NodeRounds:
                 "offending_used_tokens": offending["used_tokens"],
                 "offending_inherited_tokens": offending["inherited_tokens"],
             })
-        event = self._log_event(
-            db, task_id=task_id, node_id=node_id, event="BUDGET_REJECTED",
-            detail=detail, now=now,
+        event = self._budget_terminal(
+            db, task_id=task_id, node_id=node_id, reason=reason,
+            offending=offending, detail=detail, now=now,
         )
-        return RoundBudgetExceeded(
+        error = RoundBudgetExceeded(
             f"{reason}: round budget exceeded",
             event_id=event["event_id"], detail=detail,
         )
+        # A caller may roll back its graph/round savepoint.  Keep the exact
+        # terminal-budget inputs so the rejection can be committed independently.
+        error.rejection = {
+            "task_id": task_id, "node_id": node_id, "reason": reason,
+            "offending": offending, "detail": detail,
+        }
+        return error
+
+    def restore_budget_rejection(self, db, error):
+        """Re-apply a rejected budget mark after its caller's savepoint rollback."""
+        rejection = getattr(error, "rejection", None)
+        if rejection is None:
+            return error
+        event = self._budget_terminal(
+            db, task_id=rejection["task_id"], node_id=rejection["node_id"],
+            reason=rejection["reason"], offending=rejection["offending"],
+            detail=rejection["detail"], now=_utc_now(),
+        )
+        error.event_id = event["event_id"]
+        return error
 
     def _submit_in_tx(self, db, *, task_id, node_id, role, attempt, invocation_id,
                       candidate_id, input_refs, output_refs, validator_refs,

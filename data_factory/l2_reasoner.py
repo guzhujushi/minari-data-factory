@@ -14,6 +14,8 @@ from contextlib import closing
 from dataclasses import asdict
 from enum import Enum
 
+from behavior_proto.validator import validate as validate_behavior
+
 from .common.schema import canonical, digest
 from .common.storage import safe
 from .l0_recovery import L2_GAP_PREFIX, resolved_l2_gap
@@ -68,6 +70,15 @@ CREATE TABLE IF NOT EXISTS l2_reason_events (
     event TEXT NOT NULL,
     reason TEXT NOT NULL,
     ref TEXT,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS l2_reason_ingress_events (
+    ingress_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL,
+    entrypoint TEXT NOT NULL,
+    stage TEXT NOT NULL,
+    decision TEXT NOT NULL,
+    reason_code TEXT NOT NULL,
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 """
@@ -147,16 +158,17 @@ def _outside_text(graph, node, visible_refs, *, allowed_contracts=()):
     return hidden
 
 
-def _local_text(value, hidden):
+def _local_text(value, hidden, min_length=8):
     if isinstance(value, str):
-        if any(item == value or (len(item) >= 8 and item in value) for item in hidden):
+        if any(item == value or (len(item) >= min_length and item in value)
+               for item in hidden):
             _reject("cross-node contract or evidence content")
     elif isinstance(value, dict):
         for child in value.values():
-            _local_text(child, hidden)
+            _local_text(child, hidden, min_length)
     elif isinstance(value, list):
         for child in value:
-            _local_text(child, hidden)
+            _local_text(child, hidden, min_length)
 
 
 def _port_map(ports):
@@ -174,7 +186,73 @@ def _validate_scope(scope, boundary):
             _reject("output exceeds the local read/write scope")
 
 
-def _validate_output(output, visible, hidden, *, recursive=False):
+def _validate_parts(parts, visible):
+    if not isinstance(parts, dict) or not parts:
+        _reject("child proposal parts must be a nonempty object")
+    known_obligations = {
+        item["id"] for item in visible["goal"].get("obligations", [])
+        if isinstance(item, dict) and "id" in item
+    }
+    for alias, part in parts.items():
+        _string(alias)
+        _fields(part, ("goal", "outputs", "duties"),
+                ("scope", "constraints", "inherits", "inputs"))
+        _string(part["goal"])
+        outputs = part["outputs"]
+        if not isinstance(outputs, dict) or not outputs:
+            _reject("part outputs must be a nonempty object")
+        for name, kind in outputs.items():
+            _string(name)
+            _string(kind)
+        duties = part["duties"]
+        if not isinstance(duties, dict) or not duties:
+            _reject("part duties must be a nonempty object")
+        for duty_id, items in duties.items():
+            _string(duty_id)
+            if known_obligations and duty_id not in known_obligations:
+                _reject("part duty is outside the local contract")
+            if not isinstance(items, list) or not items:
+                _reject("part duty needs at least one declared item")
+            for duty in items:
+                _fields(duty, ("requirement", "checks"))
+                _string(duty["requirement"])
+                checks = duty["checks"]
+                if not isinstance(checks, list) or not checks:
+                    _reject("part duty needs independent checks")
+                for check in checks:
+                    _fields(check, ("method",), ("uses",))
+                    _string(check["method"])
+                    if "uses" in check:
+                        _refs(check["uses"])
+        if "scope" in part:
+            _fields(part["scope"], (), ("reads", "writes"))
+            for key in ("reads", "writes"):
+                if key in part["scope"]:
+                    _refs(part["scope"][key])
+        if "constraints" in part:
+            _refs(part["constraints"])
+        if "inherits" in part:
+            _refs(part["inherits"])
+        if "inputs" in part:
+            incoming = part["inputs"]
+            if not isinstance(incoming, dict):
+                _reject("part inputs must be an object")
+            for name, link in incoming.items():
+                _string(name)
+                _fields(link, ("from_child", "output", "duty", "purpose"))
+                for key in ("from_child", "output", "duty", "purpose"):
+                    _string(link[key])
+                if link["from_child"] not in parts:
+                    _reject("part dependency selects an unknown sibling")
+                target = parts[link["from_child"]]
+                if link["output"] not in target["outputs"]:
+                    _reject("part dependency selects an undeclared output")
+                if link["duty"] not in duties:
+                    _reject("part dependency must serve an owned duty")
+    return parts
+
+
+def _validate_output(output, visible, hidden, *, recursive=False, min_length=8):
     _guard_fields(output)
     _fields(output, ("target", "kind", "payload"), ("dependencies", "primitive_refs", "scope"))
     if canonical(output["target"]) != canonical(visible["target"]):
@@ -193,7 +271,7 @@ def _validate_output(output, visible, hidden, *, recursive=False):
         _validate_scope(output["scope"], visible["boundary"])
 
     payload = output["payload"]
-    _local_text(payload, hidden)
+    _local_text(payload, hidden, min_length)
     if kind is OutputKind.INTERMEDIATE_BEHAVIOR:
         _fields(payload, ("behavior",))
         if not recursive or not isinstance(payload["behavior"], dict):
@@ -220,12 +298,29 @@ def _validate_output(output, visible, hidden, *, recursive=False):
             if type(binding["value"]) not in scalar_types:
                 _reject("binding value does not match the local port's scalar type")
     elif kind is OutputKind.CHILD_PROPOSAL:
-        _fields(payload, ("goal", "scope", "checks"), ("contract_change", "parts"))
-        _string(payload["goal"])
-        if not _refs(payload["checks"]):
-            _reject("child proposal needs independent verification conditions")
-        _validate_scope(payload["scope"], visible["boundary"])
-        if "contract_change" in payload:
+        _fields(payload, (), ("goal", "scope", "checks", "contract_change", "parts"))
+        has_parts = "parts" in payload
+        has_contract = "contract_change" in payload
+        if has_parts:
+            _validate_parts(payload["parts"], visible)
+        if has_contract or not has_parts:
+            if not {"goal", "scope", "checks"} <= payload.keys():
+                _reject("structured fields")
+            _string(payload["goal"])
+            if not _refs(payload["checks"]):
+                _reject("child proposal needs independent verification conditions")
+            _validate_scope(payload["scope"], visible["boundary"])
+        else:
+            # Compatibility for the legacy role/1 explicit-parts wrapper; the
+            # target role/2 branch carries only parts.  Every present optional
+            # field is still checked rather than trusted.
+            if "goal" in payload:
+                _string(payload["goal"])
+            if "scope" in payload:
+                _validate_scope(payload["scope"], visible["boundary"])
+            if "checks" in payload and not _refs(payload["checks"]):
+                _reject("child proposal needs independent verification conditions")
+        if has_contract:
             _string(payload["contract_change"])
     elif kind in (OutputKind.STOP, OutputKind.TYPED_HOLE):
         _fields(payload, ("reason",))
@@ -239,10 +334,10 @@ def _validate_output(output, visible, hidden, *, recursive=False):
     return kind
 
 
-def _checked_results(checks, visible, hidden):
+def _checked_results(checks, visible, hidden, min_length=8):
     checks = _json(checks)
     _guard_fields(checks)
-    _local_text(checks, hidden)
+    _local_text(checks, hidden, min_length)
     _fields(checks, (), visible["goal"]["checks"])
     if not checks:
         _reject("independent checker supplied no evidence")
@@ -267,14 +362,23 @@ class L2Reasoner:
     training_eligible = False
     production_enabled = False
 
-    def __init__(self, rounds: NodeRounds, *, checker, primitive_allowlist=None, recursive=False):
+    def __init__(self, rounds: NodeRounds, *, checker, primitive_allowlist=None,
+                 recursive=False, gap_claim_verifier=None,
+                 hidden_match_min_length=8):
         if not callable(checker):
             raise ValueError("an independent local checker is required")
+        if gap_claim_verifier is not None and not callable(gap_claim_verifier):
+            raise ValueError("gap_claim_verifier must be callable")
+        if (type(hidden_match_min_length) is not int
+                or hidden_match_min_length < 1):
+            raise ValueError("hidden_match_min_length must be a positive integer")
         self.rounds = rounds
         self.store = rounds.store
         self.run_id = rounds.run_id
         self.checker = checker
         self.recursive = recursive
+        self.gap_claim_verifier = gap_claim_verifier
+        self.hidden_match_min_length = hidden_match_min_length
         self.primitive_allowlist = {
             key: frozenset(_refs(refs))
             for key, refs in (primitive_allowlist or {}).items()
@@ -288,6 +392,28 @@ class L2Reasoner:
             "VALUES(?,?,?,?,?,?)", (self.run_id, task_id, node_id, event, reason, ref),
         )
         return cursor.lastrowid
+
+    def _ingress_rejection(self, *, entrypoint, stage, reason_code, error):
+        """Record an unbound envelope rejection without caller identity values."""
+        with closing(self.store.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            cursor = db.execute(
+                "INSERT INTO l2_reason_ingress_events"
+                "(run_id,entrypoint,stage,decision,reason_code) VALUES(?,?,?,?,?)",
+                (self.run_id, entrypoint, stage, "REJECTED", reason_code),
+            )
+        error.ingress_id = cursor.lastrowid
+        return error
+
+    def ingress_events(self):
+        with closing(self.store.connect()) as db:
+            rows = db.execute(
+                "SELECT ingress_id,entrypoint,stage,decision,reason_code,created_at "
+                "FROM l2_reason_ingress_events WHERE run_id=? ORDER BY ingress_id",
+                (self.run_id,),
+            ).fetchall()
+        keys = ("ingress_id", "entrypoint", "stage", "decision", "reason_code", "created_at")
+        return [dict(zip(keys, row)) for row in rows]
 
     def _put(self, db, kind, payload):
         ref = _artifact_ref(kind, payload)
@@ -345,6 +471,61 @@ class L2Reasoner:
         if not set(primitive_refs) <= set(allowed):
             _reject("Primitive candidate is outside the node allowlist")
 
+    def _gap_settled(self, db, gap_key):
+        has_requests = db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='l0_rec_requests'"
+        ).fetchone() is not None
+        if not has_requests:
+            return False
+        has_abandonments = db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='l0_rec_abandonments'"
+        ).fetchone() is not None
+        rows = db.execute(
+            "SELECT request_id,status FROM l0_rec_requests WHERE run_id=? AND gap_key=?",
+            (self.run_id, gap_key),
+        ).fetchall()
+        for request_id, status in rows:
+            if status == "WOKEN":
+                return True
+            if has_abandonments and db.execute(
+                "SELECT 1 FROM l0_rec_abandonments WHERE request_id=?", (request_id,)
+            ).fetchone() is not None:
+                return True
+        return False
+
+    def _l1_continuation_feedback(self, graph, node, ref):
+        """Resolve the actual bound L1 revision evidence instead of synthesizing text."""
+        try:
+            artifact = self.store.read(ref)
+        except (ValueError, OSError) as error:
+            raise L2Rejected("L1 feedback requires a readable validator artifact") from error
+        if (not isinstance(artifact, dict) or artifact.get("kind") != "l1_validator"
+                or artifact.get("schema_version") != "minari.l1/1"):
+            _reject("L1 feedback does not reference a current L1 validator artifact")
+        binding = artifact.get("binding")
+        if not isinstance(binding, dict) or any(binding.get(key) != expected for key, expected in (
+            ("run_id", self.run_id), ("task_id", graph.task_id),
+            ("node_id", node.node_id), ("graph_revision", graph.revision),
+            ("node_version", graph.node_version(node.node_id)),
+        )):
+            _reject("L1 feedback validator binding is stale")
+        payload = artifact.get("payload")
+        if not isinstance(payload, dict) or payload.get("result") != "ACCEPTED":
+            _reject("L1 feedback validator did not accept the revision")
+        for key in ("proposal_ref", "output_ref"):
+            candidate = payload.get(key)
+            try:
+                self.store.read(_string(candidate))
+            except (ValueError, OSError, KeyError) as error:
+                raise L2Rejected(f"L1 feedback {key} is unavailable") from error
+        feedback = {
+            "ref": ref, "kind": "feedback",
+            "diagnostic_ref": ref, "reason_code": "l1_structural_revision",
+            "output_revision": payload.get("output_revision"),
+            "proposal_digest": payload.get("proposal_digest"),
+        }
+        return feedback, ref
+
     def _feedback(self, db, graph, node, prev, kind, ref):
         if prev is None:
             if kind is not None or ref is not None:
@@ -363,11 +544,13 @@ class L2Reasoner:
         if self.recursive and prev["role"] == "L1":
             if kind != "feedback" or not graph.children_of(node.node_id):
                 _reject("L1 continuation requires completed local child work")
-            return {"ref": ref, "reason": "local child results are ready"}, ref
+            return self._l1_continuation_feedback(graph, node, ref)
         feedback = self._read(db, ref, "validator")
         if feedback["output_ref"] not in prev["output_refs"]:
             _reject("feedback is not bound to the preceding round output")
         verdicts = {item["verdict"] for item in feedback["checks"].values()}
+        if self.recursive and "FAIL" in verdicts and kind == "feedback":
+            _reject("independent failure requires independent_failure change_kind")
         if kind == "feedback" and verdicts == {"PASS"} and not (
             self.recursive and self._read(db, feedback["output_ref"], "output")["kind"] == "local_plan"
         ):
@@ -381,16 +564,19 @@ class L2Reasoner:
         request = json.loads(row[0])["request"] if row else None
         visible = {"ref": ref, "checks": feedback["checks"]}
         if self.recursive:
-            visible["checks"] = {key: {field: value[field] for field in ("verdict", "evidence_ref")}
-                                 for key, value in feedback["checks"].items()}
-        if self.recursive:
             prior = self._read(db, feedback["output_ref"], "output")
             if prior["kind"] == "local_plan":
                 visible["prior_plan"] = prior["payload"]["steps"]
         if request is not None and kind not in ("gap", "decomposition_change"):
             if self.recursive and request["revision"] < graph.revision and kind == "feedback":
-                visible["gap_expired"] = "The prior request version expired. Reassess the local missing fact."
-                return visible, ref
+                if not self._gap_settled(db, request["request_id"]):
+                    _reject("preceding L2 gap is still pending; exact resolution or settlement is required")
+                expired = {
+                    "ref": ref, "kind": "gap_expired",
+                    "reason_code": "graph_revision_superseded",
+                    "diagnostic_ref": ref,
+                }
+                return expired, ref
             _reject("preceding L2 gap requires resolved L0 feedback or a decomposition change")
         if kind == "gap":
             if request is None:
@@ -418,6 +604,11 @@ class L2Reasoner:
         return visible, change_ref
 
     def _claimed_gap_work(self, db, graph, node_id):
+        if self.gap_claim_verifier is not None:
+            work_item_id = self.gap_claim_verifier(db, graph, node_id)
+            if isinstance(work_item_id, str) and work_item_id.strip():
+                return work_item_id
+            _reject("CLAIM_REQUIRED: L2 gap requires a current CLAIMED queue work item")
         if db.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='node_queue_work'"
         ).fetchone() is not None:
@@ -433,7 +624,7 @@ class L2Reasoner:
             ).fetchone()
             if row is not None:
                 return row[0]
-        _reject("L2 gap requires a current CLAIMED queue work item")
+        _reject("CLAIM_REQUIRED: L2 gap requires a current CLAIMED queue work item")
 
     def _projection(self, db, task_id, node_id, primitive_refs, change_kind, feedback_ref):
         graph, node, nodes, dependencies = self._context(db, task_id, node_id)
@@ -459,7 +650,7 @@ class L2Reasoner:
             "target": {"task_id": task_id, "node_id": node_id, "revision": graph.revision,
                        "node_version": version, "contract_ref": digest(asdict(node))},
             "goal": {"contract": node.contract, "inputs": _port_map(node.inputs),
-                     "outputs": _port_map(node.outputs), "checks": checks or ["l2_structure"],
+                     "outputs": _port_map(node.outputs), "checks": checks,
                      "obligations": [
                          {"id": item.obligation_id, "requirement": item.requirement,
                           "checks": item.checks} for item in node.obligations
@@ -483,9 +674,10 @@ class L2Reasoner:
         _guard_fields(visible)
         hidden = _outside_text(graph, node, released)
         for field in ("goal", "boundary", "primitive_refs", "feedback"):
-            _local_text(visible[field], hidden)
+            _local_text(visible[field], hidden, self.hidden_match_min_length)
         _local_text(visible["ancestor_obligations"],
-                    _outside_text(graph, node, released, allowed_contracts=ancestor_ids))
+                    _outside_text(graph, node, released, allowed_contracts=ancestor_ids),
+                    self.hidden_match_min_length)
         return visible, {
             "previous_work_item_id": prev["work_item_id"] if prev else None,
             "change_kind": change_kind, "change_ref": change_ref,
@@ -495,7 +687,12 @@ class L2Reasoner:
     def project(self, task_id, node_id, *, primitive_refs=(), change_kind=None,
                 feedback_ref=None, **extra_fields):
         """Persist and return the exact teacher-visible input plus its replay reference."""
-        task_id, node_id = _json([_string(task_id), _string(node_id)])
+        try:
+            task_id, node_id = _json([_string(task_id), _string(node_id)])
+        except L2Rejected as error:
+            self._ingress_rejection(entrypoint="L2.project", stage="envelope",
+                                    reason_code="invalid_identity", error=error)
+            raise
         with closing(self.store.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             try:
@@ -513,6 +710,73 @@ class L2Reasoner:
                 raise
             self._event(db, task_id, node_id, "PROJECTED", "local input persisted", ref)
             return {"projection_ref": ref, "input": visible}
+
+    def _validate_local_output(self, graph, node, visible, output):
+        released = set(visible["dependencies"].values())
+        for results in visible.get("local_results", {}).values():
+            released.update(ref for result in results for ref in result.values())
+        hidden = _outside_text(graph, node, released)
+        kind = _validate_output(
+            output, visible, hidden, recursive=self.recursive,
+            min_length=self.hidden_match_min_length,
+        )
+        if self.recursive and kind is OutputKind.INTERMEDIATE_BEHAVIOR:
+            self._validate_frozen_behavior(node, output, visible)
+        return kind, hidden
+
+    def _run_local_checks(self, visible, output, hidden):
+        checks = _checked_results(
+            self.checker(_json(visible), _json(output)), visible, hidden,
+            self.hidden_match_min_length,
+        )
+        self._verify_checked_evidence(checks)
+        return checks
+
+    def check_alternative(self, graph, node, visible, output):
+        """Check a candidate in the current projection without publishing it."""
+        _, hidden = self._validate_local_output(graph, node, visible, output)
+        return self._run_local_checks(visible, output, hidden)
+
+    def _validate_frozen_behavior(self, node, output, visible):
+        """Reject an unverified recursive behavior dict at the L2 admission gate."""
+        behavior = output["payload"]["behavior"]
+        if not isinstance(behavior, dict):
+            _reject("behavior requires a structured BIR/BCS bundle")
+        try:
+            report = validate_behavior(
+                behavior, allowed_writes=node.scope.writes, semantic_kernel=True,
+            )
+        except (ValueError, KeyError, TypeError) as error:
+            raise L2Rejected("frozen validator rejected the local behavior") from error
+        bindings = [
+            binding
+            for function in report.get("effective_view", {}).values()
+            for binding in function.get("primitive_bindings", {}).values()
+            if "primitive" in binding
+        ]
+        used = {binding["primitive"] for binding in bindings}
+        allowed = set(visible["primitive_refs"])
+        if not used <= allowed:
+            _reject("behavior Primitive bindings must match authorized candidates")
+        if "primitive_refs" in output and used != set(output["primitive_refs"]):
+            _reject("behavior Primitive bindings must match selected candidates")
+        if any(type(binding.get("provider_revision")) is not int
+               or binding["provider_revision"] < 1 for binding in bindings):
+            _reject("behavior Primitive lacks a verified provider revision")
+        if (report.get("gates", {}).get("enter_behavior") != "PASS"
+                or not report.get("effective_view")):
+            _reject("frozen validator did not establish local behavior semantics")
+
+    def _verify_checked_evidence(self, checks):
+        """Recursive evidence references must resolve to readable Store artifacts."""
+        if not self.recursive:
+            return
+        for item in checks.values():
+            if item["verdict"] in ("PASS", "FAIL"):
+                try:
+                    self.store.read(item["evidence_ref"])
+                except (ValueError, OSError) as error:
+                    raise L2Rejected("independent check evidence is unavailable") from error
 
     def _admit(self, db, task_id, node_id, args, fingerprint):
         key = (self.run_id, args["invocation_id"])
@@ -555,37 +819,43 @@ class L2Reasoner:
                            if graph.evidence_for(child) is not None]
                 if duty.children and current != visible["local_results"][duty.obligation_id]:
                     _reject("stale local child results")
-        released = set(dependencies.values())
-        for results in visible.get("local_results", {}).values():
-            released.update(ref for result in results for ref in result.values())
-        hidden = _outside_text(graph, node, released)
-        kind = _validate_output(output, visible, hidden, recursive=self.recursive)
+        kind, hidden = self._validate_local_output(graph, node, visible, output)
+        if (kind is OutputKind.CHILD_PROPOSAL and graph.children_of(node_id)
+                and "contract_change" not in output["payload"]):
+            _reject("ordinary proposal cannot revise an already decomposed node")
         queue_work_id = self._claimed_gap_work(db, graph, node_id) if kind is OutputKind.GAP else None
-        if kind is OutputKind.TYPED_HOLE:
-            if not self.recursive:
-                _reject("typed holes require a recursive runtime")
-            checks = {}
-        else:
-            checks = _checked_results(self.checker(_json(visible), _json(output)), visible, hidden)
+        if kind is OutputKind.TYPED_HOLE and not self.recursive:
+            _reject("typed holes require a recursive runtime")
         output_ref = _artifact_ref("output", output)
-        validation = {"output_ref": output_ref, "checks": checks}
+        if kind in (OutputKind.STOP, OutputKind.TYPED_HOLE):
+            checks = {}
+            check_execution = "NOT_RUN"
+            reason_code = "stop_action" if kind is OutputKind.STOP else "typed_hole"
+        else:
+            checks = self._run_local_checks(visible, output, hidden)
+            check_execution = "EXECUTED"
+            reason_code = None
+        validation = {
+            "output_ref": output_ref, "checks": checks,
+            "check_execution": check_execution,
+        }
+        if reason_code is not None:
+            validation["reason_code"] = reason_code
         validator_ref = _artifact_ref("validator", validation)
         verdicts = {item["verdict"] for item in checks.values()}
         business_status = "FAIL" if "FAIL" in verdicts else "UNKNOWN"
         close = args["close"]
-        if self.recursive and close:
-            close = verdicts == {"PASS"} and (
-                node.atomicity.is_atomic or bool(graph.children_of(node_id))
-            )
         if close:
-            if (not node.atomicity.is_atomic and not self.recursive) or kind not in (
-                OutputKind.BINDING, OutputKind.INTERMEDIATE_BEHAVIOR,
-            ):
-                _reject("closure requires an atomic node and a local result")
+            if not (node.atomicity.is_atomic or bool(graph.children_of(node_id))):
+                _reject("CLOSE_NOT_ADMISSIBLE: closure requires an atomic node and a local result")
+            if kind not in (OutputKind.BINDING, OutputKind.INTERMEDIATE_BEHAVIOR):
+                _reject("CLOSE_NOT_ADMISSIBLE: closure requires a local result")
             if node.outputs and kind is not OutputKind.BINDING:
-                _reject("closure requires all declared output bindings")
+                _reject("CLOSE_NOT_ADMISSIBLE: closure requires all declared output bindings")
             if verdicts != {"PASS"}:
-                _reject("closure requires independent PASS evidence")
+                _reject("CLOSE_NOT_ADMISSIBLE: closure requires independent PASS evidence")
+            if not set(visible["goal"]["checks"]) <= set(checks):
+                _reject("CLOSE_NOT_ADMISSIBLE: closure evidence does not satisfy the node's independent checks")
             evidence = NodeEvidence(
                 task_id, node_id, graph.revision,
                 tuple((port.name, output_ref) for port in node.outputs),
@@ -596,7 +866,7 @@ class L2Reasoner:
                 # Validate against the RD-01 closure rules without publishing graph evidence.
                 graph.with_evidence(evidence)
             except ValueError:
-                _reject("closure evidence does not satisfy the node's independent checks")
+                _reject("CLOSE_NOT_ADMISSIBLE: closure evidence does not satisfy the node's independent checks")
             business_status = "PASS"
 
         round_item, error = self.rounds._submit_in_tx(
@@ -607,7 +877,11 @@ class L2Reasoner:
             validator_refs=(validator_ref,), feedback_ref=projection.get(
                 "feedback_ref", feedback["ref"] if feedback else None),
             change_kind=projection["change_kind"], change_ref=projection["change_ref"],
-            state_ref=f"l2:{kind.value}:{business_status}:{close}",
+            state_ref="l2:" + digest({
+                "kind": kind.value, "business_status": business_status, "close": close,
+                "dependencies": visible["dependencies"],
+                "local_results": visible.get("local_results", {}),
+            }),
         )
         if error is not None:
             return None, error
@@ -653,7 +927,12 @@ class L2Reasoner:
     def submit(self, task_id, node_id, *, projection_ref, invocation_id, candidate_id,
                output, close=False, attempt=None, tokens_used=0):
         """Check and atomically admit one synthetic result as an independent L2 round."""
-        task_id, node_id = _json([_string(task_id), _string(node_id)])
+        try:
+            task_id, node_id = _json([_string(task_id), _string(node_id)])
+        except L2Rejected as error:
+            self._ingress_rejection(entrypoint="L2.submit", stage="envelope",
+                                    reason_code="invalid_identity", error=error)
+            raise
         with closing(self.store.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             try:

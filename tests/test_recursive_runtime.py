@@ -361,7 +361,7 @@ class RecursiveRuntimeTests(unittest.TestCase):
 
         runtime = self.runtime(plan)
         self.start(runtime, "stalled", entry="L2", atomic=True)
-        self.assertEqual(runtime.run("stalled"), "UNKNOWN")
+        self.assertEqual(runtime.run("stalled"), "STOPPED_NO_PROGRESS")
         self.assertTrue(any(e["event"] == "STOPPED_NO_PROGRESS" for e in runtime.events("stalled")))
         self.record(runtime, "stalled")
 
@@ -640,7 +640,7 @@ class RecursiveRuntimeTests(unittest.TestCase):
             return {"bind": {"amount": 7}}
 
         runtime = self.runtime(finish)
-        self.assertEqual(runtime.run(task), "UNKNOWN")
+        self.assertEqual(runtime.run(task), "INTERRUPTED")
         self.assertEqual(resumed, list(set(goals) - set(interrupted)))
         states = {item["node_id"]: item["status"] for item in runtime.queue.nodes(task)}
         graph = runtime.queue.graphs.load(task)
@@ -666,7 +666,11 @@ class RecursiveRuntimeTests(unittest.TestCase):
             ("text", {"behavior": "THIS_STRING_IS_NOT_A_BIR_OR_BCS_DOCUMENT"}, (), "UNKNOWN"),
             ("malformed", {"behavior": {"bir": {}, "bcs": {}}}, (), "UNKNOWN"),
             ("admitted", {"behavior": bundle, "primitives": ["int.absolute"]}, ("int.absolute",), "VERIFIED"),
+            ("derived", {"behavior": bundle}, ("int.absolute",), "VERIFIED"),
             ("outside", {"behavior": bundle}, (), "UNKNOWN"),
+            ("subset", {"behavior": bundle, "primitives": []}, ("int.absolute",), "UNKNOWN"),
+            ("superset", {"behavior": bundle, "primitives": ["int.absolute", "x.extra"]},
+             ("int.absolute",), "UNKNOWN"),
             ("hole", {"typed_hole": "The implementation still lacks a checked rule."}, (), "UNKNOWN"),
         )
 
@@ -1054,13 +1058,16 @@ class RecursiveRuntimeTests(unittest.TestCase):
                       [event.get("reason") for event in runtime.events("unauthorized-tool")
                        if event["event"] == "REJECTED"])
 
-        # Project artifact content outside the node read scope never reaches the model.
+        # Project artifact content outside the node read scope never reaches the model,
+        # and an unauthorized tool name is never projected into visible["tools"].
         lookup = ProjectArtifacts(self.store, {("unauthorized-scope", "rate"): ("project", (hidden_source,))})
         seen = []
+        offered = []
 
         def project_scope(visible):
             seen.append(json.dumps(visible, sort_keys=True))
-            if visible["tools"]:
+            offered.append(list(visible["tools"]))
+            if "project_artifact" in visible["tools"]:
                 return {"lookup": {"tool": "project_artifact", "query": {"fact": "rate"}}}
             return {"clarify": "No authorized source; provide the rate."}
 
@@ -1070,12 +1077,16 @@ class RecursiveRuntimeTests(unittest.TestCase):
         self.assertEqual(runtime.run("unauthorized-scope"), "WAITING",
                          runtime.events("unauthorized-scope"))
         self.assertTrue(all("NO_ACCESS_MARKER" not in item for item in seen))
+        self.assertTrue(offered)
+        self.assertTrue(all("project_artifact" not in tools for tools in offered), offered)
         lookups = [event for event in runtime.events("unauthorized-scope") if event["event"] == "TOOL_LOOKUP"]
-        self.assertEqual([event["sources"] for event in lookups], [[]])
+        self.assertEqual(lookups, [])
         pending = runtime.l0.pending_requests("unauthorized-scope")
         self.assertEqual(len(pending), 1)
-        self.assertTrue(any(step["stage"] == "ASK_USER"
-                            for step in runtime.l0.steps(pending[0]["request_id"])))
+        steps = runtime.l0.steps(pending[0]["request_id"])
+        self.assertEqual([step["stage"] for step in steps],
+                         ["PROJECT_ARTIFACT", "AUTHORIZED_TOOL", "ASK_USER"])
+        self.assertEqual(steps[0]["outcome"], "not_found")
 
         # A factual reply that does not match the trusted observation is rejected.
         source = self.store.artifact({"facts": {"rate": 4}})
@@ -1157,7 +1168,7 @@ class RecursiveRuntimeTests(unittest.TestCase):
         with self.assertRaises(Interrupted):
             runtime.step("t8-l0-interrupt")
         reopened = self.runtime(lambda role, visible: self.fail("unsettled L0 call was repeated"))
-        self.assertEqual(reopened.run("t8-l0-interrupt"), "UNKNOWN",
+        self.assertEqual(reopened.run("t8-l0-interrupt"), "INTERRUPTED",
                          reopened.events("t8-l0-interrupt"))
         events = reopened.events("t8-l0-interrupt")
         self.assertEqual(sum(event["event"] == "INVOKED" for event in events), 2)
@@ -1262,6 +1273,10 @@ class RecursiveRuntimeTests(unittest.TestCase):
         self.assertFalse(any(event["event"] == "EVIDENCE_PUBLISHED" for event in events))
         self.assertIn("implementation output is not the verified artifact",
                       [event.get("reason") for event in events if event["event"] == "REJECTED"])
+        self.assertFalse(any(event["event"] == "IMPLEMENTATION_CHECKED" for event in events))
+        self.assertTrue(any(event["event"] == "OUTPUT_BINDING_REJECTED" for event in events))
+        self.assertEqual([work["status"] for work in runtime.l3.works("l3-wrong-output")],
+                         ["FAILED"])
 
         def check_incomplete(visible, artifact, ref):
             return {"checks": {"other": {"verdict": "PASS", "evidence_ref": self.proofs["PASS"]}},
@@ -1316,3 +1331,146 @@ class RecursiveRuntimeTests(unittest.TestCase):
         self.assertFalse(any(event["event"] == "EVIDENCE_PUBLISHED" for event in events))
         self.assertIn("artifact hash mismatch",
                       [event.get("reason") for event in events if event["event"] == "REJECTED"])
+
+    def test_l0_project_conflict_keeps_gap_and_offers_next_stage(self):
+        self.expected = {root().contract: 7, "Read local rate": 7}
+        conflicting = (
+            self.store.artifact({"facts": {"rate": 4}}),
+            self.store.artifact({"facts": {"rate": 5}}),
+        )
+        project = ProjectArtifacts(
+            self.store, {("conflict-gap", "rate"): ("project", conflicting)})
+
+        def l0(visible):
+            if "project_artifact" in visible["tools"]:
+                return {"lookup": {"tool": "project_artifact", "query": {"fact": "rate"}}}
+            return {"clarify": "Which rate is authoritative?"}
+
+        runtime = self.runtime(self.recovery_script(l0), project_artifacts=project)
+        self.start(runtime, "conflict-gap", inputs=("rate",))
+        self.assertEqual(runtime.run("conflict-gap"), "WAITING",
+                         runtime.events("conflict-gap"))
+        events = runtime.events("conflict-gap")
+        self.assertFalse(any(event["event"] == "DOWNSTREAM_L2" for event in events))
+        self.assertFalse(any(event["event"] == "EVIDENCE_PUBLISHED" for event in events))
+        pending = runtime.l0.pending_requests("conflict-gap")
+        self.assertEqual(len(pending), 1)
+        steps = runtime.l0.steps(pending[0]["request_id"])
+        self.assertEqual(steps[0]["stage"], "PROJECT_ARTIFACT")
+        self.assertEqual(steps[0]["outcome"], "not_found")
+        self.assertEqual(steps[0]["payload"]["reason"], "conflict")
+        self.assertEqual([step["stage"] for step in steps],
+                         ["PROJECT_ARTIFACT", "AUTHORIZED_TOOL", "ASK_USER"])
+
+    def test_visible_tools_filter_project_artifact_by_node_scope(self):
+        self.expected[root().contract] = 7
+
+        def start_interaction(task, reads):
+            node = replace(root(atomic=True), scope=Scope(reads=reads, writes=()))
+            scripted = OfflineTeacher(self.store, lambda role, visible: {
+                "clarify": "Provide the amount."})
+            runtime = RecursiveRuntime(self.store, run_id=RUN, teacher=scripted,
+                                       checker=self.checker, assess_parts=self.assess)
+            runtime.start(task, node, entry="L0", requirements="Complete requirement.")
+            self.assertEqual(runtime.run(task), "INTERACTION_DONE")
+            return scripted.exchanges[-1][1]
+
+        self.assertEqual(start_interaction("root-scope-none", ())["tools"], [])
+        visible = start_interaction("root-scope-project", ("project",))
+        self.assertEqual(visible["tools"], ["project_artifact"])
+
+    def test_l3_missing_check_evidence_maps_to_rejected(self):
+        behavior_ref = self.store.artifact(self.behavior)
+        authorization = L3Authorization("fixture-edits", reads=("project",), writes=("rule",))
+
+        def order(graph, node):
+            return {"artifact_kind": "text", "authorization": authorization,
+                    "behavior_ref": behavior_ref, "evidence_refs": (self.proofs["PASS"],)}
+
+        def missing(visible, artifact, ref):
+            return {"checks": {"check": {"verdict": "PASS", "evidence_ref": "0" * 64}},
+                    "writes": ("rule",), "outputs": {"amount": ref}}
+
+        runtime = self.runtime(
+            lambda role, visible: {"implement": "7"},
+            implementation_order=order, implementation_check=missing,
+        )
+        self.start(runtime, "l3-missing-evidence", entry="L3", atomic=True, writes=("rule",))
+        self.assertEqual(runtime.run("l3-missing-evidence"), "UNKNOWN",
+                         runtime.events("l3-missing-evidence"))
+        events = runtime.events("l3-missing-evidence")
+        self.assertFalse(any(event["event"] in ("IMPLEMENTATION_CHECKED", "EVIDENCE_PUBLISHED")
+                             for event in events))
+        self.assertIn("independent check evidence is unavailable",
+                      [event.get("reason") for event in events if event["event"] == "REJECTED"])
+        self.assertEqual([work["status"] for work in runtime.l3.works("l3-missing-evidence")],
+                         ["FAILED"])
+
+    def test_behavior_provider_revision_must_be_positive_int(self):
+        bundle, _, _ = elaborate_reverse("def rule(): return abs(7)")
+        root_node = replace(root(atomic=True), outputs=())
+        for index, revision in enumerate((0, "1", True, None)):
+            with self.subTest(revision=revision):
+                task = f"rev-bad-{index}"
+                report = {
+                    "gates": {"enter_behavior": "PASS"},
+                    "effective_view": {"fn:rule": {"primitive_bindings": {
+                        "fn:rule/op:1": {"primitive": "int.absolute",
+                                         "provider_revision": revision}}}},
+                }
+                with patch("data_factory.recursive_runtime.validate_behavior",
+                           return_value=report):
+                    runtime = RecursiveRuntime(
+                        self.store, run_id=RUN,
+                        teacher=OfflineTeacher(self.store, lambda role, visible: {
+                            "behavior": bundle}),
+                        checker=self.checker,
+                        primitive_allowlist={(task, "root", 1): ("int.absolute",)},
+                    )
+                    runtime.start(task, root_node, entry="L2", requirements="Verify the local behavior")
+                    self.assertEqual(runtime.run(task), "UNKNOWN", runtime.events(task))
+                self.assertTrue(any("lacks a verified provider revision" in str(event.get("reason"))
+                                    for event in runtime.events(task)
+                                    if event["event"] == "REJECTED"))
+
+    def test_resume_requires_original_limits(self):
+        self.expected[root().contract] = 7
+        script = lambda role, visible: {"bind": {"amount": 7}}
+        runtime = self.runtime(script, limits=Limits(max_calls=8))
+        self.start(runtime, "limit-resume", entry="L2", atomic=True)
+        other = self.runtime(script, limits=Limits(max_calls=9))
+        with self.assertRaisesRegex(ValueError, "resume requires the original budget limits"):
+            other.step("limit-resume")
+        self.assertEqual(runtime.run("limit-resume"), "VERIFIED")
+        raised = self.runtime(script, limits=Limits(max_calls=9))
+        self.start(raised, "limit-new-task", entry="L2", atomic=True)
+        self.assertEqual(raised.run("limit-new-task"), "VERIFIED")
+
+    def test_implement_dispatch_receipts_flowback_and_waiting(self):
+        bundle, _, _ = elaborate_reverse("def rule(): return abs(7)")
+        root_node = replace(root(atomic=True), outputs=())
+        for task, verdict, status in (("impl-flowback", "FAIL", "FLOWBACK"),
+                                      ("impl-waiting", "UNKNOWN", "WAITING_FOR_EVIDENCE")):
+            with self.subTest(task=task):
+                def independent(visible, output, verdict=verdict):
+                    return {key: {"verdict": verdict, "evidence_ref": self.proofs[verdict]}
+                            for key in visible["goal"]["checks"]}
+                runtime = RecursiveRuntime(
+                    self.store, run_id=RUN,
+                    teacher=OfflineTeacher(self.store, lambda role, visible: {
+                        "behavior": bundle, "primitives": ["int.absolute"], "implement": True}),
+                    checker=independent,
+                    primitive_allowlist={(task, "root", 1): ("int.absolute",)},
+                )
+                runtime.start(task, root_node, entry="L2", requirements="Verify the local behavior")
+                self.assertEqual(runtime.step(task), "PROGRESSED")
+                events = runtime.events(task)
+                dispatch = [event for event in events if event["event"] == "IMPLEMENTATION_DISPATCH"]
+                self.assertEqual([event["status"] for event in dispatch], [status])
+                self.assertEqual(dispatch[0]["node_version"], 1)
+                self.assertFalse(any(event["event"] == "IMPLEMENTATION_CHECKED" for event in events))
+                if status == "FLOWBACK":
+                    self.assertEqual(dispatch[0]["reason_code"], "independent_failure")
+                    self.assertTrue(dispatch[0]["failure_evidence_refs"])
+                else:
+                    self.assertEqual(dispatch[0]["reason_code"], "checks_incomplete")

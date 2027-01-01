@@ -153,7 +153,9 @@ def evaluate(store, candidate_id, assessor, *, work_item_id=None, node_id=None,
             raise ValueError('quality and alignment required separately')
         quality = _ratings(rated['quality'], QUALITY)
         alignment = _ratings(rated['alignment'], ALIGNMENT)
-        soft_status = 'SCORED'
+        soft_status = ('SCORED' if any(
+            rating['score'] is not None for rating in (*quality.values(), *alignment.values())
+        ) else SCORING_UNKNOWN)
     evaluation = _evaluation_record(
         row=row, visible=visible, quality=quality, alignment=alignment,
         work_item_id=work_item_id, node_id=node_id, revision=revision,
@@ -277,6 +279,8 @@ def _sample(store, kind, better, worse, better_eval, worse_eval,
     if not _verified(better_verification, status='PASS'):
         return None
     if kind == 'recovery':
+        if (bq is None and ba is None) or (wq is None and wa is None):
+            return None
         if not _verified(worse_verification, status='FAIL') or not feedback:
             return None
         if worse['candidate_id'] not in better.get('parent_refs', []):

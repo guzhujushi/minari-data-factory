@@ -8,8 +8,11 @@ from dataclasses import replace
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
+from behavior_proto.reverse_ast import elaborate_reverse
+
 from data_factory.common.schema import digest
 from data_factory.common.storage import Store
+from data_factory.l0_recovery import L0Recovery
 from data_factory.l2_reasoner import L2Reasoner, L2Rejected, OutputKind
 from data_factory.node_graph import Atomicity, Dependency, Node, NodeEvidence, Obligation, Port, Scope
 from data_factory.node_queue import NodeQueue
@@ -78,6 +81,7 @@ class L2ReasonerTests(unittest.TestCase):
         )
         self.queue.create_graph("task", self.nodes)
         self.rounds = NodeRounds(self.store, run_id="run", queue=self.queue)
+        self.proof = self.store.artifact({"kind": "local-proof", "verdict": "PASS"})
         self.reasoner = L2Reasoner(self.rounds, checker=local_checker, primitive_allowlist={
             ("task", "consumer", 1): [PRIMITIVE],
         })
@@ -201,7 +205,7 @@ class L2ReasonerTests(unittest.TestCase):
             self.project(change_kind="feedback", feedback_ref="fabricated")
         with self.assertRaisesRegex(L2Rejected, "stale"):
             self.submit(first_input, invocation="resample")
-        revised = self.project(change_kind="feedback", feedback_ref=feedback)
+        revised = self.project(change_kind="independent_failure", feedback_ref=feedback)
         self.assertEqual(revised["input"]["feedback"]["checks"], failed["checks"])
         with self.assertRaisesRegex(RoundCauseRejected, "not a change cause"):
             self.reasoner.submit(
@@ -216,7 +220,7 @@ class L2ReasonerTests(unittest.TestCase):
         self.assertEqual(second["round"]["round"], 2)
         self.assertNotEqual(first["round"]["work_item_id"], second["round"]["work_item_id"])
         self.assertEqual(second["round"]["feedback_ref"], feedback)
-        self.assertEqual(second["round"]["change_kind"], "feedback")
+        self.assertEqual(second["round"]["change_kind"], "independent_failure")
         self.assertEqual(second["round"]["change_ref"], feedback)
         self.assertEqual(second["round"]["input_refs"], [revised["projection_ref"]])
         self.assertEqual((second["work_status"], second["business_status"]), ("DONE", "PASS"))
@@ -394,9 +398,8 @@ class L2ReasonerTests(unittest.TestCase):
             self.reasoner.project("atomic", "solo", change_kind="feedback", feedback_ref=ref)
         self.assertEqual(len(self.rounds.rounds("atomic", "solo")), 1)
 
-    @staticmethod
-    def passing_checker(visible, output):
-        return {check: {"verdict": "PASS", "evidence_ref": f"fixture:{check}"}
+    def passing_checker(self, visible, output):
+        return {check: {"verdict": "PASS", "evidence_ref": self.proof}
                 for check in visible["goal"]["checks"]}
 
     def pipeline(self, task_id):
@@ -509,7 +512,7 @@ class L2ReasonerTests(unittest.TestCase):
                           ("check-a", "check-b"), ATOMIC, parent_id=None)
         self.queue.create_graph("two-checks", (two_checks,))
         partial = L2Reasoner(self.rounds, checker=lambda visible, output: {
-            "check-a": {"verdict": "PASS", "evidence_ref": "fixture:check-a"},
+            "check-a": {"verdict": "PASS", "evidence_ref": self.proof},
         })
         two_projection = partial.project("two-checks", "root")
         with self.assertRaisesRegex(L2Rejected, "closure evidence does not satisfy"):
@@ -596,28 +599,45 @@ class L2ReasonerTests(unittest.TestCase):
     def test_stop_and_typed_hole_are_nonclosing_outcomes(self):
         self.verify("source", "artifact:source:verified")
         projection = self.project()
-        stopped = self.submit(projection, "stop", {"reason": "Missing verified local evidence."},
-                              invocation="stop-one")
+        with patch.object(self.reasoner, "checker", side_effect=AssertionError("checker must not run")):
+            stopped = self.submit(projection, "stop", {"reason": "Missing verified local evidence."},
+                                  invocation="stop-one")
         self.assertEqual((stopped["business_status"], stopped["node_closed"]), ("UNKNOWN", False))
+        validator = self.reasoner.read_artifact(stopped["round"]["validator_refs"][0])
+        self.assertEqual(validator["checks"], {})
+        self.assertEqual(validator["check_execution"], "NOT_RUN")
+        self.assertEqual(validator["reason_code"], "stop_action")
         self.assertIsNone(self.queue.graphs.load("task").evidence_for("consumer"))
         next_projection = self.project(
             change_kind="feedback", feedback_ref=stopped["round"]["validator_refs"][0],
         )
-        with self.assertRaisesRegex(L2Rejected, "closure requires an atomic node"):
+        with self.assertRaisesRegex(L2Rejected, "CLOSE_NOT_ADMISSIBLE"):
             self.submit(next_projection, "stop", {"reason": "Still missing."},
                         invocation="stop-two", close=True)
         self.assertEqual(len(self.rounds.rounds("task")), 1)
         self.queue.create_graph("hole", (make_node("root", "Verify one checked value.", parent=None),))
         hole = L2Reasoner(self.rounds, checker=self.passing_checker, recursive=True)
         projected = hole.project("hole", "root")
+        hole_output = {
+            "target": projected["input"]["target"], "kind": "typed_hole",
+            "payload": {"reason": "A checked rule is still missing."},
+        }
+        with self.assertRaisesRegex(L2Rejected, "CLOSE_NOT_ADMISSIBLE"):
+            hole.submit(
+                "hole", "root", projection_ref=projected["projection_ref"],
+                invocation_id="hole-close", candidate_id="candidate:hole-close",
+                output=hole_output, close=True,
+            )
         result = hole.submit(
             "hole", "root", projection_ref=projected["projection_ref"],
             invocation_id="hole", candidate_id="candidate:hole",
-            output={"target": projected["input"]["target"], "kind": "typed_hole",
-                    "payload": {"reason": "A checked rule is still missing."}}, close=True,
+            output=hole_output,
         )
         self.assertEqual((result["business_status"], result["node_closed"]), ("UNKNOWN", False))
-        self.assertEqual(hole.read_artifact(result["round"]["validator_refs"][0])["checks"], {})
+        validator = hole.read_artifact(result["round"]["validator_refs"][0])
+        self.assertEqual(validator["checks"], {})
+        self.assertEqual(validator["check_execution"], "NOT_RUN")
+        self.assertEqual(validator["reason_code"], "typed_hole")
         self.assertIsNone(self.queue.graphs.load("hole").evidence_for("root"))
 
     def test_recursive_parent_waits_for_obligations_and_rejects_stale_local_results(self):
@@ -702,7 +722,7 @@ class L2ReasonerTests(unittest.TestCase):
             output={"target": first_projection["input"]["target"], "kind": "binding", "payload": bad},
         )
         second_projection = reasoner.project(
-            "calls", "consumer", change_kind="feedback",
+            "calls", "consumer", change_kind="independent_failure",
             feedback_ref=first["round"]["validator_refs"][0],
         )
         with self.assertRaisesRegex(RoundBudgetExceeded, "root_invocation_budget"):
@@ -731,7 +751,7 @@ class L2ReasonerTests(unittest.TestCase):
             output={"target": first_projection["input"]["target"], "kind": "binding", "payload": bad},
         )
         second_projection = reasoner.project(
-            "tokens", "consumer", change_kind="feedback",
+            "tokens", "consumer", change_kind="independent_failure",
             feedback_ref=first["round"]["validator_refs"][0],
         )
         with self.assertRaisesRegex(RoundBudgetExceeded, "root_token_budget"):
@@ -754,7 +774,7 @@ class L2ReasonerTests(unittest.TestCase):
             output={"target": first_projection["input"]["target"], "kind": "binding", "payload": bad},
         )
         second_projection = reasoner.project(
-            "stall", "consumer", change_kind="feedback",
+            "stall", "consumer", change_kind="independent_failure",
             feedback_ref=first["round"]["validator_refs"][0],
         )
         repeated = reasoner.submit(
@@ -766,7 +786,7 @@ class L2ReasonerTests(unittest.TestCase):
         self.assertEqual(rounds.budget("stall", "consumer")["status"], "STOPPED_NO_PROGRESS")
         self.assertTrue(any(event["event"] == "STOPPED_NO_PROGRESS" for event in rounds.events("stall")))
         third_projection = reasoner.project(
-            "stall", "consumer", change_kind="feedback",
+            "stall", "consumer", change_kind="independent_failure",
             feedback_ref=repeated["round"]["validator_refs"][0],
         )
         with self.assertRaisesRegex(RoundStopped, "STOPPED_NO_PROGRESS"):
@@ -914,3 +934,344 @@ class L2ReasonerTests(unittest.TestCase):
             self.assertNotIn("marker", repr(last))
         self.assertEqual(self.rounds.rounds("task"), [])
         self.assertIsNone(self.rounds.budget("task"))
+
+    def test_recursive_behavior_requires_frozen_validation_and_selected_primitives(self):
+        self.verify("source", "artifact:source:verified")
+        bundle, _, _ = elaborate_reverse("def rule(): return abs(7)")
+        recursive = L2Reasoner(
+            self.rounds, checker=self.passing_checker, recursive=True,
+            primitive_allowlist={("task", "consumer", 1): ["int.absolute"]},
+        )
+        projection = recursive.project("task", "consumer", primitive_refs=["int.absolute"])
+        target = projection["input"]["target"]
+
+        def submit(output, invocation):
+            return recursive.submit(
+                "task", "consumer", projection_ref=projection["projection_ref"],
+                invocation_id=invocation, candidate_id=f"candidate:{invocation}", output=output,
+            )
+
+        malformed = {
+            "target": target, "kind": "intermediate_behavior",
+            "payload": {"behavior": {"bir": {}, "bcs": {}}},
+        }
+        with self.assertRaisesRegex(L2Rejected, "frozen validator|behavior"):
+            submit(malformed, "malformed-behavior")
+        unselected = {
+            "target": target, "kind": "intermediate_behavior",
+            "primitive_refs": [], "payload": {"behavior": bundle},
+        }
+        with self.assertRaisesRegex(L2Rejected, "selected candidates|authorized candidates"):
+            submit(unselected, "unselected-primitive")
+        self.assertEqual(self.rounds.rounds("task"), [])
+        accepted = submit({
+            "target": target, "kind": "intermediate_behavior",
+            "primitive_refs": ["int.absolute"], "payload": {"behavior": bundle},
+        }, "verified-behavior")
+        self.assertEqual(accepted["work_status"], "DONE")
+        self.assertFalse(accepted["node_closed"])
+        self.assertEqual(len(self.rounds.rounds("task", "consumer")), 1)
+
+    def test_recursive_checker_evidence_must_resolve_to_store_artifacts(self):
+        self.queue.create_graph("proof-gate", (
+            make_node("root", "Verify one checked value.", parent=None),
+        ))
+        missing = lambda visible, output: {
+            "check-local": {"verdict": "PASS", "evidence_ref": "fixture:not-in-store"},
+        }
+        reasoner = L2Reasoner(self.rounds, checker=missing, recursive=True)
+        projection = reasoner.project("proof-gate", "root")
+        with self.assertRaisesRegex(L2Rejected, "evidence is unavailable"):
+            reasoner.submit(
+                "proof-gate", "root", projection_ref=projection["projection_ref"],
+                invocation_id="missing-proof", candidate_id="candidate:missing-proof",
+                output={"target": projection["input"]["target"], "kind": "binding",
+                        "payload": {"outputs": {}}},
+            )
+        self.assertEqual(self.rounds.rounds("proof-gate"), [])
+        good = L2Reasoner(self.rounds, checker=self.passing_checker, recursive=True)
+        accepted = good.submit(
+            "proof-gate", "root", projection_ref=projection["projection_ref"],
+            invocation_id="readable-proof", candidate_id="candidate:readable-proof",
+            output={"target": projection["input"]["target"], "kind": "binding",
+                    "payload": {"outputs": {}}},
+        )
+        self.assertEqual(accepted["work_status"], "DONE")
+
+    def test_parts_and_decomposed_node_proposals_are_locally_gated(self):
+        self.queue.create_graph("parts", (
+            make_node(
+                "root", "Propose one local part.", parent=None, atomicity=COMPOSITE,
+                obligations=(Obligation("duty", "Delegate the local duty.",
+                                        checks=("check-local",)),),
+            ),
+        ))
+        reasoner = L2Reasoner(self.rounds, checker=self.passing_checker, recursive=True)
+        projection = reasoner.project("parts", "root")
+        target = projection["input"]["target"]
+
+        def submit(payload, invocation):
+            return reasoner.submit(
+                "parts", "root", projection_ref=projection["projection_ref"],
+                invocation_id=invocation, candidate_id=f"candidate:{invocation}",
+                output={"target": target, "kind": "child_proposal", "payload": payload},
+            )
+
+        with self.assertRaisesRegex(L2Rejected, "parts must be a nonempty object"):
+            submit({"goal": "Split.", "scope": {"reads": [], "writes": []},
+                    "checks": ["check-local"], "parts": {}}, "empty-parts")
+        with self.assertRaisesRegex(L2Rejected, "missing structured fields"):
+            submit({"parts": {"part": {"goal": "Incomplete."}}}, "bad-part")
+        valid = {"parts": {"part": {
+            "goal": "Perform one local step.", "outputs": {"value": "integer"},
+            "duties": {"duty": [{
+                "requirement": "Own the local duty.",
+                "checks": [{"method": "Check the value."}],
+            }]},
+        }}}
+        accepted = submit(valid, "valid-part")
+        self.assertEqual(accepted["proposal"]["status"], "PROPOSED")
+
+        self.queue.create_graph("decomposed", (
+            make_node(
+                "root", "Coordinate one decomposed node.", parent=None, atomicity=COMPOSITE,
+                obligations=(Obligation("duty", "Delegate to leaf.", ("leaf",)),),
+            ),
+            make_node("leaf", "Produce the leaf value.", parent="root", outputs=(VALUE,)),
+        ))
+        self.queue.record_evidence("decomposed", NodeEvidence(
+            "decomposed", "leaf", 1, (("value", "artifact:decomposed:leaf"),),
+            (("check-local", "proof:decomposed:leaf"),),
+        ))
+        parent_reasoner = L2Reasoner(self.rounds, checker=self.passing_checker, recursive=True)
+        parent_projection = parent_reasoner.project("decomposed", "root")
+        with self.assertRaisesRegex(L2Rejected, "already decomposed"):
+            parent_reasoner.submit(
+                "decomposed", "root", projection_ref=parent_projection["projection_ref"],
+                invocation_id="ordinary-revise", candidate_id="candidate:ordinary-revise",
+                output={"target": parent_projection["input"]["target"],
+                        "kind": "child_proposal",
+                        "payload": {"goal": "Replace the leaf.",
+                                    "scope": {"reads": [], "writes": []},
+                                    "checks": ["check-local"]}},
+            )
+
+    def test_gap_expired_requires_a_settled_l0_request(self):
+        self.verify("source", "artifact:source:verified")
+        work = self.queue.claim(worker="fixture", task_id="task", node_id="consumer")
+        recursive = L2Reasoner(self.rounds, checker=local_checker, recursive=True)
+        projection = recursive.project("task", "consumer")
+        first = recursive.submit(
+            "task", "consumer", projection_ref=projection["projection_ref"],
+            invocation_id="gap-before-revise", candidate_id="candidate:gap-before-revise",
+            output={"target": projection["input"]["target"], "kind": "gap",
+                    "payload": {"question": "Which local precision?"}},
+        )
+        request = first["request"]
+        l0 = L0Recovery(self.store, run_id="run")
+        l0_request = l0.request_gap(
+            task_id="task", node_id="consumer", work_item_id=work["work_item_id"],
+            graph_revision=1, gap_key=request["request_id"],
+            description="Which local precision?", invocation_id="l0-gap-1",
+            requested_fact="local_context",
+        )
+        self.queue.revise_graph(
+            "task", (*self.nodes[:2], replace(self.nodes[2], contract="Check a revised numeric value."),
+                     *self.nodes[3:]), expected_revision=1,
+        )
+        with self.assertRaisesRegex(L2Rejected, "still pending"):
+            recursive.project("task", "consumer", change_kind="feedback",
+                              feedback_ref=first["round"]["validator_refs"][0])
+        l0.abandon(l0_request["request_id"], reason="request graph revision superseded", retry=False)
+        expired = recursive.project("task", "consumer", change_kind="feedback",
+                                    feedback_ref=first["round"]["validator_refs"][0])
+        self.assertEqual(expired["input"]["feedback"]["kind"], "gap_expired")
+        self.assertEqual(expired["input"]["feedback"]["reason_code"],
+                         "graph_revision_superseded")
+
+    def test_gap_claim_verifier_supports_an_alternate_queue_adapter(self):
+        self.verify("source", "artifact:source:verified")
+        reasoner = L2Reasoner(
+            self.rounds, checker=local_checker,
+            gap_claim_verifier=lambda db, graph, node_id: "external-work-1",
+        )
+        projection = reasoner.project("task", "consumer")
+        result = reasoner.submit(
+            "task", "consumer", projection_ref=projection["projection_ref"],
+            invocation_id="external-gap", candidate_id="candidate:external-gap",
+            output={"target": projection["input"]["target"], "kind": "gap",
+                    "payload": {"question": "Which local precision?"}},
+        )
+        self.assertEqual(result["request"]["work_item_id"], "external-work-1")
+        self.pipeline("task-strict")
+        strict = L2Reasoner(self.rounds, checker=local_checker,
+                            gap_claim_verifier=lambda db, graph, node_id: None)
+        strict_projection = strict.project("task-strict", "consumer")
+        with self.assertRaisesRegex(L2Rejected, "CLAIM_REQUIRED"):
+            strict.submit(
+                "task-strict", "consumer", projection_ref=strict_projection["projection_ref"],
+                invocation_id="claim-required", candidate_id="candidate:claim-required",
+                output={"target": strict_projection["input"]["target"], "kind": "gap",
+                        "payload": {"question": "Which local precision?"}},
+            )
+
+    def test_unbound_envelopes_use_ingress_audit_without_fake_identity(self):
+        with self.assertRaises(L2Rejected) as projected:
+            self.reasoner.project(" ", "consumer")
+        with self.assertRaises(L2Rejected) as submitted:
+            self.reasoner.submit(
+                " ", "consumer", projection_ref="not-used", invocation_id="secret-invocation",
+                candidate_id="candidate", output={},
+            )
+        self.assertIsNotNone(projected.exception.ingress_id)
+        self.assertIsNotNone(submitted.exception.ingress_id)
+        events = self.reasoner.ingress_events()
+        self.assertEqual(len(events), 2)
+        self.assertEqual([event["entrypoint"] for event in events],
+                         ["L2.project", "L2.submit"])
+        self.assertTrue(all(event["decision"] == "REJECTED" for event in events))
+        self.assertNotIn("secret-invocation", str(events))
+        with closing(self.store.connect()) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM l2_reason_events").fetchone(), (0,))
+
+    def test_projection_does_not_invent_checks_and_hidden_threshold_is_explicit(self):
+        parent = Node(
+            "root", "Coordinate empty checks.", SCOPE, (),
+            Atomicity(True, False, True, False, "needs decomposition"), parent_id=None,
+            obligations=(Obligation("combine", "Combine the leaf.", ("leaf",)),),
+        )
+        leaf = make_node("leaf", "Produce the leaf value.", parent="root", outputs=(VALUE,))
+        self.queue.create_graph("no-checks", (parent, leaf))
+        self.queue.record_evidence("no-checks", NodeEvidence(
+            "no-checks", "leaf", 1, (("value", "artifact:no-checks:leaf"),),
+            (("check-local", "proof:no-checks:leaf"),),
+        ))
+        recursive = L2Reasoner(self.rounds, checker=self.passing_checker, recursive=True)
+        projection = recursive.project("no-checks", "root")
+        self.assertEqual(projection["input"]["goal"]["checks"], [])
+        with self.assertRaisesRegex(L2Rejected, "outside the local contract"):
+            recursive.submit(
+                "no-checks", "root", projection_ref=projection["projection_ref"],
+                invocation_id="synthetic-check", candidate_id="candidate:synthetic-check",
+                output={"target": projection["input"]["target"], "kind": "local_plan",
+                        "payload": {"steps": [{"action": "Inspect.",
+                                                "check": "l2_structure"}]}},
+            )
+
+        root_node = Node(
+            "root", "Coordinate the short sibling.", SCOPE, ("check-local",),
+            Atomicity(False, False, True, False, "needs children"), parent_id=None,
+            obligations=(Obligation("duty", "Delegate both children.", ("target", "sibling")),),
+        )
+        target_node = make_node("target", "Target local work.", parent="root", outputs=(VALUE,))
+        sibling_node = make_node("sibling", "x", parent="root", outputs=(VALUE,))
+        self.queue.create_graph("threshold", (root_node, target_node, sibling_node))
+        passing = lambda visible, output: {
+            "check-local": {"verdict": "PASS", "evidence_ref": self.proof},
+        }
+        default = L2Reasoner(self.rounds, checker=passing)
+        projection = default.project("threshold", "target")
+        payload = {"behavior": "prefix x suffix"}
+        strict = L2Reasoner(self.rounds, checker=passing, hidden_match_min_length=1)
+        with self.assertRaisesRegex(L2Rejected, "cross-node"):
+            strict.submit(
+                "threshold", "target", projection_ref=projection["projection_ref"],
+                invocation_id="strict-threshold", candidate_id="candidate:strict-threshold",
+                output={"target": projection["input"]["target"],
+                        "kind": "intermediate_behavior", "payload": payload},
+            )
+        default.submit(
+            "threshold", "target", projection_ref=projection["projection_ref"],
+            invocation_id="default-threshold", candidate_id="candidate:default-threshold",
+            output={"target": projection["input"]["target"],
+                    "kind": "intermediate_behavior", "payload": payload},
+        )
+        with self.assertRaisesRegex(ValueError, "positive integer"):
+            L2Reasoner(self.rounds, checker=passing, hidden_match_min_length=0)
+
+    def test_recursive_feedback_preserves_observation_diagnostics(self):
+        self.queue.create_graph("observe", (
+            make_node("root", "Compare one local value.", parent=None),
+        ))
+        failed = lambda visible, output: {
+            "check-local": {
+                "verdict": "FAIL", "evidence_ref": self.proof,
+                "observation": "local check observed 3 instead of 2",
+            },
+        }
+        reasoner = L2Reasoner(self.rounds, checker=failed, recursive=True)
+        projection = reasoner.project("observe", "root")
+        first = reasoner.submit(
+            "observe", "root", projection_ref=projection["projection_ref"],
+            invocation_id="observe-one", candidate_id="candidate:observe-one",
+            output={"target": projection["input"]["target"], "kind": "binding",
+                    "payload": {"outputs": {}}},
+        )
+        self.assertEqual(first["business_status"], "FAIL")
+        with self.assertRaisesRegex(L2Rejected, "independent_failure change_kind"):
+            reasoner.project(
+                "observe", "root", change_kind="feedback",
+                feedback_ref=first["round"]["validator_refs"][0],
+            )
+        next_projection = reasoner.project(
+            "observe", "root", change_kind="independent_failure",
+            feedback_ref=first["round"]["validator_refs"][0],
+        )
+        observation = next_projection["input"]["feedback"]["checks"]["check-local"]["observation"]
+        self.assertEqual(observation, "local check observed 3 instead of 2")
+
+    def test_l1_continuation_feedback_reads_bound_proposal_and_check_artifacts(self):
+        root = make_node(
+            "root", "Coordinate two local children.", parent=None, atomicity=COMPOSITE,
+            obligations=(Obligation("duty", "Own both children.", ("leaf",)),),
+        )
+        leaf = make_node("leaf", "Produce one local value.", parent="root", outputs=(VALUE,))
+        self.queue.create_graph("l1-follow", (root, leaf))
+        self.queue.record_evidence("l1-follow", NodeEvidence(
+            "l1-follow", "leaf", 1, (("value", "artifact:l1-follow:leaf"),),
+            (("check-local", "proof:l1-follow:leaf"),),
+        ))
+        binding = {
+            "run_id": "run", "task_id": "l1-follow", "node_id": "root",
+            "graph_revision": 1, "node_version": 1,
+            "work_item_id": "node-round:l1-follow", "invocation_id": "l1-follow",
+            "candidate_id": "candidate:l1-follow",
+        }
+        input_ref = self.store.artifact({
+            "schema_version": "minari.l1/1", "kind": "l1_input",
+            "binding": binding, "producer": {"role": "L1Decomposer", "version": "1"},
+            "payload": {"request": {"task_id": "l1-follow"}},
+            "training_eligible": False, "production_enabled": False,
+        })
+        output_ref = self.store.artifact({
+            "schema_version": "minari.l1/1", "kind": "l1_output",
+            "binding": binding, "producer": {"role": "L1Decomposer", "version": "1"},
+            "payload": {"status": "ACCEPTED", "output_revision": 1},
+            "training_eligible": False, "production_enabled": False,
+        })
+        validator_ref = self.store.artifact({
+            "schema_version": "minari.l1/1", "kind": "l1_validator",
+            "binding": binding, "producer": {"role": "L1Decomposer", "version": "1"},
+            "payload": {
+                "method": "l1_structure_v1", "proposal_ref": input_ref,
+                "output_ref": output_ref, "proposal_digest": digest({"proposal": "bound"}),
+                "input_revision": 1, "output_revision": 1, "result": "ACCEPTED",
+            },
+            "training_eligible": False, "production_enabled": False,
+        })
+        self.rounds.submit(
+            task_id="l1-follow", node_id="root", role="L1", invocation_id="l1-follow",
+            candidate_id="candidate:l1-follow", input_refs=(input_ref,),
+            output_refs=(output_ref,), validator_refs=(validator_ref,), state_ref=output_ref,
+        )
+        reasoner = L2Reasoner(self.rounds, checker=self.passing_checker, recursive=True)
+        projection = reasoner.project(
+            "l1-follow", "root", change_kind="feedback", feedback_ref=validator_ref,
+        )
+        feedback = projection["input"]["feedback"]
+        self.assertEqual(feedback["kind"], "feedback")
+        self.assertEqual(feedback["diagnostic_ref"], validator_ref)
+        self.assertEqual(feedback["reason_code"], "l1_structural_revision")
+        self.assertEqual(feedback["output_revision"], 1)
+        self.assertEqual(feedback["proposal_digest"], digest({"proposal": "bound"}))
+        self.assertNotIn("synthetic", repr(feedback).lower())

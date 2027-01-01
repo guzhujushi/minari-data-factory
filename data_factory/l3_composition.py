@@ -81,6 +81,10 @@ class L3InvocationConflict(L3CompositionError):
     """An invocation id was replayed with a different payload."""
 
 
+class L3StaleComposition(L3CompositionError):
+    """An old composition invocation was reused after the graph changed."""
+
+
 class CompositionRewriteRejected(L3CompositionError):
     """Composition work may wire artifacts but never rewrite the whole task."""
 
@@ -319,6 +323,12 @@ CREATE TABLE IF NOT EXISTS l3_comp_events (
 );
 CREATE INDEX IF NOT EXISTS l3_comp_events_task
     ON l3_comp_events(run_id, task_id, event_id);
+CREATE TRIGGER IF NOT EXISTS l3_comp_events_no_update
+BEFORE UPDATE ON l3_comp_events
+BEGIN SELECT RAISE(ABORT, 'l3_comp_events is append-only'); END;
+CREATE TRIGGER IF NOT EXISTS l3_comp_events_no_delete
+BEFORE DELETE ON l3_comp_events
+BEGIN SELECT RAISE(ABORT, 'l3_comp_events is append-only'); END;
 """
 
 
@@ -478,11 +488,18 @@ def _normalize_artifact(item, index):
     port = _identifier(f"artifact[{index}].port", item.get("port"))
     artifact_ref = _identifier(f"artifact[{index}].artifact_ref", item.get("artifact_ref"))
     port_version = item.get("port_version")
+    if "port_version" in item and port_version is None:
+        raise ValueError(f"artifact[{index}].port_version does not accept null")
     if port_version is not None and (type(port_version) is not int or port_version < 1):
         raise ValueError(f"artifact[{index}].port_version must be a positive integer")
     graph_revision = item.get("graph_revision")
+    if "graph_revision" in item and graph_revision is None:
+        raise ValueError(f"artifact[{index}].graph_revision does not accept null")
     if graph_revision is not None and (type(graph_revision) is not int or graph_revision < 1):
         raise ValueError(f"artifact[{index}].graph_revision must be a positive integer")
+    for name in ("reads", "writes"):
+        if name in item and item[name] is None:
+            raise ValueError(f"artifact[{index}].{name} does not accept null")
     reads = _refs(f"artifact[{index}].reads", item.get("reads", ()), allow_empty=True)
     writes = _refs(f"artifact[{index}].writes", item.get("writes", ()), allow_empty=True)
     return {
@@ -510,8 +527,26 @@ def _normalize_global_verification(value):
     responsible = value.get("responsible_node_id")
     if responsible is not None:
         responsible = _identifier("global_verification.responsible_node_id", responsible)
+    if passed:
+        # A locating node is only meaningful for an independent FAIL. Legacy
+        # callers may still carry one on PASS; it is ignored rather than reused.
+        responsible = None
     return {"provided": True, "passed": passed, "check_refs": list(check_refs),
             "responsible_node_id": responsible}
+
+
+def _normalize_extra_inputs(value):
+    if value is None:
+        return {}
+    if not isinstance(value, Mapping):
+        raise ValueError("extra_inputs must be a mapping")
+    result = {}
+    for key, ref in value.items():
+        key = _identifier("extra_inputs key", key)
+        ref = _identifier(f"extra_inputs[{key}]", ref)
+        result[key] = ref
+    safe(dict(result))
+    return dict(sorted(result.items()))
 
 
 def _normalize_original_obligations(values):
@@ -576,6 +611,43 @@ class L3Composition:
             )
         with closing(store.connect()) as db, db:
             db.executescript(SCHEMA)
+
+    def _evidence_is_readable(self, ref):
+        """Accept Store artifacts and current L2 private artifacts as readable.
+
+        L2 still keeps its artifacts in ``l2_reason_artifacts`` under ``l2:``
+        references; unified Store materialisation is a cross-module target.
+        """
+        if not isinstance(ref, str) or not ref.strip():
+            return False
+        try:
+            self.store.read(ref)
+            return True
+        except (ValueError, OSError):
+            pass
+        if not ref.startswith("l2:"):
+            return False
+        try:
+            with closing(self.store.connect()) as db:
+                if db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' "
+                    "AND name='l2_reason_artifacts'"
+                ).fetchone() is None:
+                    return False
+                row = db.execute(
+                    "SELECT kind, payload FROM l2_reason_artifacts "
+                    "WHERE run_id=? AND ref=?",
+                    (self.run_id, ref),
+                ).fetchone()
+        except Exception:
+            return False
+        if row is None:
+            return False
+        try:
+            payload = json.loads(row[1])
+            return ref == "l2:" + digest([row[0], payload])
+        except (TypeError, ValueError):
+            return False
 
     def _log_event(self, db, *, task_id, node_id, event, detail):
         payload = safe(dict(detail))
@@ -647,13 +719,13 @@ class L3Composition:
 
     @staticmethod
     def _claim_matches(existing, *, task_id, node_id, worker, behavior_ref,
-                       behavior_evidence_refs, authorization):
+                       behavior_verified, behavior_evidence_refs, authorization):
         return (
             existing["task_id"] == task_id
             and existing["node_id"] == node_id
             and existing["worker"] == worker
             and existing["behavior_ref"] == behavior_ref
-            and existing["behavior_verified"] is True
+            and existing["behavior_verified"] is behavior_verified
             and existing["behavior_evidence_refs"] == behavior_evidence_refs
             and existing["authority_ref"] == authorization.authority_ref
             and existing["authorized_reads"] == authorization.reads
@@ -699,7 +771,7 @@ class L3Composition:
         if existing is not None:
             if self._claim_matches(
                 existing, task_id=task_id, node_id=node_id, worker=worker,
-                behavior_ref=behavior_ref,
+                behavior_ref=behavior_ref, behavior_verified=behavior_verified,
                 behavior_evidence_refs=behavior_evidence_refs,
                 authorization=authorization,
             ):
@@ -858,259 +930,345 @@ class L3Composition:
             raise KeyError(work_item_id)
         work = _work_dict(row)
         task_id, node_id = work["task_id"], work["node_id"]
+        error = None
+        result = None
 
-        def reject(error_cls, message, extra=None):
-            detail = {"reason": message, **(extra or {})}
-            event = self._record_event(
-                task_id=task_id, node_id=node_id, event="L3_REJECTED", detail=detail,
-            )
-            raise error_cls(message, detail=detail, event_id=event["event_id"])
+        class _AbortRejection(Exception):
+            pass
 
-        if not isinstance(implementation, Mapping):
-            raise ValueError("implementation must be a mapping")
-        safe(dict(implementation))
-        forbidden = _find_forbidden_key(implementation, CONTRACT_FIELDS, "implementation")
-        if forbidden:
-            reject(L3ContractMutationRejected,
-                   f"implementation may not modify contract field: {forbidden}",
-                   {"field": forbidden})
-        rewrite = _find_forbidden_key(
-            implementation, WHOLE_TASK_REWRITE_FIELDS, "implementation",
-        )
-        if rewrite:
-            reject(CompositionRewriteRejected,
-                   f"implementation may not request whole-task rewrite field: {rewrite}",
-                   {"field": rewrite})
-        writes = _refs("writes", implementation.get("writes", ()), allow_empty=True)
-        if not writes:
-            reject(L3AuthorizationRejected,
-                   "implementation must declare a nonempty write region")
-        patch_refs = _refs(
-            "patch_refs", implementation.get("patch_refs", ()), allow_empty=True,
-        )
-        artifact_refs = _refs(
-            "artifact_refs", implementation.get("artifact_refs", ()), allow_empty=True,
-        )
-        if not patch_refs and not artifact_refs:
-            raise ValueError("implementation requires patch_refs or artifact_refs")
-        local_checks = _mapping_refs("local_checks", implementation.get("local_checks"))
-        local_passed = implementation.get("local_passed")
-        if type(local_passed) is not bool:
-            raise ValueError("local_passed must be explicit true or false")
-        failure_class = implementation.get("failure_class")
-        if failure_class is not None:
-            failure_class = _identifier("failure_class", failure_class)
-            if failure_class not in FAILURE_CLASSES:
-                reject(L3FlowbackRejected,
-                       "unknown failure_class; expected behavior, requirement, or context",
-                       {"failure_class": failure_class})
-        failure_evidence_refs = _refs(
-            "failure_evidence_refs",
-            implementation.get("failure_evidence_refs", ()), allow_empty=True,
-        )
-        responsible_node_id = implementation.get("responsible_node_id")
-        if responsible_node_id is not None:
-            responsible_node_id = _identifier("responsible_node_id", responsible_node_id)
-        input_refs = _refs(
-            "input_refs", implementation.get("input_refs", ()), allow_empty=True,
-        )
-        tokens_used = implementation.get("tokens_used", 0)
-        if type(tokens_used) is not int or tokens_used < 0:
-            raise ValueError("tokens_used must be a nonnegative integer")
-        candidate_id = implementation.get("candidate_id")
-        if candidate_id is None:
-            candidate_id = "l3-candidate:" + work["invocation_id"]
-        else:
-            candidate_id = _identifier("candidate_id", candidate_id)
-        reason = implementation.get("reason")
-        if reason is None:
-            reason = f"L3 local verification {'passed' if local_passed else 'failed'} on node {node_id}"
-        else:
-            reason = _identifier("reason", reason)
-        for name, value in (("change_kind", change_kind),
-                            ("change_ref", change_ref),
-                            ("feedback_ref", feedback_ref)):
-            if value is not None:
-                _identifier(name, value)
-
-        round_input_refs = tuple(sorted({
-            work["behavior_ref"], *work["behavior_evidence_refs"],
-            *work["dependency_bindings"].values(), *input_refs,
-        }))
-        round_output_refs = tuple(sorted({*patch_refs, *artifact_refs}))
-        round_validator_refs = tuple(sorted({
-            *local_checks.values(), *failure_evidence_refs,
-        }))
-        state_ref = f"l3:{work_item_id}:{'PASS' if local_passed else 'FAIL'}"
-        round_invocation_id = f"l3-round:{work['invocation_id']}"
-
-        if work["status"] in ("DONE", "FAILED"):
-            with closing(self.store.connect()) as db:
-                flow_row = (self._get_flow_row(db, work["flowback_id"])
-                            if work["flowback_id"] else None)
-                round_row = db.execute(
-                    "SELECT candidate_id, change_kind, change_ref, feedback_ref, role, "
-                    "input_refs, output_refs, validator_refs FROM node_round_items "
-                    "WHERE run_id=? AND work_item_id=?",
-                    (self.run_id, work["round_work_item_id"]),
-                ).fetchone()
-            flow = None if flow_row is None else _flow_dict(flow_row)
-            matches = (
-                work["writes"] == writes
-                and work["patch_refs"] == patch_refs
-                and work["artifact_refs"] == artifact_refs
-                and work["local_checks"] == local_checks
-                and work["local_verification"] == ("PASS" if local_passed else "FAIL")
-                and work["failure_class"] == failure_class
-                and work["input_refs"] == round_input_refs
-                and work["output_refs"] == round_output_refs
-                and work["validator_refs"] == round_validator_refs
-                and work["error"] == (None if local_passed else reason)
-                and round_row is not None
-                and round_row[0] == candidate_id
-                and round_row[1] == change_kind
-                and round_row[2] == change_ref
-                and round_row[3] == feedback_ref
-                and round_row[4] == "L3"
-                and tuple(json.loads(round_row[5])) == round_input_refs
-                and tuple(json.loads(round_row[6])) == round_output_refs
-                and tuple(json.loads(round_row[7])) == round_validator_refs
-                and (
-                    (local_passed and flow is None)
-                    or (not local_passed and flow is not None
-                        and flow["responsible_node_id"] == responsible_node_id
-                        and flow["failure_class"] == failure_class
-                        and flow["evidence_refs"] == failure_evidence_refs)
-                )
-            )
-            if matches:
-                return work
-            event = self._record_event(
-                task_id=task_id, node_id=node_id, event="INVOCATION_CONFLICT",
-                detail={"work_item_id": work_item_id,
-                        "invocation_id": work["invocation_id"]},
-            )
-            raise L3InvocationConflict(
-                "work item already finalized with different payload",
-                event_id=event["event_id"],
-            )
-
-        graph = self.graphs.load(task_id)
-        if graph is None:
-            raise KeyError(task_id)
-        nodes = {node.node_id: node for node in graph.nodes}
-        if node_id not in nodes:
-            raise KeyError(node_id)
-        node = nodes[node_id]
-        if (graph.revision != work["graph_revision"]
-                or graph.node_version(node_id) != work["node_version"]
-                or _node_contract_hash(node) != work["node_contract_hash"]):
-            reject(L3EligibilityRejected, "node contract changed since claim",
-                   {"claimed_revision": work["graph_revision"],
-                    "current_revision": graph.revision,
-                    "claimed_node_version": work["node_version"],
-                    "current_node_version": graph.node_version(node_id)})
-        outside = sorted(set(writes) - set(node.scope.writes))
-        if outside:
-            reject(L3AuthorizationRejected, "writes exceed node region",
-                   {"outside_writes": outside,
-                    "node_writes": sorted(node.scope.writes)})
-        unauthorized = sorted(set(writes) - set(work["authorized_writes"]))
-        if unauthorized:
-            reject(L3AuthorizationRejected, "writes exceed authorization",
-                   {"unauthorized_writes": unauthorized})
-
-        if local_passed:
-            if failure_class is not None or failure_evidence_refs or responsible_node_id is not None:
-                raise ValueError(
-                    "passing implementation cannot carry a failure classification or flowback"
-                )
-            missing = sorted(set(node.verification_conditions) - set(local_checks))
-            if missing:
-                reject(L3CompositionError,
-                       "local PASS requires evidence for every verification condition",
-                       {"missing_checks": missing})
-        else:
-            if failure_class is None:
-                reject(L3FlowbackRejected,
-                       "local failure requires an explicit failure_class in "
-                       "behavior/requirement/context")
-            if not failure_evidence_refs:
-                reject(L3FlowbackRejected,
-                       "local failure requires failure_evidence_refs")
-            if responsible_node_id is None or responsible_node_id not in nodes:
-                reject(L3FlowbackRejected,
-                       "local failure requires a responsible_node_id present in the graph",
-                       {"responsible_node_id": responsible_node_id})
-
-        round_record = self.rounds.submit(
-            task_id=task_id, node_id=node_id, role="L3",
-            invocation_id=round_invocation_id, candidate_id=candidate_id,
-            input_refs=round_input_refs, output_refs=round_output_refs,
-            validator_refs=round_validator_refs, feedback_ref=feedback_ref,
-            change_kind=change_kind, change_ref=change_ref,
-            state_ref=state_ref, tokens_used=tokens_used,
-        )
-        status = "DONE" if local_passed else "FAILED"
-        local_verification = "PASS" if local_passed else "FAIL"
-        error_text = None if local_passed else reason
-        flowback_id = None
-        if not local_passed:
-            flowback_id = "l3-flow:" + digest(
-                [self.run_id, task_id, node_id, work_item_id, failure_class]
-            )
-        now = _utc_now()
         with closing(self.store.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            current = _work_dict(self._get_work_row(db, work_item_id))
-            if current["status"] != "CLAIMED":
-                return current
-            if flowback_id is not None:
-                target_role = FAILURE_TARGETS[failure_class]
+            work = _work_dict(self._get_work_row(db, work_item_id))
+
+            def reject(error_cls, message, extra=None):
+                nonlocal error
+                detail = {"reason": message, **(extra or {})}
+                event = self._log_event(
+                    db, task_id=task_id, node_id=node_id,
+                    event="L3_REJECTED", detail=detail,
+                )
+                error = error_cls(message, detail=detail, event_id=event["event_id"])
+                raise _AbortRejection()
+
+            def require_readable(label, refs, error_cls):
+                for ref in refs:
+                    if not self._evidence_is_readable(ref):
+                        reject(error_cls, f"{label} reference is unreadable",
+                               {"ref": ref})
+
+            try:
+                if not isinstance(implementation, Mapping):
+                    reject(L3CompositionError, "implementation must be a mapping")
+                try:
+                    safe(dict(implementation))
+                except (TypeError, ValueError) as exc:
+                    reject(L3CompositionError,
+                           f"implementation must be safe JSON data: {exc}")
+                forbidden = _find_forbidden_key(
+                    implementation, CONTRACT_FIELDS, "implementation",
+                )
+                if forbidden:
+                    reject(L3ContractMutationRejected,
+                           f"implementation may not modify contract field: {forbidden}",
+                           {"field": forbidden})
+                rewrite = _find_forbidden_key(
+                    implementation, WHOLE_TASK_REWRITE_FIELDS, "implementation",
+                )
+                if rewrite:
+                    reject(CompositionRewriteRejected,
+                           f"implementation may not request whole-task rewrite field: {rewrite}",
+                           {"field": rewrite})
+                try:
+                    writes = _refs(
+                        "writes", implementation.get("writes", ()), allow_empty=True,
+                    )
+                    patch_refs = _refs(
+                        "patch_refs", implementation.get("patch_refs", ()),
+                        allow_empty=True,
+                    )
+                    artifact_refs = _refs(
+                        "artifact_refs", implementation.get("artifact_refs", ()),
+                        allow_empty=True,
+                    )
+                except ValueError as exc:
+                    reject(L3CompositionError, str(exc))
+                if not writes:
+                    reject(L3AuthorizationRejected,
+                           "implementation must declare a nonempty write region")
+                if not patch_refs and not artifact_refs:
+                    reject(L3CompositionError,
+                           "implementation requires patch_refs or artifact_refs")
+                try:
+                    local_checks = _mapping_refs(
+                        "local_checks", implementation.get("local_checks"),
+                    )
+                except ValueError as exc:
+                    reject(L3CompositionError, str(exc))
+                local_passed = implementation.get("local_passed")
+                if type(local_passed) is not bool:
+                    reject(L3CompositionError,
+                           "local_passed must be explicit true or false")
+                failure_class = implementation.get("failure_class")
+                if failure_class is not None:
+                    try:
+                        failure_class = _identifier("failure_class", failure_class)
+                    except ValueError as exc:
+                        reject(L3CompositionError, str(exc))
+                    if failure_class not in FAILURE_CLASSES:
+                        reject(L3FlowbackRejected,
+                               "unknown failure_class; expected behavior, requirement, or context",
+                               {"failure_class": failure_class})
+                try:
+                    failure_evidence_refs = _refs(
+                        "failure_evidence_refs",
+                        implementation.get("failure_evidence_refs", ()),
+                        allow_empty=True,
+                    )
+                except ValueError as exc:
+                    reject(L3CompositionError, str(exc))
+                responsible_node_id = implementation.get("responsible_node_id")
+                if responsible_node_id is not None:
+                    try:
+                        responsible_node_id = _identifier(
+                            "responsible_node_id", responsible_node_id,
+                        )
+                    except ValueError as exc:
+                        reject(L3CompositionError, str(exc))
+                try:
+                    input_refs = _refs(
+                        "input_refs", implementation.get("input_refs", ()),
+                        allow_empty=True,
+                    )
+                except ValueError as exc:
+                    reject(L3CompositionError, str(exc))
+                tokens_used = implementation.get("tokens_used", 0)
+                if type(tokens_used) is not int or tokens_used < 0:
+                    reject(L3CompositionError,
+                           "tokens_used must be a nonnegative integer")
+                candidate_id = implementation.get("candidate_id")
+                try:
+                    if candidate_id is None:
+                        candidate_id = "l3-candidate:" + work["invocation_id"]
+                    else:
+                        candidate_id = _identifier("candidate_id", candidate_id)
+                except ValueError as exc:
+                    reject(L3CompositionError, str(exc))
+                reason = implementation.get("reason")
+                try:
+                    if reason is None:
+                        reason = (
+                            f"L3 local verification "
+                            f"{'passed' if local_passed else 'failed'} on node {node_id}"
+                        )
+                    else:
+                        reason = _identifier("reason", reason)
+                    for name, value in (("change_kind", change_kind),
+                                        ("change_ref", change_ref),
+                                        ("feedback_ref", feedback_ref)):
+                        if value is not None:
+                            _identifier(name, value)
+                except ValueError as exc:
+                    reject(L3CompositionError, str(exc))
+
+                round_input_refs = tuple(sorted({
+                    work["behavior_ref"], *work["behavior_evidence_refs"],
+                    *work["dependency_bindings"].values(), *input_refs,
+                }))
+                round_output_refs = tuple(sorted({*patch_refs, *artifact_refs}))
+                round_validator_refs = tuple(sorted({
+                    *local_checks.values(), *failure_evidence_refs,
+                }))
+                state_ref = f"l3:{work_item_id}:{'PASS' if local_passed else 'FAIL'}"
+                round_invocation_id = f"l3-round:{work['invocation_id']}"
+
+                if work["status"] in ("DONE", "FAILED"):
+                    flow_row = (self._get_flow_row(db, work["flowback_id"])
+                                if work["flowback_id"] else None)
+                    round_row = db.execute(
+                        "SELECT candidate_id, change_kind, change_ref, feedback_ref, role, "
+                        "input_refs, output_refs, validator_refs, tokens_used "
+                        "FROM node_round_items WHERE run_id=? AND work_item_id=?",
+                        (self.run_id, work["round_work_item_id"]),
+                    ).fetchone()
+                    flow = None if flow_row is None else _flow_dict(flow_row)
+                    matches = (
+                        work["writes"] == writes
+                        and work["patch_refs"] == patch_refs
+                        and work["artifact_refs"] == artifact_refs
+                        and work["local_checks"] == local_checks
+                        and work["local_verification"] == ("PASS" if local_passed else "FAIL")
+                        and work["failure_class"] == failure_class
+                        and work["input_refs"] == round_input_refs
+                        and work["output_refs"] == round_output_refs
+                        and work["validator_refs"] == round_validator_refs
+                        and work["error"] == (None if local_passed else reason)
+                        and round_row is not None
+                        and round_row[0] == candidate_id
+                        and round_row[1] == change_kind
+                        and round_row[2] == change_ref
+                        and round_row[3] == feedback_ref
+                        and round_row[4] == "L3"
+                        and tuple(json.loads(round_row[5])) == round_input_refs
+                        and tuple(json.loads(round_row[6])) == round_output_refs
+                        and tuple(json.loads(round_row[7])) == round_validator_refs
+                        and round_row[8] == tokens_used
+                        and (
+                            (local_passed and flow is None)
+                            or (not local_passed and flow is not None
+                                and flow["responsible_node_id"] == responsible_node_id
+                                and flow["failure_class"] == failure_class
+                                and flow["evidence_refs"] == failure_evidence_refs)
+                        )
+                    )
+                    if matches:
+                        result = work
+                    else:
+                        event = self._log_event(
+                            db, task_id=task_id, node_id=node_id,
+                            event="INVOCATION_CONFLICT",
+                            detail={"work_item_id": work_item_id,
+                                    "invocation_id": work["invocation_id"]},
+                        )
+                        error = L3InvocationConflict(
+                            "work item already finalized with different payload",
+                            event_id=event["event_id"],
+                        )
+                    raise _AbortRejection()
+
+                graph = self.graphs._load(db, task_id)
+                if graph is None:
+                    raise KeyError(task_id)
+                nodes = {item.node_id: item for item in graph.nodes}
+                if node_id not in nodes:
+                    raise KeyError(node_id)
+                node = nodes[node_id]
+                if (graph.revision != work["graph_revision"]
+                        or graph.node_version(node_id) != work["node_version"]
+                        or _node_contract_hash(node) != work["node_contract_hash"]):
+                    reject(L3EligibilityRejected, "node contract changed since claim",
+                           {"claimed_revision": work["graph_revision"],
+                            "current_revision": graph.revision,
+                            "claimed_node_version": work["node_version"],
+                            "current_node_version": graph.node_version(node_id)})
+                if graph.evidence_for(node_id) is not None:
+                    reject(L3EligibilityRejected, "node is already verified",
+                           {"node_id": node_id})
+                outside = sorted(set(writes) - set(node.scope.writes))
+                if outside:
+                    reject(L3AuthorizationRejected, "writes exceed node region",
+                           {"outside_writes": outside,
+                            "node_writes": sorted(node.scope.writes)})
+                unauthorized = sorted(set(writes) - set(work["authorized_writes"]))
+                if unauthorized:
+                    reject(L3AuthorizationRejected, "writes exceed authorization",
+                           {"unauthorized_writes": unauthorized})
+
+                require_readable("patch_refs", patch_refs, L3CompositionError)
+                require_readable("artifact_refs", artifact_refs, L3CompositionError)
+                require_readable(
+                    "local_checks", tuple(local_checks.values()), L3CompositionError,
+                )
+                require_readable(
+                    "failure_evidence_refs", failure_evidence_refs,
+                    L3FlowbackRejected,
+                )
+
+                if local_passed:
+                    if (failure_class is not None or failure_evidence_refs
+                            or responsible_node_id is not None):
+                        reject(L3CompositionError,
+                               "passing implementation cannot carry a failure classification or flowback")
+                    missing = sorted(
+                        set(node.verification_conditions) - set(local_checks)
+                    )
+                    if missing:
+                        reject(L3CompositionError,
+                               "local PASS requires evidence for every verification condition",
+                               {"missing_checks": missing})
+                else:
+                    if failure_class is None:
+                        reject(L3FlowbackRejected,
+                               "local failure requires an explicit failure_class in "
+                               "behavior/requirement/context")
+                    if not failure_evidence_refs:
+                        reject(L3FlowbackRejected,
+                               "local failure requires failure_evidence_refs")
+                    if responsible_node_id is None or responsible_node_id not in nodes:
+                        reject(L3FlowbackRejected,
+                               "local failure requires a responsible_node_id present in the graph",
+                               {"responsible_node_id": responsible_node_id})
+
+                round_record, round_error = self.rounds._submit_in_tx(
+                    db, task_id=task_id, node_id=node_id, role="L3", attempt=None,
+                    invocation_id=round_invocation_id, candidate_id=candidate_id,
+                    input_refs=round_input_refs, output_refs=round_output_refs,
+                    validator_refs=round_validator_refs, feedback_ref=feedback_ref,
+                    change_kind=change_kind, change_ref=change_ref,
+                    state_ref=state_ref, tokens_used=tokens_used,
+                )
+                if round_error is not None:
+                    error = round_error
+                    raise _AbortRejection()
+                status = "DONE" if local_passed else "FAILED"
+                local_verification = "PASS" if local_passed else "FAIL"
+                error_text = None if local_passed else reason
+                flowback_id = None
+                if not local_passed:
+                    flowback_id = "l3-flow:" + digest(
+                        [self.run_id, task_id, node_id, work_item_id, failure_class]
+                    )
+                now = _utc_now()
+                if flowback_id is not None:
+                    target_role = FAILURE_TARGETS[failure_class]
+                    db.execute(
+                        "INSERT INTO l3_comp_flows(flowback_id,run_id,task_id,node_id,"
+                        "responsible_node_id,failure_class,target_role,evidence_refs,"
+                        "reason,work_item_id,order_id,graph_revision,node_version,status,"
+                        "training_eligible,production_enabled,created_at) "
+                        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (flowback_id, self.run_id, task_id, node_id,
+                         responsible_node_id, failure_class, target_role,
+                         canonical(list(failure_evidence_refs)), reason,
+                         work_item_id, None, graph.revision, work["node_version"],
+                         "OPEN", 0, 0, now),
+                    )
                 db.execute(
-                    "INSERT INTO l3_comp_flows(flowback_id,run_id,task_id,node_id,"
-                    "responsible_node_id,failure_class,target_role,evidence_refs,"
-                    "reason,work_item_id,order_id,graph_revision,node_version,status,"
-                    "training_eligible,production_enabled,created_at) "
-                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                    (flowback_id, self.run_id, task_id, node_id,
-                     responsible_node_id, failure_class, target_role,
-                     canonical(list(failure_evidence_refs)), reason,
-                     work_item_id, None, graph.revision, work["node_version"],
-                     "OPEN", 0, 0, now),
+                    "UPDATE l3_comp_work SET status=?, local_verification=?, writes=?, "
+                    "patch_refs=?, artifact_refs=?, local_checks=?, input_refs=?, "
+                    "output_refs=?, validator_refs=?, failure_class=?, flowback_id=?, "
+                    "round_work_item_id=?, error=?, updated_at=? "
+                    "WHERE run_id=? AND work_item_id=? AND status='CLAIMED'",
+                    (status, local_verification, canonical(list(writes)),
+                     canonical(list(patch_refs)), canonical(list(artifact_refs)),
+                     canonical(local_checks), canonical(list(round_input_refs)),
+                     canonical(list(round_output_refs)),
+                     canonical(list(round_validator_refs)), failure_class,
+                     flowback_id, round_record["work_item_id"], error_text, now,
+                     self.run_id, work_item_id),
                 )
-            db.execute(
-                "UPDATE l3_comp_work SET status=?, local_verification=?, writes=?, "
-                "patch_refs=?, artifact_refs=?, local_checks=?, input_refs=?, "
-                "output_refs=?, validator_refs=?, failure_class=?, flowback_id=?, "
-                "round_work_item_id=?, error=?, updated_at=? "
-                "WHERE run_id=? AND work_item_id=? AND status='CLAIMED'",
-                (status, local_verification, canonical(list(writes)),
-                 canonical(list(patch_refs)), canonical(list(artifact_refs)),
-                 canonical(local_checks), canonical(list(round_input_refs)),
-                 canonical(list(round_output_refs)),
-                 canonical(list(round_validator_refs)), failure_class,
-                 flowback_id, round_record["work_item_id"], error_text, now,
-                 self.run_id, work_item_id),
-            )
-            self._log_event(
-                db, task_id=task_id, node_id=node_id, event="L3_COMPLETED",
-                detail={"work_item_id": work_item_id, "status": status,
-                        "local_verification": local_verification,
-                        "graph_status": graph.status(node_id),
-                        "flowback_id": flowback_id,
-                        "round_work_item_id": round_record["work_item_id"]},
-            )
-            if flowback_id is not None:
                 self._log_event(
-                    db, task_id=task_id, node_id=node_id, event="FLOWBACK_RECORDED",
-                    detail={"flowback_id": flowback_id, "node_id": node_id,
-                            "responsible_node_id": responsible_node_id,
-                            "failure_class": failure_class,
-                            "target_role": target_role,
-                            "evidence_refs": list(failure_evidence_refs)},
+                    db, task_id=task_id, node_id=node_id, event="L3_COMPLETED",
+                    detail={"work_item_id": work_item_id, "status": status,
+                            "local_verification": local_verification,
+                            "graph_status": graph.status(node_id),
+                            "flowback_id": flowback_id,
+                            "round_work_item_id": round_record["work_item_id"]},
                 )
-            return _work_dict(self._get_work_row(db, work_item_id))
+                if flowback_id is not None:
+                    self._log_event(
+                        db, task_id=task_id, node_id=node_id, event="FLOWBACK_RECORDED",
+                        detail={"flowback_id": flowback_id, "node_id": node_id,
+                                "responsible_node_id": responsible_node_id,
+                                "failure_class": failure_class,
+                                "target_role": target_role,
+                                "evidence_refs": list(failure_evidence_refs)},
+                    )
+                result = _work_dict(self._get_work_row(db, work_item_id))
+            except _AbortRejection:
+                pass
+        if error is not None:
+            raise error
+        return result
 
     def _latest_l3_work(self, db, task_id, node_id, graph_revision, node_version):
         row = db.execute(
@@ -1167,23 +1325,31 @@ class L3Composition:
             raise CompositionRewriteRejected(
                 message, detail={"field": rewrite}, event_id=event["event_id"],
             )
-        normalized_artifacts = [
-            _normalize_artifact(item, index)
-            for index, item in enumerate(raw_artifacts)
-        ]
-        normalized_obligations = _normalize_original_obligations(original_obligations)
-        normalized_global = _normalize_global_verification(global_verification)
-        if extra_inputs is not None:
-            if not isinstance(extra_inputs, Mapping):
-                raise ValueError("extra_inputs must be a mapping")
-            safe(dict(extra_inputs))
+        error = None
+        order = None
+        try:
+            normalized_artifacts = [
+                _normalize_artifact(item, index)
+                for index, item in enumerate(raw_artifacts)
+            ]
+            normalized_obligations = _normalize_original_obligations(original_obligations)
+            normalized_global = _normalize_global_verification(global_verification)
+            normalized_extra = _normalize_extra_inputs(extra_inputs)
+        except ValueError as exc:
+            event = self._record_event(
+                task_id=task_id, node_id=None, event="COMPOSITION_REJECTED",
+                detail={"reason": str(exc)},
+            )
+            raise L3CompositionError(
+                str(exc), detail={"reason": str(exc)}, event_id=event["event_id"],
+            ) from exc
         payload = {
             "task_id": task_id,
             "graph_revision": graph_revision,
             "artifacts": normalized_artifacts,
             "original_obligations": normalized_obligations,
             "global_verification": normalized_global,
-            "extra_inputs": extra_inputs,
+            "extra_inputs": normalized_extra,
         }
         payload_text = canonical(payload)
         safe(json.loads(payload_text))
@@ -1191,19 +1357,29 @@ class L3Composition:
             db.execute("BEGIN IMMEDIATE")
             existing = self._order_by_invocation(db, invocation_id)
             if existing is not None:
-                if canonical(existing["payload"]) == payload_text:
-                    if existing["status"] != "PASS":
-                        return existing
-                    graph = self.graphs._load(db, task_id, existing["graph_revision"])
-                    # Evidence may have been added after the order at the same revision.
-                    verified_artifacts = (
-                        art for art in normalized_artifacts
-                        if existing["node_results"][art["node_id"]]["graph_verified"]
+                graph = self.graphs._load(db, task_id)
+                if graph is None:
+                    raise KeyError(task_id)
+                current_revision = graph.revision
+                if (current_revision != existing["graph_revision"]
+                        and graph_revision != existing["graph_revision"]):
+                    detail = {
+                        "invocation_id": invocation_id,
+                        "reason_code": "STALE_COMPOSITION",
+                        "existing_order_id": existing["order_id"],
+                        "existing_graph_revision": existing["graph_revision"],
+                        "current_graph_revision": current_revision,
+                    }
+                    event = self._log_event(
+                        db, task_id=task_id, node_id=None,
+                        event="COMPOSITION_REJECTED",
+                        detail=detail | {"reason": "STALE_COMPOSITION"},
                     )
-                    error = self._verified_artifact_conflict(db, graph, verified_artifacts)
-                    if error is None:
-                        return existing
-                else:
+                    error = L3StaleComposition(
+                        "STALE_COMPOSITION: composition invocation belongs to a different graph revision",
+                        detail=detail, event_id=event["event_id"],
+                    )
+                elif canonical(existing["payload"]) != payload_text:
                     event = self._log_event(
                         db, task_id=task_id, node_id=None, event="INVOCATION_CONFLICT",
                         detail={"invocation_id": invocation_id,
@@ -1213,6 +1389,26 @@ class L3Composition:
                         "composition invocation already recorded with different payload",
                         event_id=event["event_id"],
                     )
+                elif (graph_revision == existing["graph_revision"]
+                      and current_revision != existing["graph_revision"]):
+                    historical = dict(existing)
+                    historical["historical"] = True
+                    historical["current_graph_revision"] = current_revision
+                    order = historical
+                elif existing["status"] != "PASS":
+                    order = existing
+                else:
+                    graph = self.graphs._load(db, task_id, existing["graph_revision"])
+                    # Evidence may have been added after the order at the same revision.
+                    verified_artifacts = (
+                        art for art in normalized_artifacts
+                        if existing["node_results"][art["node_id"]]["graph_verified"]
+                    )
+                    error = self._verified_artifact_conflict(
+                        db, graph, verified_artifacts,
+                    )
+                    if error is None:
+                        order = existing
             else:
                 order, error = self._create_order_in_tx(
                     db, task_id=task_id, invocation_id=invocation_id,
@@ -1220,11 +1416,12 @@ class L3Composition:
                     graph_revision=graph_revision,
                     original_obligations=normalized_obligations,
                     global_verification=normalized_global,
+                    extra_inputs=normalized_extra,
                     payload_text=payload_text,
                 )
-                if error is None:
-                    return order
-        raise error
+        if error is not None:
+            raise error
+        return order
 
     def _composition_conflict(self, db, task_id, conflict_type, responsible_node_id,
                               responsible_nodes, message, extra=None):
@@ -1265,7 +1462,7 @@ class L3Composition:
 
     def _create_order_in_tx(self, db, *, task_id, invocation_id, artifacts,
                             graph_revision, original_obligations,
-                            global_verification, payload_text):
+                            global_verification, extra_inputs, payload_text):
         def reject(conflict_type, responsible_node_id, responsible_nodes,
                    message, extra=None):
             return None, self._composition_conflict(
@@ -1291,6 +1488,14 @@ class L3Composition:
                 "unknown_node", gv_responsible, (gv_responsible,),
                 f"global verification references unknown responsible node {gv_responsible}",
             )
+        if global_verification["provided"]:
+            for check_ref in global_verification["check_refs"]:
+                if not self._evidence_is_readable(check_ref):
+                    return reject(
+                        "unreadable_global_check", root_id, (root_id,),
+                        "global verification check reference is unreadable",
+                        {"check_ref": check_ref},
+                    )
         index = {}
         artifact_reads = defaultdict(set)
         artifact_writes = defaultdict(set)
@@ -1327,6 +1532,12 @@ class L3Composition:
                     f"artifact graph revision mismatch for node {node_id}",
                     {"expected_graph_revision": graph.revision,
                      "actual_graph_revision": artifact_revision},
+                )
+            if not self._evidence_is_readable(art["artifact_ref"]):
+                return reject(
+                    "unreadable_artifact", node_id, (node_id,),
+                    f"artifact reference for node {node_id} is unreadable",
+                    {"port": art["port"], "artifact_ref": art["artifact_ref"]},
                 )
             key = (node_id, art["port"])
             resolved = {
@@ -1393,6 +1604,18 @@ class L3Composition:
                     f"node {node_id} is not in a legal terminal state",
                     {"graph_status": graph.status(node_id), "observed": observed},
                 )
+
+        for consumer in graph.nodes:
+            for edge in consumer.dependencies:
+                if not node_results[edge.producer_id]["graph_verified"]:
+                    return reject(
+                        "unverified_input_artifact", edge.producer_id,
+                        tuple(sorted({edge.producer_id, consumer.node_id})),
+                        f"graph evidence is required to consume output of {edge.producer_id}",
+                        {"consumer_id": consumer.node_id,
+                         "input_port": edge.input_port,
+                         "output_port": edge.output_port},
+                    )
 
         scopes = {}
         for node in graph.nodes:
@@ -1561,9 +1784,11 @@ class L3Composition:
             for obligation in root.obligations
         )
         root_closed = graph.evidence_for(root_id) is not None and root_obligations_closed
-        original_closed = all(
-            record["mapped"] and record["closed"] for record in original_records
-        )
+        unmet_original = [
+            record for record in original_records
+            if not (record["mapped"] and record["closed"])
+        ]
+        original_closed = not unmet_original
         global_passed = (
             global_verification["provided"]
             and global_verification["passed"]
@@ -1578,18 +1803,18 @@ class L3Composition:
         if not root_closed:
             overall_status = "UNKNOWN"
             root_business_pass = False
+            terminal_nodes = sorted(
+                node_id for node_id, result in node_results.items()
+                if node_id != root_id and result["legal_terminal"]
+            )
             partial_result = {
                 "status": "UNKNOWN",
-                "reason": "root not closed",
-                "terminal_nodes": sorted(
-                    node_id for node_id, result in node_results.items()
-                    if result["legal_terminal"]
-                ),
+                "reason": "root_not_closed",
+                "terminal_nodes": terminal_nodes,
                 "pending_nodes": pending_nodes,
                 "local_outputs": {
-                    node_id: result["outputs"]
-                    for node_id, result in node_results.items()
-                    if result["legal_terminal"]
+                    node_id: node_results[node_id]["outputs"]
+                    for node_id in terminal_nodes
                 },
                 "unclosed_obligations": unclosed_obligations,
                 "root_business_pass": False,
@@ -1601,7 +1826,9 @@ class L3Composition:
             partial_result = {
                 "status": "UNKNOWN",
                 "reason": "overall verification not provided",
-                "terminal_nodes": sorted(node_results),
+                "terminal_nodes": sorted(
+                    node_id for node_id in node_results if node_id != root_id
+                ),
                 "pending_nodes": [],
                 "unclosed_obligations": unclosed_obligations,
                 "root_business_pass": False,
@@ -1615,13 +1842,9 @@ class L3Composition:
         elif not original_closed:
             overall_status = "FAIL"
             root_business_pass = False
-            open_original = [
-                record for record in original_records
-                if not (record["mapped"] and record["closed"])
-            ]
             responsible_node_id = (
-                open_original[0]["responsible_node_id"]
-                if open_original else root_id
+                unmet_original[0]["responsible_node_id"]
+                if unmet_original else root_id
             )
         else:
             overall_status = "PASS"
@@ -1633,23 +1856,45 @@ class L3Composition:
         flowback_id = None
         composition_flow = None
         target_node = None
+        primary_failure = None
+        failures = []
         if overall_status == "FAIL":
             if not global_passed:
                 flow_class = "behavior"
                 flow_reason = "composition overall verification failed"
+                flow_evidence = tuple(sorted(set(global_verification["check_refs"])))
+                failures.append({
+                    "branch": "global",
+                    "failure_class": "behavior",
+                    "responsible_node_id": (
+                        global_verification["responsible_node_id"] or root_id
+                    ),
+                    "evidence_refs": list(flow_evidence),
+                    "reason": flow_reason,
+                })
             else:
                 flow_class = "requirement"
                 flow_reason = "composition original obligation check failed"
-            if global_verification["check_refs"]:
-                flow_evidence = tuple(sorted(set(global_verification["check_refs"])))
-            elif original_obligations:
                 flow_evidence = tuple(sorted({
                     "original-obligation:"
-                    + (item["obligation_id"] or item["requirement"])
-                    for item in original_obligations
-                }))
-            else:
-                flow_evidence = (f"composition:{order_id}",)
+                    + (record["obligation_id"] or record["requirement"])
+                    for record in unmet_original
+                })) or (f"composition:{order_id}",)
+            for record in unmet_original:
+                ref = "original-obligation:" + (
+                    record["obligation_id"] or record["requirement"]
+                )
+                failures.append({
+                    "branch": "original_obligation",
+                    "obligation_id": (
+                        record["matched_obligation_id"] or record["obligation_id"]
+                    ),
+                    "failure_class": "requirement",
+                    "responsible_node_id": record["responsible_node_id"],
+                    "evidence_refs": [ref],
+                    "reason": "composition original obligation check failed",
+                })
+            primary_failure = failures[0]
             flowback_id = "l3-comp-flow:" + digest(
                 [self.run_id, task_id, order_id]
             )
@@ -1685,6 +1930,7 @@ class L3Composition:
             "obligations": all_obligations,
             "original_obligations": original_records,
             "global_verification": global_verification,
+            "extra_inputs": extra_inputs,
             "root_closed": root_closed,
             "root_business_pass": root_business_pass,
             "overall_status": overall_status,
@@ -1694,6 +1940,9 @@ class L3Composition:
             "partial_result": partial_result,
             "conflicts": [],
         }
+        if overall_status == "FAIL":
+            result["primary_failure"] = primary_failure
+            result["failures"] = failures
         safe(result)
         db.execute(
             "INSERT INTO l3_comp_orders(run_id,order_id,task_id,invocation_id,"

@@ -5,6 +5,7 @@ from contextlib import closing
 from tempfile import TemporaryDirectory
 import unittest
 
+from data_factory.common.schema import digest
 from data_factory.common.storage import Store
 from data_factory.l1_decomposer import (
     DecompositionConflict,
@@ -15,6 +16,7 @@ from data_factory.l2_reasoner import L2Reasoner
 from data_factory.node_graph import Atomicity, Node, NodeEvidence, Obligation, Port, Scope
 from data_factory.node_queue import NodeQueue
 from data_factory.node_rounds import RoundBudget
+from data_factory.role_schema import decomposition_proposal
 
 
 CONSTRAINT = "Process only the authorized sample"
@@ -116,9 +118,17 @@ class L1DecomposerTests(unittest.TestCase):
                     invocation="constraint")
         unowned = {**base, "children": [left, child("other", "Count samples")]}
         self.reject(unowned, "every child must own", invocation="unowned")
+        mirror_root = Node(
+            "root", root().contract, Scope(("source",)), ("root-check",), COMPOSITE,
+            constraints=(CONSTRAINT,), outputs=(Port("value", "sample"),),
+            obligations=(Obligation("root-duty", "Produce a complete collection",
+                                    checks=("root-check",)),),
+        )
+        self.l1.graphs.create("mirror-task", (mirror_root,))
         self.reject(proposal({**left, "goal": root().contract}), "distinct local goal",
-                    invocation="mirror")
+                    invocation="mirror", task="mirror-task")
         self.assertEqual(self.l1.graphs.load("task").revision, 1)
+        self.assertEqual(self.l1.graphs.load("mirror-task").revision, 1)
 
     def test_edges_require_consumer_contract_and_use_in_acceptance(self):
         producer = child("scan", "Read one sample")
@@ -181,9 +191,19 @@ class L1DecomposerTests(unittest.TestCase):
             work = self.l1.rounds.get(item["work_item_id"])
             self.assertEqual(work["role"], "L1")
             self.assertEqual(work["graph_revision"], item["output_revision"])
-            self.assertEqual(work["input_refs"], (item["artifact_ref"] + "/input",))
-            self.assertEqual(work["output_refs"], (item["artifact_ref"] + "/output",))
-            self.assertEqual(work["validator_refs"], (item["artifact_ref"] + "/validator",))
+            self.assertEqual(work["input_refs"], (item["input_artifact_ref"],))
+            self.assertEqual(work["output_refs"], (item["artifact_ref"],))
+            self.assertEqual(work["validator_refs"], (item["validator_artifact_ref"],))
+            for ref in (work["input_refs"][0], work["output_refs"][0],
+                        work["validator_refs"][0]):
+                artifact = self.store.read(ref)
+                self.assertEqual(artifact["schema_version"], "minari.l1/1")
+                self.assertEqual(artifact["binding"]["invocation_id"], work["invocation_id"])
+                self.assertFalse(artifact["training_eligible"])
+                self.assertFalse(artifact["production_enabled"])
+            output = self.store.read(item["artifact_ref"])["payload"]
+            self.assertEqual(output["output_revision"], item["output_revision"])
+            self.assertEqual(output["graph_diff"]["after_revision"], item["output_revision"])
             self.assertFalse(work["training_eligible"])
             self.assertFalse(item["production_enabled"])
 
@@ -223,7 +243,10 @@ class L1DecomposerTests(unittest.TestCase):
         work = self.l1.rounds.get(result["work_item_id"])
         self.assertEqual(work["round"], 2)
         self.assertEqual(work["change_ref"], ref)
-        self.assertIn(ref, work["input_refs"])
+        # A3: decomposition_change disables round feedback_ref; the external
+        # feedback cause stays in change_ref and the normalized input artifact.
+        self.assertIsNone(work["feedback_ref"])
+        self.assertEqual(self.store.read(work["input_refs"][0])["payload"]["feedback_ref"], ref)
         self.reject(tree, "feedback must bind", invocation="old-feedback",
                     revision=3, feedback=ref)
         self.l1.graphs.record_evidence("task", NodeEvidence(
@@ -328,6 +351,13 @@ class L1DecomposerTests(unittest.TestCase):
         budget = limited.rounds.budget("task")
         self.assertEqual(budget["used_invocations"], 1)
         self.assertEqual(budget["remaining_invocations"], 0)
+        self.assertEqual(budget["status"], "STOPPED_BUDGET")
+        self.assertTrue(any(
+            event["event"] == "BUDGET_REJECTED"
+            and event["detail"]["reason"] == "root_invocation_budget"
+            for event in limited.rounds.events("task")
+        ))
+        self.assertEqual(self.l1.get("over-budget")["status"], "REJECTED")
 
     def test_proposal_and_nested_contract_shapes_are_rejected(self):
         left = child("left", "Collect the sample")
@@ -734,6 +764,10 @@ class L1DecomposerTests(unittest.TestCase):
         self.assertEqual(event["status"], "REJECTED")
         self.assertRegex(event["reason"], "sensitive payload")
         self.assertNotIn("fixture-token", str(event))
+        self.assertEqual(event["retention_status"], "redacted_minimal")
+        self.assertIsNone(event["proposal_ref"])
+        self.assertNotIn("proposal", event)
+        self.assertIsNone(self.l1.get_rejected_proposal("quarantine"))
         self.assertIsNone(self.l1.rounds.get_by_invocation("quarantine"))
         self.assertEqual(self.l1.graphs.load("task").revision, 1)
 
@@ -762,7 +796,18 @@ class L1DecomposerTests(unittest.TestCase):
             invocation_id="l2-alpha", candidate_id="l2-candidate", output=proposal_output,
         )
         self.assertEqual(receipt["proposal"]["status"], "PROPOSED")
-        valid = proposal(child("leaf", "Recompute the alpha sample"), obligation="local")
+        graph = self.l1.graphs.load("local")
+        parent = next(node for node in graph.nodes if node.node_id == "alpha")
+        payload = proposal_output["payload"]
+        valid = decomposition_proposal(graph, "alpha", {"local": {
+            "goal": payload["goal"], "scope": payload["scope"],
+            "inherits": [port.name for port in parent.inputs],
+            "outputs": {port.name: port.kind for port in parent.outputs},
+            "duties": {duty.obligation_id: [{
+                "requirement": duty.requirement,
+                "checks": [{"method": check} for check in payload["checks"]],
+            }] for duty in parent.obligations},
+        }})
         with self.assertRaisesRegex(ValueError, "current L2 proposal round"):
             self.l1.apply_local(task_id="local", node_id="alpha", expected_revision=2,
                                 invocation_id="l1-root", proposal=valid)
@@ -770,13 +815,25 @@ class L1DecomposerTests(unittest.TestCase):
             self.l1.apply_local(task_id="local", node_id="alpha", expected_revision=2,
                                 invocation_id="l2-alpha",
                                 proposal={**valid, "assignments": []})
+        changed = deepcopy(valid)
+        changed["children"][0]["goal"] = "A different child that was never proposed"
+        with self.assertRaisesRegex(ValueError, "does not match the admitted L2 proposal"):
+            self.l1.apply_local(task_id="local", node_id="alpha", expected_revision=2,
+                                invocation_id="l2-alpha", proposal=changed)
         self.assertEqual(self.l1.graphs.load("local").revision, 2)
         updated = self.l1.apply_local(task_id="local", node_id="alpha", expected_revision=2,
                                       invocation_id="l2-alpha", proposal=valid)
         self.assertEqual(updated.revision, 3)
-        self.assertEqual(updated.children_of("alpha"), ("leaf",))
+        expected_child = valid["children"][0]["node_id"]
+        self.assertEqual(updated.children_of("alpha"), (expected_child,))
         self.assertEqual([row["role"] for row in self.l1.rounds.rounds("local", "alpha")],
                          ["L2"])
+        admission = self.l1.get_local_admission("l2-alpha")
+        self.assertEqual((admission["base_revision"], admission["output_revision"]), (2, 3))
+        self.assertEqual(admission["proposal_digest"], digest(valid))
+        self.assertEqual(self.store.read(admission["proposal_ref"])["kind"], "l1_local_proposal")
+        self.assertIn("nodes_added",
+                      self.store.read(admission["graph_diff_ref"])["payload"])
         self.assertEqual(self.l1.graphs.load("local", revision=2).revision, 2)
 
         with self.assertRaisesRegex(ValueError, "current L2 proposal round"):
@@ -835,3 +892,131 @@ class L1DecomposerTests(unittest.TestCase):
                                 invocation_id="l2-atomic",
                                 proposal=proposal(child("atomic-leaf", "Atomic leaf")))
         self.assertEqual(self.l1.graphs.load("local-atomic").revision, 1)
+
+    def test_rejected_safe_proposal_is_isolated_readable_and_replayable(self):
+        bad = proposal({**child("bad", "Rejected child"), "acceptance": []})
+        with self.assertRaisesRegex(DecompositionRejected, "independent acceptance"):
+            self.submit(bad, invocation="isolated")
+        event = self.l1.get("isolated")
+        self.assertEqual(event["retention_status"], "isolated_original")
+        self.assertEqual(event["proposal_digest"], digest(bad))
+        self.assertEqual(self.l1.get_rejected_proposal("isolated"), bad)
+        artifact = self.store.read(event["proposal_ref"])
+        self.assertEqual(artifact["kind"], "l1_rejected_proposal")
+        self.assertEqual(artifact["payload"]["proposal"], bad)
+        with self.assertRaisesRegex(DecompositionRejected, "independent acceptance"):
+            self.submit(bad, invocation="isolated")
+        self.assertEqual(self.l1.get("isolated"), event)
+        with closing(self.store.connect()) as db:
+            self.assertEqual(
+                db.execute("SELECT COUNT(*) FROM l1_decomp_rejections").fetchone(), (1,),
+            )
+            self.assertEqual(
+                db.execute("SELECT COUNT(*) FROM l1_decomp_events WHERE run_id=?",
+                           ("run",)).fetchone(), (1,),
+            )
+
+    def test_unbound_envelope_rejection_is_recorded_without_fake_identity(self):
+        before = self.l1.ingress_events()
+        with self.assertRaisesRegex(ValueError, "nonempty string"):
+            self.l1.submit(
+                task_id=" ", node_id="root", expected_revision=1,
+                invocation_id="secret-invocation", candidate_id="candidate",
+                proposal=proposal(child("left", "Read the sample")),
+            )
+        with self.assertRaisesRegex(ValueError, "positive integer"):
+            self.submit(proposal(child("left", "Read the sample")), revision=0,
+                        invocation="bad-rev")
+        events = self.l1.ingress_events()
+        self.assertEqual(len(events), len(before) + 2)
+        self.assertTrue(all(event["decision"] == "REJECTED" for event in events[-2:]))
+        self.assertNotIn("secret-invocation", str(events))
+        with closing(self.store.connect()) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM l1_decomp_events").fetchone(), (0,))
+
+    def test_feedback_replay_after_revision_is_idempotent_and_conflict_safe(self):
+        self.l1.record_feedback(task_id="task", node_id="root", expected_revision=1,
+                                ref="fb-replay", summary="Review the initial split")
+        self.submit(proposal(child("left", "Read the sample")), feedback="fb-replay")
+        self.l1.record_feedback(task_id="task", node_id="root", expected_revision=1,
+                                ref="fb-replay", summary="Review the initial split")
+        with self.assertRaisesRegex(ValueError, "different binding"):
+            self.l1.record_feedback(task_id="task", node_id="root", expected_revision=1,
+                                    ref="fb-replay", summary="Conflicting later replay")
+        self.assertEqual(self.l1.graphs.load("task").revision, 2)
+
+    def test_same_goal_requires_a_real_responsibility_difference(self):
+        same_root = Node(
+            "root", "Produce the checked sample collection", Scope(("source", "aux")),
+            ("root-check",), COMPOSITE, constraints=(CONSTRAINT,),
+            outputs=(Port("value", "sample"),),
+            obligations=(Obligation("root-duty", "Produce a complete collection",
+                                    checks=("root-check",)),),
+        )
+        self.l1.graphs.create("same-goal", (same_root,))
+        narrower = child("narrower", same_root.contract)
+        narrower["scope"]["reads"] = ["source"]
+        self.submit(proposal(narrower), task="same-goal", invocation="narrower")
+        self.assertEqual(self.l1.graphs.load("same-goal").revision, 2)
+
+        duplicate = child("duplicate", same_root.contract)
+        duplicate["scope"]["reads"] = ["source", "aux"]
+        self.l1.graphs.create("same-goal-duplicate", (same_root,))
+        self.reject(proposal(duplicate), "distinct local goal",
+                    task="same-goal-duplicate", invocation="duplicate")
+
+    def test_atomic_parent_reopen_is_rejected_without_pending_authorization(self):
+        atomic_root = Node(
+            "root", "Keep one verified atomic contract.", Scope(("source",)), ("root-check",),
+            Atomicity(True, True, True, True, "Trusted atomic root"),
+            constraints=(CONSTRAINT,),
+            obligations=(Obligation("root-duty", "Complete the atomic root",
+                                    checks=("root-check",)),),
+        )
+        self.l1.graphs.create("atomic-reopen", (atomic_root,))
+        self.l1.record_feedback(
+            task_id="atomic-reopen", node_id="root", expected_revision=1,
+            ref="fb-atomic", summary="Review the atomic contract",
+        )
+        self.reject(
+            proposal(child("leaf", "Try to split the atomic root")),
+            "authorized withdrawal before decomposition",
+            invocation="atomic-split", task="atomic-reopen", feedback="fb-atomic",
+        )
+        graph = self.l1.graphs.load("atomic-reopen")
+        self.assertEqual(graph.revision, 1)
+        self.assertEqual(graph.nodes, (atomic_root,))
+
+    def test_decomposition_intents_persist_dedupe_consume_and_cancel(self):
+        section = child("section", "Normalize the sample", atomic=False)
+        first = self.submit(proposal(section), invocation="intent-split")
+        intents = self.l1.intents("task")
+        self.assertEqual(len(intents), 1)
+        intent = intents[0]
+        self.assertEqual((intent["node_id"], intent["status"], intent["action"]),
+                         ("section", "PENDING", "decompose"))
+        self.assertEqual(intent["admission_invocation_id"], "intent-split")
+        self.submit(proposal(section), invocation="intent-split")
+        self.assertEqual(len(self.l1.intents("task")), 1)
+        consumed = self.l1.consume_intent(intent["intent_id"], work_item_id="work:section")
+        self.assertEqual((consumed["status"], consumed["work_item_id"]),
+                         ("CONSUMED", "work:section"))
+        self.submit(proposal(section), invocation="intent-split")
+        self.assertEqual(self.l1.intents("task")[0]["status"], "CONSUMED")
+        self.assertEqual(first["decomposition_intents"][0]["node_id"], "section")
+
+        self.l1.graphs.create("intent-cancel", (root(),))
+        old = child("old-section", "Analyze the old sample", atomic=False)
+        self.submit(proposal(old), task="intent-cancel", invocation="cancel-split")
+        old_intent = self.l1.intents("intent-cancel")[0]
+        self.l1.record_feedback(
+            task_id="intent-cancel", node_id="root", expected_revision=2,
+            ref="fb-replace", summary="Replace the obsolete branch",
+        )
+        self.submit(
+            proposal(child("new-leaf", "Produce the replacement sample")),
+            task="intent-cancel", invocation="replace", revision=2, feedback="fb-replace",
+        )
+        cancelled = self.l1.intents_for_id(old_intent["intent_id"])
+        self.assertEqual(cancelled["status"], "CANCELLED")
+        self.assertIn("superseded", cancelled["reason"])

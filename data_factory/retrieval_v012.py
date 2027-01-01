@@ -600,7 +600,7 @@ class PrimitiveCandidateProjector:
                 environment=None, symbols=None, query=None, expected_revisions=None,
                 expected_catalog_digest=None, expected_provider_digest=None,
                 policy='legacy', language=None, catalog_version=None,
-                expected_language=None):
+                expected_language=None, audit=None):
         """Return a bounded primitive_projection object; no binding is performed."""
         query_text, query_meta = build_retrieval_query(
             task=task, l1=l1, sub_behaviors=sub_behaviors, environment=environment,
@@ -622,8 +622,9 @@ class PrimitiveCandidateProjector:
         if expected_language is not None and language != expected_language:
             drift_reasons.append('LANGUAGE_DRIFT')
 
-        raw_ranked = self.compatible.lexical.retrieve(expanded_query, limit=None) if query_text else []
-        raw_ranked = [row for row in raw_ranked if row.get('score', 0.0) > self.min_score]
+        recalled = self.compatible.lexical.retrieve(expanded_query, limit=None) if query_text else []
+        raw_ranked = [row for row in recalled if row.get('score', 0.0) > self.min_score]
+        audited = {}
         base_abstain = None
         if not catalog_count:
             base_abstain = ('EMPTY_CATALOG', 'visible catalog has no entries')
@@ -649,6 +650,7 @@ class PrimitiveCandidateProjector:
         allowed_core = set(tokenize(core_expanded)) - GENERIC_QUERY_TERMS
         for rank, row in enumerate(raw_ranked, 1):
             if policy == 'core_v1' and not (set(row.get('matched_terms', ())) & allowed_core):
+                audited[row['id']] = dict(disposition='filtered', reasons=['NO_CORE_TERM_MATCH'])
                 filtered.append(dict(id=row['id'], rank=rank, revision=row.get('revision'),
                                      reasons=['NO_CORE_TERM_MATCH']))
                 continue
@@ -661,7 +663,11 @@ class PrimitiveCandidateProjector:
             if revision_drift:
                 reasons.append('REVISION_DRIFT')
             reasons.extend(blocker['code'] for blocker in hard_blockers)
+            if audit is not None and candidate['compatibility']['status'] == 'FAIL' and not reasons:
+                reasons.append('INCOMPATIBLE_CONTRACT')
+            audited[row['id']] = dict(candidate=candidate)
             if reasons:
+                audited[row['id']].update(disposition='filtered', reasons=sorted(set(reasons)))
                 filtered.append(dict(id=row['id'], rank=rank, revision=row.get('revision'),
                                      reasons=sorted(set(reasons))))
             else:
@@ -692,6 +698,23 @@ class PrimitiveCandidateProjector:
                     break
             if len(canonical(projection).encode('utf-8')) > self.max_chars:
                 raise ValueError('max_chars is too small for primitive projection evidence')
+        if audit is not None:
+            for disposition, rows in (
+                ('displayed', included), ('top_n', omitted_top_n),
+                ('context_budget', omitted_context),
+            ):
+                for row in rows:
+                    audited[row['id']]['disposition'] = disposition
+            audit.update(
+                query=projection['evidence']['query'],
+                recall_count=len(recalled),
+                candidates=[
+                    dict(id=row['id'], score=row['score'], rank=rank, **audited.get(
+                        row['id'], dict(disposition='filtered', reasons=['SCORE_FLOOR'])))
+                    for rank, row in enumerate(recalled, 1)
+                ],
+                projection_evidence=projection['evidence'],
+            )
         return projection
 
 

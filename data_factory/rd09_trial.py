@@ -50,7 +50,8 @@ MAX_SCHOOL_CALLS = 60
 DEFAULT_RUN_ID = "rd09-trial-20261229"
 DEFAULT_STORE_ROOT = ROOT / "reports" / "data_factory" / "runs" / DEFAULT_RUN_ID
 DEFAULT_CONFIG_PATH = ROOT / "configs" / "data_factory.json"
-BOUNDARY = {"training_eligible": False, "production_enabled": False}
+BOUNDARY = {"training_eligible": False, "production_enabled": False,
+            "source_kind": "fixed_template_control", "formal_export": False}
 _ATOMICITY_FIELDS = (
     "local_responsibility", "bounded_context",
     "separable_contract", "independently_verifiable",
@@ -4571,8 +4572,12 @@ def run_trial(
     transport: httpx.BaseTransport | None = None,
     verbose: bool = False,
     preflight_only: bool = False,
+    production: bool = False,
     include_git: bool = True,
 ) -> dict:
+    if production:
+        from .recursive_production import reject_legacy_production
+        reject_legacy_production(Store(store_root), "rd09_trial")
     config = _default_config(config_path)
     timeout = float(
         timeout_seconds if timeout_seconds is not None

@@ -190,14 +190,14 @@ class L0RecoveryTests(unittest.TestCase):
         with self.assertRaisesRegex(L0ResponseRejected, "source_refs"):
             self.recovery.respond(
                 request_id, invocation_id="resp-no-source",
-                facts={"branch": "main"}, source_refs=(), **common,
+                facts={"routing-constraint": "main"}, source_refs=(), **common,
             )
         self.assertIsNone(self.recovery.response_for_request(request_id))
         self.assertEqual(self.queue.get_node("task", "target")["status"], "WAITING")
         with self.assertRaisesRegex(L0ResponseRejected, "forbidden"):
             self.recovery.respond(
                 request_id, invocation_id="resp-conclusion",
-                facts={"branch": "main"}, source_refs=("tool:repo:result",),
+                facts={"routing-constraint": "main"}, source_refs=("tool:repo:result",),
                 conclusion="use the main branch", **common,
             )
         with self.assertRaisesRegex(
@@ -213,7 +213,7 @@ class L0RecoveryTests(unittest.TestCase):
         ):
             self.recovery.respond(
                 request_id, invocation_id="resp-permission-escalation",
-                facts={"branch": "main"}, source_refs=("tool:repo:result",),
+                facts={"routing-constraint": "main"}, source_refs=("tool:repo:result",),
                 source_metadata=({
                     "source_ref": "tool:repo:result",
                     "license": "LicenseRef-repo-readonly",
@@ -234,12 +234,12 @@ class L0RecoveryTests(unittest.TestCase):
 
         response = self.recovery.respond(
             request_id, invocation_id="resp-valid",
-            facts={"branch": "main", "routes": ["/v1/items"]},
+            facts={"routing-constraint": ["/v1/items"]},
             source_refs=("tool:repo:result",), **common,
         )
         self.assertEqual(response["response_kind"], "fact")
         self.assertEqual(response["source_refs"], ("tool:repo:result",))
-        self.assertEqual(response["facts"]["branch"], "main")
+        self.assertEqual(response["facts"]["routing-constraint"], ["/v1/items"])
         self.assertEqual(response["source_metadata"], ({
             "source_ref": "tool:repo:result",
             "license": "LicenseRef-repo-readonly",
@@ -259,7 +259,7 @@ class L0RecoveryTests(unittest.TestCase):
             self.recovery.respond(
                 request_id, invocation_id="resp-cross-node", task_id="task",
                 node_id="sibling", work_item_id=work["work_item_id"],
-                graph_revision=1, facts={"observed": "constraint"},
+                graph_revision=1, facts={"routing-constraint": "constraint"},
                 source_refs=("project:repo:graph",),
             )
         self.assertEqual(self.queue.get_node("task", "target")["status"], "WAITING")
@@ -270,14 +270,14 @@ class L0RecoveryTests(unittest.TestCase):
             self.recovery.respond(
                 request_id, invocation_id="resp-wrong-task", task_id="other",
                 node_id="target", work_item_id=work["work_item_id"],
-                graph_revision=1, facts={"observed": "constraint"},
+                graph_revision=1, facts={"routing-constraint": "constraint"},
                 source_refs=("project:repo:graph",),
             )
         with self.assertRaisesRegex(L0WakeRejected, "work_item_id"):
             self.recovery.respond(
                 request_id, invocation_id="resp-wrong-work", task_id="task",
                 node_id="target", work_item_id="node-work:not-bound",
-                graph_revision=1, facts={"observed": "constraint"},
+                graph_revision=1, facts={"routing-constraint": "constraint"},
                 source_refs=("project:repo:graph",),
             )
         events = {event["event"] for event in self.recovery.events("task")}
@@ -288,7 +288,7 @@ class L0RecoveryTests(unittest.TestCase):
         response = self.recovery.respond(
             request_id, invocation_id="resp-valid", task_id="task",
             node_id="target", work_item_id=work["work_item_id"],
-            graph_revision=1, facts={"observed": "constraint"},
+            graph_revision=1, facts={"routing-constraint": "constraint"},
             source_refs=("project:repo:graph",),
         )
         self.assertEqual(response["node_id"], "target")
@@ -301,7 +301,7 @@ class L0RecoveryTests(unittest.TestCase):
         common = {
             "task_id": "task", "node_id": "target",
             "work_item_id": work["work_item_id"],
-            "facts": {"observed": "constraint"},
+            "facts": {"routing-constraint": "constraint"},
             "source_refs": ("project:repo:graph",),
         }
         with self.assertRaisesRegex(L0WakeRejected, "stale"):
@@ -373,7 +373,7 @@ class L0RecoveryTests(unittest.TestCase):
         args = {
             "task_id": "task", "node_id": "target",
             "work_item_id": work["work_item_id"], "graph_revision": 1,
-            "facts": {"routes": ["/v1/items"]},
+            "facts": {"routing-constraint": ["/v1/items"]},
             "source_refs": ("tool:repo:result",),
         }
         response = self.recovery.respond(
@@ -486,7 +486,7 @@ class L0RecoveryTests(unittest.TestCase):
         response_args = {
             "task_id": "task", "node_id": "target",
             "work_item_id": work["work_item_id"], "graph_revision": 1,
-            "facts": {"branch": "main"},
+            "facts": {"routing-constraint": "main"},
             "source_refs": ("tool:repo:result",),
         }
         response = reopened.respond(
@@ -506,7 +506,7 @@ class L0RecoveryTests(unittest.TestCase):
         self.assertEqual(reopened.events("task"), events_after_wake)
         with self.assertRaisesRegex(L0InvocationConflict, "different payload"):
             conflict_response = dict(response_args)
-            conflict_response["facts"] = {"branch": "dev"}
+            conflict_response["facts"] = {"routing-constraint": "dev"}
             reopened.respond(
                 request["request_id"], invocation_id="resp-reopen", **conflict_response,
             )
@@ -831,7 +831,7 @@ class L0RecoveryTests(unittest.TestCase):
             request_id, invocation_id="audit-response",
             task_id="task", node_id="target",
             work_item_id=work["work_item_id"], graph_revision=1,
-            facts={"routes": ["/v1/items"]},
+            facts={"routing-constraint": ["/v1/items"]},
             source_refs=("project:repo:graph", "tool:repo:result"),
         )
         self.assertEqual(self.queue.get_node("task", "target")["status"], "READY")
@@ -861,7 +861,7 @@ class L0RecoveryTests(unittest.TestCase):
         with self.assertRaisesRegex(L0ResponseRejected, "project artifact"):
             self.recovery.respond(
                 request_id, invocation_id="resp-before-artifact",
-                facts={"branch": "main"},
+                facts={"routing-constraint": "main"},
                 source_refs=("project:repo:graph",), **binding,
             )
         self.assertIsNone(self.recovery.response_for_request(request_id))
@@ -893,11 +893,28 @@ class L0RecoveryTests(unittest.TestCase):
             ("metadata-missing-ref", {
                 "source_metadata": ({"license": "LicenseRef-repo-readonly"},),
             }),
+            ("metadata-invented-for-project", {
+                "source_metadata": ({
+                    "source_ref": "project:repo:graph",
+                    "license": "FAKE", "permissions": ["write"],
+                },),
+            }),
+            ("metadata-unknown-field", {
+                "source_metadata": ({
+                    "source_ref": "project:repo:graph", "note": "invented",
+                },),
+            }),
+            ("facts-wrong-key", {"facts": {"branch": "main"}}),
+            ("facts-extra-key", {
+                "facts": {"routing-constraint": "main", "extra": 1},
+            }),
+            ("list-facts", {"facts": [{"routing-constraint": "main"}]}),
+            ("forged-source", {"source_refs": ("forged:source",)}),
         )
         for label, patch in invalid_payloads:
             with self.subTest(label=label):
                 args = {
-                    **binding, "facts": {"branch": "main"},
+                    **binding, "facts": {"routing-constraint": "main"},
                     "source_refs": ("project:repo:graph",),
                 }
                 args.update(patch)
@@ -916,11 +933,13 @@ class L0RecoveryTests(unittest.TestCase):
         self.assertEqual(len(rejected), 1 + len(invalid_payloads))
 
         response = self.recovery.respond(
-            request_id, invocation_id="resp-list-facts",
-            facts=[{"branch": "main"}],
+            request_id, invocation_id="resp-valid-facts",
+            facts={"routing-constraint": {"branch": "main"}},
             source_refs=("project:repo:graph",), **binding,
         )
-        self.assertEqual(response["facts"], [{"branch": "main"}])
+        self.assertEqual(
+            response["facts"], {"routing-constraint": {"branch": "main"}},
+        )
         self.assertEqual(response["response_kind"], "fact")
         self.assertEqual(response["source_metadata"], ())
         self.assertFalse(response["training_eligible"])
@@ -935,7 +954,7 @@ class L0RecoveryTests(unittest.TestCase):
             "request_id": request_id, "invocation_id": "resp-boundary",
             "task_id": "task", "node_id": "target",
             "work_item_id": work["work_item_id"], "graph_revision": 1,
-            "facts": {"observed": "constraint"},
+            "facts": {"routing-constraint": "constraint"},
             "source_refs": ("project:repo:graph",),
         }
         invalid = (
@@ -1004,7 +1023,7 @@ class L0RecoveryTests(unittest.TestCase):
                 request_id, invocation_id="resp-after-abandon",
                 task_id="task", node_id="target",
                 work_item_id=work["work_item_id"], graph_revision=1,
-                facts={"branch": "main"},
+                facts={"routing-constraint": "main"},
                 source_refs=("project:repo:graph",),
             )
         self.assertIsNone(self.recovery.response_for_request(request_id))
@@ -1121,7 +1140,7 @@ class L0RecoveryTests(unittest.TestCase):
             request_id, invocation_id="response-gap-1",
             task_id="task", node_id="target",
             work_item_id=work["work_item_id"], graph_revision=1,
-            facts={"branch": "main"},
+            facts={"routing-constraint": "main"},
             source_refs=("project:repo:graph",),
         )
         with closing(self.store.connect()) as db:
@@ -1174,6 +1193,224 @@ class L0RecoveryTests(unittest.TestCase):
         other_store_queue = NodeQueue(other_store, run_id="run")
         with self.assertRaisesRegex(ValueError, "store"):
             L0Recovery(self.store, run_id="run", queue=other_store_queue)
+
+    def test_response_rejects_forged_sources_and_invented_metadata(self):
+        work, request = self._claim_and_request()
+        request_id = request["request_id"]
+        self._artifact(request_id)
+        binding = {
+            "task_id": "task", "node_id": "target",
+            "work_item_id": work["work_item_id"], "graph_revision": 1,
+        }
+        with self.assertRaisesRegex(
+            L0ResponseRejected, "recorded investigation steps",
+        ):
+            self.recovery.respond(
+                request_id, invocation_id="resp-forged-source",
+                facts={"routing-constraint": "main"},
+                source_refs=("forged:source",), **binding,
+            )
+        self.assertIsNone(self.recovery.response_for_request(request_id))
+        self.assertEqual(self.queue.get_node("task", "target")["status"], "WAITING")
+        with self.assertRaisesRegex(
+            L0ResponseRejected, "recorded source metadata",
+        ):
+            self.recovery.respond(
+                request_id, invocation_id="resp-invented-license",
+                facts={"routing-constraint": "main"},
+                source_refs=("project:repo:graph",),
+                source_metadata=({
+                    "source_ref": "project:repo:graph",
+                    "license": "FAKE", "permissions": ["write"],
+                },), **binding,
+            )
+        self.assertIsNone(self.recovery.response_for_request(request_id))
+        self.assertEqual(self.queue.get_node("task", "target")["status"], "WAITING")
+        response = self.recovery.respond(
+            request_id, invocation_id="resp-project-only",
+            facts={"routing-constraint": "main"},
+            source_refs=("project:repo:graph",), **binding,
+        )
+        self.assertEqual(response["source_metadata"], ())
+        self.assertEqual(response["source_refs"], ("project:repo:graph",))
+
+    def test_clarification_reply_source_is_allowed_only_after_ask_user(self):
+        work, request = self._claim_and_request()
+        request_id = request["request_id"]
+        self._artifact(request_id)
+        self._tool(request_id)
+        with self.assertRaisesRegex(
+            L0ResponseRejected, "recorded investigation steps",
+        ):
+            # The source is not from a step and no ASK_USER was recorded yet.
+            self.recovery.respond(
+                request_id, invocation_id="resp-reply-too-early",
+                task_id="task", node_id="target",
+                work_item_id=work["work_item_id"], graph_revision=1,
+                facts={"routing-constraint": "main"},
+                source_refs=("fixture:user-fact",),
+            )
+        self.recovery.ask_user(
+            request_id, invocation_id="ask-reply",
+            question="Which routing constraint applies?",
+        )
+        response = self.recovery.respond(
+            request_id, invocation_id="resp-user-reply",
+            task_id="task", node_id="target",
+            work_item_id=work["work_item_id"], graph_revision=1,
+            facts={"routing-constraint": "main"},
+            source_refs=("fixture:user-fact",),
+            source_metadata=({
+                "source_ref": "fixture:user-fact", "license": "FixtureLicense",
+            },),
+        )
+        self.assertEqual(response["source_refs"], ("fixture:user-fact",))
+        self.assertEqual(response["source_metadata"], ({
+            "source_ref": "fixture:user-fact", "license": "FixtureLicense",
+        },))
+        self.assertEqual(self.queue.get_node("task", "target")["status"], "READY")
+
+    def test_facts_must_equal_requested_fact_and_recorded_observation(self):
+        work, request = self._claim_and_request()
+        request_id = request["request_id"]
+        self.recovery.record_project_artifact_lookup(
+            request_id, invocation_id="observed-artifact", outcome="found",
+            source_refs=("project:repo:graph",),
+            artifact_refs=("artifact:routes@1",),
+            payload={"facts": {"routing-constraint": "observed-value"}},
+        )
+        binding = {
+            "task_id": "task", "node_id": "target",
+            "work_item_id": work["work_item_id"], "graph_revision": 1,
+            "source_refs": ("project:repo:graph",),
+        }
+        with self.assertRaisesRegex(
+            L0ResponseRejected, "exactly the requested fact",
+        ):
+            self.recovery.respond(
+                request_id, invocation_id="resp-wrong-fact",
+                facts={"branch": "main"}, **binding,
+            )
+        with self.assertRaisesRegex(
+            L0ResponseRejected, "recorded observation",
+        ):
+            self.recovery.respond(
+                request_id, invocation_id="resp-drifted-value",
+                facts={"routing-constraint": "drifted-value"}, **binding,
+            )
+        self.assertIsNone(self.recovery.response_for_request(request_id))
+        response = self.recovery.respond(
+            request_id, invocation_id="resp-matching-value",
+            facts={"routing-constraint": "observed-value"}, **binding,
+        )
+        self.assertEqual(
+            response["facts"], {"routing-constraint": "observed-value"},
+        )
+        self.assertEqual(self.queue.get_node("task", "target")["status"], "READY")
+
+    def test_identity_and_status_are_checked_before_payload(self):
+        work, request = self._claim_and_request()
+        request_id = request["request_id"]
+        self._artifact(request_id)
+        work_item_id = work["work_item_id"]
+        with self.assertRaisesRegex(L0WakeRejected, "task_id"):
+            self.recovery.respond(
+                request_id, invocation_id="resp-wrong-task-bad-payload",
+                task_id="other", node_id="target", work_item_id=work_item_id,
+                graph_revision=1, facts={}, source_refs=(),
+            )
+        response = self.recovery.respond(
+            request_id, invocation_id="resp-valid-order",
+            task_id="task", node_id="target", work_item_id=work_item_id,
+            graph_revision=1, facts={"routing-constraint": "main"},
+            source_refs=("project:repo:graph",),
+        )
+        self.assertEqual(response["task_id"], "task")
+        with self.assertRaisesRegex(L0WakeRejected, "not WAITING"):
+            self.recovery.respond(
+                request_id, invocation_id="resp-resolved-bad-payload",
+                task_id="task", node_id="target", work_item_id=work_item_id,
+                graph_revision=1, facts={}, source_refs=(),
+            )
+
+    def test_project_lookup_and_clarification_are_recorded_once_per_request(self):
+        work, request = self._claim_and_request()
+        request_id = request["request_id"]
+        self._artifact(request_id, invocation="artifact-first")
+        with self.assertRaisesRegex(
+            L0RecoveryError, "recorded once per request",
+        ):
+            self._artifact(request_id, invocation="artifact-second")
+        self.assertEqual(
+            [step["stage"] for step in self.recovery.steps(request_id)],
+            ["PROJECT_ARTIFACT"],
+        )
+        self._tool(request_id)
+        self.recovery.ask_user(
+            request_id, invocation_id="ask-first",
+            question="Which routing constraint applies?",
+        )
+        steps_before = self.recovery.steps(request_id)
+        with self.assertRaisesRegex(
+            L0RecoveryError, "clarification is already recorded",
+        ):
+            self.recovery.ask_user(
+                request_id, invocation_id="ask-second",
+                question="A second clarification?",
+            )
+        self.assertEqual(self.recovery.steps(request_id), steps_before)
+
+    def test_abandon_retry_budget_exhaustion_settles_terminal(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        store = Store(directory.name)
+        recovery = L0Recovery(store, run_id="run-budget", max_claims=1)
+        queue = recovery.queue
+        queue.create_graph("task", recovery_graph())
+        work = queue.claim(worker="w-budget", task_id="task", node_id="target")
+        request = recovery.request_gap(
+            task_id="task", node_id="target", work_item_id=work["work_item_id"],
+            graph_revision=1, gap_key="missing-routing",
+            description="Need an observed repository fact",
+            invocation_id="req-budget", requested_fact="routing-constraint",
+        )
+        recovery.abandon(request["request_id"], reason="stopped", retry=True)
+        self.assertEqual(
+            recovery.get_request(request["request_id"])["status"], "ABANDONED",
+        )
+        self.assertEqual(recovery.pending_requests("task"), [])
+        self.assertEqual(
+            queue.get(work["work_item_id"])["status"], "FAILED_TERMINAL",
+        )
+        self.assertEqual(queue.get_node("task", "target")["status"], "FAILED_TERMINAL")
+        blocked = [
+            event for event in recovery.events("task")
+            if event["event"] == "L0_RETRY_BLOCKED"
+        ]
+        self.assertEqual(len(blocked), 1)
+        self.assertTrue(blocked[0]["detail"]["terminal"])
+        self.assertIn("claim budget exhausted", blocked[0]["detail"]["error"])
+        with self.assertRaises(ValueError):
+            queue.claim(worker="w-budget-2", task_id="task", node_id="target")
+
+
+    def test_project_lookup_not_found_rejects_artifacts_and_unknown_reason(self):
+        work, request = self._claim_and_request()
+        request_id = request["request_id"]
+        with self.assertRaisesRegex(L0RecoveryError, "forbids artifact_refs"):
+            self.recovery.record_project_artifact_lookup(
+                request_id, invocation_id="notfound-artifact", outcome="not_found",
+                source_refs=("project:repo:graph",),
+                artifact_refs=("artifact:routes@1",),
+            )
+        with self.assertRaisesRegex(L0RecoveryError, "absent or conflict"):
+            self.recovery.record_project_artifact_lookup(
+                request_id, invocation_id="notfound-reason", outcome="not_found",
+                source_refs=("project:repo:graph",), artifact_refs=(),
+                payload={"reason": "other"},
+            )
+        self.assertEqual(self.recovery.steps(request_id), [])
+
 
 if __name__ == "__main__":
     unittest.main()

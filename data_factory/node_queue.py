@@ -22,7 +22,7 @@ NODE_STATES = (
     "WAITING", "READY", "CLAIMED", "DONE", "FAILED_RETRYABLE",
     "FAILED_TERMINAL", "VERIFIED", "REMOVED",
 )
-WORK_STATES = ("CLAIMED", "DONE", "FAILED_RETRYABLE", "FAILED_TERMINAL", "STALE")
+WORK_STATES = ("CLAIMED", "DONE", "FAILED_RETRYABLE", "FAILED_TERMINAL", "INTERRUPTED", "STALE")
 NODE_COLUMNS = (
     "run_id", "task_id", "node_id", "status", "reason", "graph_revision",
     "node_version", "graph_status", "claim_count", "active_work_item_id",
@@ -636,6 +636,42 @@ class NodeQueue:
                 db, task_id=work["task_id"], node_id=work["node_id"],
                 graph_revision=graph.revision, node_version=work["node_version"],
                 event=status,
+                detail={"work_item_id": work_item_id, "error": message}, now=now,
+            )
+            return self._work_dict_from_row(self._get_work_row(db, work_item_id))
+
+    def interrupt(self, work_item_id, *, error):
+        """Settle claimed work whose in-flight dispatch cannot be reconciled."""
+        _identifier("work_item_id", work_item_id)
+        message = _error_text(error)
+        with closing(self.store.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            row = self._get_work_row(db, work_item_id)
+            if row is None:
+                raise ValueError("unknown work item")
+            work = self._work_dict_from_row(row)
+            if work["status"] != "CLAIMED":
+                raise ValueError("interruption requires claimed work")
+            graph = self.graphs._load(db, work["task_id"])
+            now = _utc_now()
+            db.execute(
+                "UPDATE node_queue_work SET status='INTERRUPTED', error=?, updated_at=? "
+                "WHERE run_id=? AND work_item_id=?",
+                (message, now, self.run_id, work_item_id),
+            )
+            db.execute(
+                "UPDATE node_queue_nodes SET status='FAILED_TERMINAL', "
+                "reason='INTERRUPTED', error=?, active_work_item_id=NULL, "
+                "graph_revision=?, graph_status=?, updated_at=? "
+                "WHERE run_id=? AND task_id=? AND node_id=?",
+                (message, graph.revision if graph else work["graph_revision"],
+                 graph.status(work["node_id"]) if graph else "STALE",
+                 now, self.run_id, work["task_id"], work["node_id"]),
+            )
+            self._log_event(
+                db, task_id=work["task_id"], node_id=work["node_id"],
+                graph_revision=(graph.revision if graph else work["graph_revision"]),
+                node_version=work["node_version"], event="INTERRUPTED",
                 detail={"work_item_id": work_item_id, "error": message}, now=now,
             )
             return self._work_dict_from_row(self._get_work_row(db, work_item_id))

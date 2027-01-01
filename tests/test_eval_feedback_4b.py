@@ -78,6 +78,7 @@ class EvalFeedback4BTests(unittest.TestCase):
         third = evaluate(self.store, 'high', lambda _: all_unknown, revision='all-unknown')
         self.assertIsNone(third['quality_aggregate']['mean'])
         self.assertEqual(third['alignment_aggregate']['known'], 0)
+        self.assertEqual(third['soft_evaluation_status'], 'UNKNOWN')
         with self.assertRaises(ValueError):
             bad = ratings(2)
             bad['quality']['memory']['evidence'] = 'oracle:secret'

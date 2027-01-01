@@ -9,19 +9,38 @@ from jsonschema import Draft202012Validator, ValidationError
 from data_factory.common.schema import canonical
 from data_factory.node_graph import Atomicity, Dependency, Node, NodeGraph, Obligation, Port, Scope
 from data_factory.role_schema import (
+    L0_INPUT_V2,
+    L0_OUTPUT_V2,
+    L1_INITIAL_OUTPUT_V2,
+    L1_REVISION_OUTPUTS,
+    L2_INPUT_V2,
+    L2_OUTPUT_V2,
+    OUTPUT_SCHEMAS_V2,
     OUTPUT_SCHEMAS,
+    SUPPORTED_VERSIONS,
     VERSION,
+    VERSION_V2,
     decomposition_proposal,
     l0_answer,
+    l0_answer_v2,
     l0_input,
+    l0_input_schema,
+    l0_input_v2,
+    l0_output_schema,
     l1_child_evidence_key,
     l1_input,
     l1_proposal,
+    l1_revision_proposal,
+    l1_v2_proposal,
     l2_input,
+    l2_input_v2,
     l2_output,
+    l2_output_schema,
+    l2_output_v2,
     l3_candidate,
     l3_input,
     validate_output,
+    validate_output_v2,
 )
 
 CRITERIA = (
@@ -792,6 +811,766 @@ class RoleSchemaContractTests(unittest.TestCase):
         record("l0_answer", l0_answer, {"fact": 4}, request,
                observed_facts={"rate": 4}, source_refs=("artifact:source",))
         self.assertEqual(len(fixtures), 10)
+
+
+class RoleSchemaV2ContractTests(unittest.TestCase):
+    def _revised_graph(self):
+        root = Node(
+            "root", "Root revision contract", Scope(reads=("project",), writes=("out",)),
+            ("root-check",), GLOBAL, outputs=(Port("root-out", "integer"),),
+            obligations=(Obligation(
+                "o1", "Deliver the revised root.", children=("a", "b"),
+                checks=("root-check",),
+            ),),
+        )
+        a = Node(
+            "a", "Old child A", Scope(reads=("project",), writes=("out",)),
+            ("a-check",), LOCAL, parent_id="root",
+            outputs=(Port("result", "integer"),),
+            obligations=(Obligation("local-a", "Own A.", checks=("a-check",)),),
+        )
+        b = Node(
+            "b", "Old child B", Scope(reads=("project",), writes=("out",)),
+            ("b-check",), LOCAL, parent_id="root",
+            outputs=(Port("result", "integer"),),
+            obligations=(Obligation("local-b", "Own B.", checks=("b-check",)),),
+        )
+        return NodeGraph("task-1", (root, a, b))
+
+    def _revision_response(self, *, contract=True):
+        appended = child_spec(
+            "New child C", outputs={"out": "string"},
+            inputs={"prior": link("a_alias", "result", "o1", "Consume retained A.")},
+            duties={"o1": [{"requirement": "Consume retained A.", "checks": [
+                {"method": "Check the retained A output.", "uses": ["prior"]},
+            ]}]},
+        )
+        revision = {
+            "retain": {"a_alias": "a"},
+            "replace": {"b_alias": {
+                "child_ref": "b",
+                "part": child_spec("Replacement B", outputs={"result": "integer"}),
+            }},
+            "append": {"c_alias": appended},
+            "remove": [],
+        }
+        if contract:
+            revision["contract"] = {
+                "goal": "Narrow the root contract.",
+                "scope": {"reads": ["project"]},
+                "constraints": ["keep the revision bounded"],
+                "checks": {"o1": [{"method": "Check the revised root."}]},
+            }
+        return {"split": revision}
+
+    def test_v2_version_separation_static_schemas_and_closed_runtime_fields(self):
+        self.assertEqual(VERSION, "minari.role/1")
+        self.assertEqual(VERSION_V2, "minari.role/2")
+        self.assertEqual(tuple(SUPPORTED_VERSIONS), (VERSION, VERSION_V2))
+        self.assertEqual(set(OUTPUT_SCHEMAS_V2), {"L0", "L1", "L2", "L3"})
+        schemas = (
+            L0_INPUT_V2, L0_OUTPUT_V2, L1_INITIAL_OUTPUT_V2, L2_INPUT_V2,
+            L2_OUTPUT_V2, *OUTPUT_SCHEMAS_V2.values(), *L1_REVISION_OUTPUTS.values(),
+        )
+        for schema in schemas:
+            Draft202012Validator.check_schema(schema)
+
+        with self.assertRaises(ValueError):
+            validate_output("L3", {"implement": "x"}, version="minari.role/unknown")
+
+        valid = {
+            "L1": {"direct": "The trusted contract is local."},
+            "L2": {"stop": "The local evidence is insufficient."},
+            "L3": {"implement": "bounded implementation"},
+            "L0": {"clarify": "Which source is authoritative?"},
+        }
+        forbidden = (
+            "close", "business_status", "PASS", "FAIL", "UNKNOWN", "verdict",
+            "label", "outcome", "training_eligible", "production_enabled",
+            "formal_export", "positive_candidate", "node_closed", "status",
+            "verified", "semantic_pass", "gates", "effective_view",
+        )
+        for role, response in valid.items():
+            with self.subTest(role=role):
+                validate_output_v2(role, response)
+                validate_output(role, response, version=VERSION_V2)
+            for field in forbidden:
+                with self.subTest(role=role, forbidden=field):
+                    with self.assertRaises(ValidationError):
+                        validate_output_v2(role, {**response, field: True})
+
+        multiple_or_empty = (
+            ("L1", {}),
+            ("L1", {"direct": "local", "split": {"c": child_spec("c")}}),
+            ("L2", {}),
+            ("L2", {"bind": {"answer": 1}, "stop": "cannot decide"}),
+            ("L3", {}),
+            ("L3", {"implement": "x", "stop": "y"}),
+            ("L0", {}),
+            ("L0", {"observation_ref": "obs:1", "clarify": "Which value?"}),
+        )
+        for role, response in multiple_or_empty:
+            with self.subTest(role=role, response=response):
+                with self.assertRaises(ValidationError):
+                    validate_output_v2(role, response)
+
+        for role, response in (
+            ("L1", {"stop": "not a decomposition decision"}),
+            ("L2", {"direct": "not a local decision"}),
+        ):
+            with self.subTest(role=role, cross_role=response):
+                with self.assertRaises(ValidationError):
+                    validate_output_v2(role, response)
+
+    def test_v2_l1_revision_schema_and_adapter_cover_all_explicit_operations(self):
+        graph = self._revised_graph()
+        response = self._revision_response()
+        validate_output_v2("L1", response, entry="revision", trigger="contract_change")
+        proposal = l1_revision_proposal(graph, "root", response, trigger="contract_change")
+        self.assertEqual(proposal["entry"], "revision")
+        self.assertEqual(proposal["trigger"], "contract_change")
+        self.assertEqual(proposal["parent_id"], "root")
+        self.assertEqual(proposal["retain"], {"a_alias": "a"})
+        self.assertEqual(set(proposal["replace"]), {"b_alias"})
+        self.assertEqual(proposal["replace"]["b_alias"]["child_ref"], "b")
+        self.assertEqual(set(proposal["append"]), {"c_alias"})
+        self.assertEqual(proposal["remove"], [])
+        self.assertEqual(proposal["contract"]["goal"], "Narrow the root contract.")
+        self.assertEqual(
+            canonical(l1_v2_proposal(
+                response, graph, entry="revision", trigger="contract_change", parent_id="root",
+            )),
+            canonical(proposal),
+        )
+
+        invalid_schema = (
+            {"split": {
+                "retain": {}, "replace": {}, "append": {}, "contract": {
+                    "goal": "g",
+                },
+            }},
+            {"direct": "Revision cannot use direct."},
+            {"split": {"c": child_spec("Initial split shape is not a revision.")}},
+            {"split": {
+                "retain": {}, "replace": {}, "append": {}, "remove": [],
+            }},
+            {"split": {
+                "retain": {}, "replace": {}, "append": {}, "remove": [],
+                "contract": {},
+            }},
+            {"split": {
+                "retain": {}, "replace": {}, "append": {}, "remove": [],
+                "contract": {"goal": "g", "unknown": "x"},
+            }},
+            {"split": {
+                "retain": {}, "replace": {}, "append": {}, "remove": [],
+                "contract": {"goal": "g"},
+                "business_status": "PASS",
+            }},
+        )
+        for item in invalid_schema:
+            with self.subTest(invalid=item):
+                with self.assertRaises(ValidationError):
+                    validate_output_v2("L1", item, entry="revision", trigger="contract_change")
+
+        structural = {
+            "split": {"retain": {}, "replace": {}, "append": {}, "remove": []},
+        }
+        validate_output_v2("L1", structural, entry="revision", trigger="structural_feedback")
+        validate_output_v2("L1", structural, entry="revision", trigger="decomposition_intent")
+        for trigger in ("structural_feedback", "decomposition_intent"):
+            with self.subTest(trigger=trigger):
+                with self.assertRaises(ValidationError):
+                    validate_output_v2(
+                        "L1", self._revision_response(contract=True), entry="revision",
+                        trigger=trigger,
+                    )
+
+        invalid_adapter = (
+            ("alias_collision", {"split": {
+                "retain": {"same": "a"}, "replace": {}, "append": {"same": child_spec("C")},
+                "remove": ["b"],
+            }}),
+            ("duplicate_old_child", {"split": {
+                "retain": {"a_alias": "a"}, "replace": {"b_alias": {
+                    "child_ref": "b", "part": child_spec("B2"),
+                }}, "append": {}, "remove": ["b"],
+            }}),
+            ("missing_old_child", {"split": {
+                "retain": {"a_alias": "a"}, "replace": {}, "append": {}, "remove": [],
+            }}),
+            ("unknown_old_child", {"split": {
+                "retain": {"x": "missing"}, "replace": {}, "append": {}, "remove": ["a", "b"],
+            }}),
+            ("unknown_parent_obligation", {"split": {
+                "retain": {}, "replace": {"b_alias": {
+                    "child_ref": "b",
+                    "part": child_spec("B2", duties={"unknown": [{
+                        "requirement": "Unknown.", "checks": [{"method": "m"}],
+                    }]}),
+                }}, "append": {}, "remove": ["a"],
+            }}),
+        )
+        for name, item in invalid_adapter:
+            with self.subTest(case=name):
+                with self.assertRaises(ValueError):
+                    l1_revision_proposal(graph, "root", item, trigger="structural_feedback")
+
+        root_only = NodeGraph("task-1", (make_root(),))
+        empty_revision = l1_revision_proposal(
+            root_only, "root",
+            {"split": {"retain": {}, "replace": {}, "append": {}, "remove": []}},
+            trigger="structural_feedback",
+        )
+        self.assertEqual(empty_revision["append"], {})
+        with self.assertRaises(ValueError):
+            l1_revision_proposal(
+                root_only, "root",
+                {"split": {
+                    "retain": {"a": "a"}, "replace": {}, "append": {}, "remove": [],
+                }},
+                trigger="structural_feedback",
+            )
+
+    def test_v2_l1_initial_preserves_or_mode_and_keeps_legacy_routes_separate(self):
+        parent = SimpleNamespace(
+            node_id="root", constraints=("global constraint",), inputs=(),
+            dependencies=(),
+            obligations=(SimpleNamespace(obligation_id="either", mode="OR"),),
+        )
+        graph = SimpleNamespace(
+            task_id="task-or", revision=1, root_id="root", nodes=(parent,),
+            children_of=lambda _node_id: (),
+        )
+        response = {"split": {"left": child_spec(
+            "Left alternative", duties={"either": [{
+                "requirement": "Offer left.", "checks": [{"method": "Check left."}],
+            }]},
+        )}}
+        proposal = l1_v2_proposal(response, graph)
+        self.assertEqual(proposal["assignments"], [{
+            "obligation_id": "either", "mode": "OR", "children": [proposal["children"][0]["node_id"]],
+        }])
+        self.assertIsNone(l1_v2_proposal({"direct": "Trusted local contract."}, graph))
+
+        root = make_root()
+        initial = NodeGraph("task-1", (root,))
+        self.assertIsNone(l1_proposal({"direct": "Existing v1 direct."}, initial))
+        with self.assertRaises(ValidationError):
+            l1_v2_proposal(
+                {"split": {"c": {**child_spec("Bad field"), "node_id": "spoof"}}}, graph,
+            )
+
+    def test_v2_l2_input_projection_and_closed_feedback_branches(self):
+        projection = l2_projection()
+        projection["feedback"] = {
+            "kind": "independent_failure", "diagnostic_ref": "diag:1",
+            "check_code": "VALUE_MISMATCH", "reason_code": "CHECK_FAILED", "observed": 7,
+        }
+        visible = l2_input_v2(projection)
+        self.assertEqual(
+            set(visible),
+            {"goal", "applicable_obligations", "boundary", "dependencies",
+             "primitive_refs", "feedback", "local_results"},
+        )
+        self.assertEqual(visible["applicable_obligations"], projection["ancestor_obligations"])
+        self.assertEqual(visible["feedback"], projection["feedback"])
+        self.assertEqual(visible["local_results"], projection["local_results"])
+        text = canonical(visible)
+        for marker in (
+            "SIBLING_MARKER", "ORACLE_MARKER", "target", "task-1",
+            "training_eligible", "business_status", "outcome", "label",
+        ):
+            self.assertNotIn(marker, text)
+
+        without_results = deepcopy(projection)
+        without_results.pop("local_results")
+        nonrecursive = l2_input_v2(without_results, recursive=False)
+        self.assertNotIn("local_results", nonrecursive)
+        Draft202012Validator(L2_INPUT_V2).validate(nonrecursive)
+        Draft202012Validator(L2_INPUT_V2).validate(visible)
+
+        with self.assertRaises(ValueError):
+            l2_input_v2(without_results, recursive=True)
+
+        extra_goal = deepcopy(projection)
+        extra_goal["goal"]["target_marker"] = "must not reach the model"
+        projected_goal = l2_input_v2(extra_goal)
+        self.assertNotIn("target_marker", canonical(projected_goal))
+
+        branches = (
+            {"kind": "independent_failure", "diagnostic_ref": "d", "check_code": "C",
+             "reason_code": "R", "observed": 0},
+            {"kind": "feedback", "diagnostic_ref": "d", "reason_code": "R",
+             "prior_plan_ref": "plan:1"},
+            {"kind": "gap", "fact_key": "rate", "fact_value": None, "source_ref": "src:1"},
+            {"kind": "gap_expired", "reason_code": "R"},
+            {"kind": "decomposition_change", "reason_code": "R"},
+        )
+        for feedback in branches:
+            with self.subTest(feedback=feedback):
+                item = deepcopy(projection)
+                item["feedback"] = feedback
+                normalized = l2_input_v2(item)["feedback"]
+                self.assertEqual(normalized["kind"], feedback["kind"])
+                Draft202012Validator(L2_INPUT_V2).validate(l2_input_v2(item))
+
+        invalid_schema = (
+            {"kind": "independent_failure", "diagnostic_ref": "d", "reason_code": "R"},
+            {"kind": "independent_failure", "diagnostic_ref": "d", "check_code": "C",
+             "reason_code": "R", "observed": [1]},
+            {"kind": "feedback", "diagnostic_ref": "d", "reason_code": "R", "checks": {}},
+            {"kind": "gap", "fact_key": "rate"},
+            {"kind": "gap_expired", "reason_code": "R", "fact_value": 1},
+            {"kind": "unknown", "reason_code": "R"},
+        )
+        for feedback in invalid_schema:
+            with self.subTest(invalid_feedback=feedback):
+                wire = deepcopy(visible)
+                wire["feedback"] = feedback
+                with self.assertRaises(ValidationError):
+                    Draft202012Validator(L2_INPUT_V2).validate(wire)
+
+        legacy_gap = deepcopy(projection)
+        legacy_gap["feedback"] = {
+            "ref": "validator-ref",
+            "checks": {"check-1": {"verdict": "PASS"}},
+            "gap_response": {
+                "request_id": "request:1", "response_id": "response:1",
+                "facts": {"rate": 4}, "source_refs": ["artifact:source"],
+                "source_metadata": [],
+            },
+        }
+        mapped_gap = l2_input_v2(legacy_gap)["feedback"]
+        self.assertEqual(mapped_gap, {"kind": "gap", "fact_key": "rate", "fact_value": 4})
+
+        legacy_feedback = deepcopy(projection)
+        legacy_feedback["feedback"] = {
+            "ref": "validator-ref", "kind": "feedback", "diagnostic_ref": "validator-ref",
+            "reason_code": "l1_structural_revision", "output_revision": 2,
+            "proposal_digest": "digest",
+        }
+        self.assertEqual(l2_input_v2(legacy_feedback)["feedback"], {
+            "kind": "feedback", "diagnostic_ref": "validator-ref",
+            "reason_code": "l1_structural_revision",
+        })
+
+        legacy_unmapped = deepcopy(projection)
+        legacy_unmapped["feedback"] = {
+            "ref": "validator-ref", "checks": {"check-1": {"verdict": "FAIL"}},
+        }
+        with self.assertRaises(ValueError):
+            l2_input_v2(legacy_unmapped)
+
+    def test_v2_l2_output_action_metadata_matrix_and_structured_behavior(self):
+        projection = l2_projection()
+        valid = (
+            {"ask": {"question": "Which dependency is needed?", "input_port": "dep"}},
+            {"propose": {"goal": "Split", "checks": ["check-1"]}},
+            {"plan": [{"action": "Inspect the input.", "check": "check-1"}],
+             "uses": ["dep"], "primitives": ["primitive:candidate"],
+             "scope": {"reads": ["project"]}},
+            {"behavior": {"bir": {"body": []}}, "implement": True,
+             "uses": ["dep"], "primitives": ["primitive:candidate"],
+             "scope": {"reads": ["project"]}},
+            {"bind": {"answer": 7, "note": "done"},
+             "uses": ["dep"], "primitives": ["primitive:candidate"],
+             "scope": {"reads": ["project"]}},
+            {"stop": "The local evidence is insufficient."},
+            {"typed_hole": "A checked implementation is still missing."},
+        )
+        for response in valid:
+            with self.subTest(valid=response):
+                validate_output_v2("L2", response, projection=projection)
+                adapted = l2_output_v2(response, projection)
+                self.assertEqual(adapted["target"], projection["target"])
+
+        invalid = (
+            {"ask": {"question": "q"}, "uses": ["dep"]},
+            {"propose": {"goal": "g", "checks": ["check-1"]}, "scope": {"reads": ["project"]}},
+            {"stop": "stop", "uses": ["dep"]},
+            {"typed_hole": "hole", "primitives": ["primitive:candidate"]},
+            {"behavior": "legacy free text is not a v2 bundle"},
+            {"behavior": {"bir": {"body": []}}, "implement": False},
+            {"plan": [{"action": "a", "check": "check-1"}], "implement": True},
+            {"bind": {"answer": 1, "note": "x"}, "implement": True},
+            {"ask": {"question": "q"}, "implement": True},
+            {"ask": {"question": "q"}, "close": True},
+            {"stop": "stop", "business_status": "PASS"},
+            {"bind": {"answer": 1, "note": "x"}, "verdict": "PASS"},
+            {"behavior": {"bir": {"body": []}}, "PASS": True},
+            {"behavior": {"bir": {"body": []}}, "effective_view": {"root": {}}},
+        )
+        for response in invalid:
+            with self.subTest(invalid=response):
+                with self.assertRaises(ValidationError):
+                    l2_output_v2(response, projection)
+
+        # v1 keeps the explicit legacy string decoder for historical callers.
+        self.assertEqual(
+            l2_output({"behavior": "legacy behavior"}, projection)["payload"]["behavior"],
+            "legacy behavior",
+        )
+        with self.assertRaises(ValidationError):
+            validate_output_v2("L2", {"behavior": "legacy free text"})
+        with self.assertRaises(ValidationError):
+            l2_output_v2({"typed_hole": "reason"}, projection, recursive=False)
+
+        no_checks = deepcopy(projection)
+        no_checks["goal"]["checks"] = []
+        with self.assertRaises(ValidationError):
+            l2_output_v2({"plan": [{"action": "a", "check": "check-1"}]}, no_checks)
+
+    def test_v2_l2_compiled_bind_types_uses_primitives_scope_and_plan_checks(self):
+        projection = l2_projection(outputs={
+            "integer": "integer", "number": "number", "string": "string",
+            "boolean": "boolean", "nothing": "null", "custom": "domain-kind",
+        })
+        valid_bind = {
+            "integer": 1, "number": 1.5, "string": "x", "boolean": True,
+            "nothing": None, "custom": "domain-scalar",
+        }
+        adapted = l2_output_v2({"bind": valid_bind, "uses": ["dep"]}, projection)
+        self.assertEqual(adapted["payload"]["outputs"]["integer"], {"kind": "integer", "value": 1})
+        self.assertEqual(adapted["dependencies"], {"dep": "artifact:dep"})
+
+        for response in (
+            {"bind": {"integer": 1}},
+            {"bind": {**valid_bind, "extra": 1}},
+            {"bind": {**valid_bind, "integer": True}},
+            {"bind": {**valid_bind, "integer": 1.5}},
+            {"bind": {**valid_bind, "number": "1"}},
+            {"bind": {**valid_bind, "string": 1}},
+            {"bind": {**valid_bind, "boolean": 1}},
+            {"bind": {**valid_bind, "custom": {"nested": 1}}},
+            {"bind": {**valid_bind, "custom": [1, 2]}},
+        ):
+            with self.subTest(bind=response):
+                with self.assertRaises(ValidationError):
+                    l2_output_v2(response, projection)
+
+        empty = l2_projection(outputs={})
+        with self.assertRaises(ValidationError):
+            l2_output_v2({"bind": {}}, empty)
+
+        for response in (
+            {"plan": [{"action": "a", "check": "not-visible"}]},
+            {"bind": {"integer": 1, "number": 1.5, "string": "x", "boolean": True,
+                      "nothing": None, "custom": []}, "uses": ["missing"]},
+            {"bind": {"integer": 1, "number": 1.5, "string": "x", "boolean": True,
+                      "nothing": None, "custom": []}, "primitives": ["not-projected"]},
+            {"bind": {"integer": 1, "number": 1.5, "string": "x", "boolean": True,
+                      "nothing": None, "custom": "v"}, "scope": {"reads": ["outside"]}},
+            {"bind": {"integer": 1, "number": 1.5, "string": "x", "boolean": True,
+                      "nothing": None, "custom": "v"}, "scope": {"writes": ["outside"]}},
+        ):
+            with self.subTest(invalid=response):
+                with self.assertRaises(ValidationError):
+                    l2_output_v2(response, projection)
+
+    def test_v2_l2_propose_three_closed_branches_and_adapter_mapping(self):
+        projection = l2_projection()
+        shorthand = {"propose": {
+            "goal": "Split into a leaf", "checks": ["Check the leaf."],
+            "scope": {"reads": ["project"]},
+        }}
+        shorthand_out = l2_output_v2(shorthand, projection)["payload"]
+        self.assertEqual(shorthand_out, {
+            "goal": "Split into a leaf", "checks": ["Check the leaf."],
+            "scope": {"reads": ["project"], "writes": []},
+        })
+
+        explicit = {"propose": {"parts": {"leaf": child_spec("Leaf")}}}
+        explicit_out = l2_output_v2(explicit, projection)["payload"]
+        self.assertEqual(set(explicit_out), {"parts"})
+        self.assertEqual(explicit_out["parts"]["leaf"]["goal"], "Leaf")
+
+        changed = {"propose": {
+            "goal": "Change the local contract", "checks": ["Check the change."],
+            "contract_change": "Requires L1 confirmation.",
+            "scope": {"writes": ["out"]},
+            "parts": {"leaf": child_spec("Leaf")},
+        }}
+        changed_out = l2_output_v2(changed, projection)["payload"]
+        self.assertEqual(changed_out["contract_change"], "Requires L1 confirmation.")
+        self.assertEqual(changed_out["scope"], {"reads": [], "writes": ["out"]})
+        self.assertIn("parts", changed_out)
+
+        invalid = (
+            {"propose": {"goal": "g", "checks": ["c"], "parts": {"leaf": child_spec("Leaf")}}},
+            {"propose": {"goal": "g", "contract_change": "change"}},
+            {"propose": {"goal": "g", "checks": []}},
+
+            {"propose": {"parts": {}}},
+            {"propose": {"parts": {"leaf": child_spec("Leaf")}, "goal": "g"}},
+            {"propose": {"parts": {"leaf": child_spec("Leaf")}, "scope": {"reads": ["project"]}}},
+            {"propose": {"parts": {"leaf": child_spec("Leaf")}, "contract_change": "x"}},
+            {"propose": {"goal": "g", "checks": ["c"], "contract_change": "x",
+                         "parts": {"leaf": {**child_spec("Leaf"), "node_id": "spoof"}}}},
+            {"propose": {"goal": "g", "checks": ["c"]}, "uses": ["dep"]},
+            {"propose": {"goal": "g", "checks": ["c"], "scope": {"reads": ["outside"]}}},
+        )
+        for response in invalid:
+            with self.subTest(invalid=response):
+                with self.assertRaises(ValidationError):
+                    l2_output_v2(response, projection)
+
+        unknown_duty = {"propose": {"parts": {"leaf": child_spec(
+            "Leaf", duties={"not-in-projection": [{
+                "requirement": "Unknown duty.", "checks": [{"method": "m"}],
+            }]},
+        )}}}
+        with self.assertRaises(ValueError):
+            l2_output_v2(unknown_duty, projection)
+        excess_scope = {"propose": {"parts": {"leaf": child_spec(
+            "Leaf", scope={"reads": ["outside"]},
+        )}}}
+        with self.assertRaises(ValueError):
+            l2_output_v2(excess_scope, projection)
+
+    def test_v2_l0_input_observation_and_tools_conditions(self):
+        request = l0_request()
+        for value in (None, False, 0, "", [], {}):
+            with self.subTest(found_value=value):
+                visible = l0_input_v2(
+                    request, lookup_status="found",
+                    observation={"observation_ref": "obs:1", "fact_value": value},
+                    available_tools=(), tools=None,
+                )
+                self.assertEqual(set(visible), {
+                    "question", "requested_fact", "lookup_status", "observation",
+                })
+                self.assertEqual(visible["observation"]["fact_value"], value)
+                Draft202012Validator(l0_input_schema(
+                    observation_refs=("obs:1",),
+                )).validate(visible)
+                Draft202012Validator(L0_INPUT_V2).validate(visible)
+
+        for invalid in (
+            {"observation_ref": "", "fact_value": 1},
+            {"fact_value": 1},
+            {"observation_ref": "obs:1", "fact_value": 1, "extra": True},
+        ):
+            with self.subTest(found_invalid=invalid):
+                with self.assertRaises(ValidationError):
+                    Draft202012Validator(l0_input_schema(
+                        observation_refs=("obs:1",),
+                    )).validate({"question": "q", "requested_fact": "rate",
+                                 "lookup_status": "found", "observation": invalid})
+
+        with self.assertRaises(ValueError):
+            l0_input_v2(
+                request, lookup_status="found",
+                observation={"observation_ref": "obs:1", "fact_value": 1},
+                available_tools=("read",),
+            )
+
+        for status in ("pending", "not_found", "conflict", "denied", "unavailable", "error"):
+            with self.subTest(status=status):
+                visible = l0_input_v2(
+                    request, lookup_status=status,
+                    tools=["read", "project_artifact"],
+                    available_tools=["project_artifact", "read"],
+                )
+                self.assertEqual(set(visible), {
+                    "question", "requested_fact", "lookup_status", "tools",
+                })
+                self.assertEqual(visible["tools"], ["project_artifact", "read"])
+                Draft202012Validator(l0_input_schema(
+                    available_tools=("project_artifact", "read"),
+                )).validate(visible)
+                Draft202012Validator(L0_INPUT_V2).validate(visible)
+
+        no_tools = l0_input_v2(request, lookup_status="pending", available_tools=())
+        self.assertNotIn("tools", no_tools)
+        Draft202012Validator(L0_INPUT_V2).validate(no_tools)
+
+        with self.assertRaises(ValueError):
+            l0_input_v2(request, lookup_status="pending", observation={"observation_ref": "o"})
+        with self.assertRaises((ValueError, ValidationError)):
+            l0_input_v2(request, lookup_status="pending", tools=["unknown"],
+                        available_tools=["project_artifact"])
+        with self.assertRaises(ValidationError):
+            l0_input_v2(request, lookup_status="unknown")
+        with self.assertRaises(ValidationError):
+            l0_input_v2({**request, "description": "   "}, lookup_status="pending")
+
+        wire = {"question": "q", "requested_fact": "rate", "lookup_status": "found",
+                "observation": {"observation_ref": "obs:1", "fact_value": 1},
+                "tools": ["read"]}
+        with self.assertRaises(ValidationError):
+            Draft202012Validator(L0_INPUT_V2).validate(wire)
+        wire = {"question": "q", "requested_fact": "rate", "lookup_status": "pending",
+                "observation": {"observation_ref": "obs:1", "fact_value": 1}}
+        with self.assertRaises(ValidationError):
+            Draft202012Validator(L0_INPUT_V2).validate(wire)
+
+    def test_v2_l0_output_observation_ref_lookup_clarify_and_stop(self):
+        request = l0_request()
+        observations = {
+            "obs:1": {
+                "requested_fact": "rate", "fact_value": {"b": 2, "a": 1},
+                "source_refs": ("src:1", "src:2"),
+            },
+        }
+        schema = l0_output_schema(requested_fact="rate", observation_refs=("obs:1",))
+        Draft202012Validator(schema).validate({"observation_ref": "obs:1"})
+        answer = l0_answer_v2(
+            {"observation_ref": "obs:1"}, request, lookup_status="found",
+            observations=observations,
+        )
+        self.assertEqual(answer, {
+            "task_id": "task-1", "node_id": "node:a", "work_item_id": "work:1",
+            "graph_revision": 2, "facts": {"rate": {"b": 2, "a": 1}},
+            "source_refs": ("src:1", "src:2"),
+        })
+        self.assertNotIn("HIDDEN_MARKER", canonical(answer))
+
+        for value in (None, False, 0, "", [], {}):
+            with self.subTest(value=value):
+                item = deepcopy(observations)
+                item["obs:1"]["fact_value"] = value
+                result = l0_answer_v2(
+                    {"observation_ref": "obs:1"}, request, lookup_status="found",
+                    observations=item,
+                )
+                self.assertEqual(result["facts"], {"rate": value})
+
+        for response in (
+            {"fact": 4},
+            {"observation_ref": "unknown"},
+            {"observation_ref": "obs:1", "task_id": "spoof"},
+            {"observation_ref": "obs:1", "lookup": {
+                "tool": "read", "query": {"requested_fact": "rate"},
+            }},
+            {"clarify": "A fact is already available."},
+            {"stop": "stop", "training_eligible": True},
+        ):
+            with self.subTest(invalid=response):
+                with self.assertRaises(ValidationError):
+                    l0_answer_v2(response, request, lookup_status="found",
+                                 observations=observations)
+
+        bad_observation = deepcopy(observations)
+        bad_observation["obs:1"]["requested_fact"] = "other"
+        with self.assertRaises(ValueError):
+            l0_answer_v2({"observation_ref": "obs:1"}, request, lookup_status="found",
+                         observations=bad_observation)
+        bad_observation = deepcopy(observations)
+        bad_observation["obs:1"]["source_refs"] = ()
+        with self.assertRaises(ValueError):
+            l0_answer_v2({"observation_ref": "obs:1"}, request, lookup_status="found",
+                         observations=bad_observation)
+
+        lookup_schema = l0_output_schema(
+            requested_fact="rate", tools=("project_artifact", "read"),
+        )
+        Draft202012Validator(lookup_schema).validate({
+            "lookup": {"tool": "read", "query": {"requested_fact": "rate"}},
+        })
+        lookup = l0_answer_v2(
+            {"lookup": {"tool": "read", "query": {"requested_fact": "rate"}}},
+            request, lookup_status="pending", available_tools=("project_artifact", "read"),
+        )
+        self.assertEqual(lookup, {
+            "tool": "read", "query": {"requested_fact": "rate"},
+        })
+        for response in (
+            {"lookup": {"tool": "unknown", "query": {"requested_fact": "rate"}}},
+            {"lookup": {"tool": "read", "query": {"fact": "rate"}}},
+            {"lookup": {"tool": "read", "query": {"requested_fact": "rate"}, "extra": 1}},
+            {"observation_ref": "obs:1"},
+            {"fact": 4},
+        ):
+            with self.subTest(invalid_lookup=response):
+                with self.assertRaises(ValidationError):
+                    l0_answer_v2(response, request, lookup_status="pending",
+                                 available_tools=("project_artifact", "read"))
+
+        self.assertEqual(
+            l0_answer_v2({"clarify": "Which source?"}, request, lookup_status="pending"),
+            {"question": "Which source?"},
+        )
+        self.assertEqual(
+            l0_answer_v2({"stop": "No source."}, request, lookup_status="pending"),
+            {"reason": "No source."},
+        )
+        with self.assertRaises(ValidationError):
+            l0_answer_v2({"clarify": "Which source?"}, request, lookup_status="pending",
+                         allow_clarify=False)
+        for response in ({"clarify": ""}, {"stop": "   "}):
+            with self.subTest(blank=response):
+                with self.assertRaises(ValidationError):
+                    l0_answer_v2(response, request, lookup_status="pending")
+
+        for response in (
+            {"lookup": {"tool": "read", "query": {"requested_fact": "rate"}}},
+            {"observation_ref": "obs:1"},
+            {"clarify": "Which source?"},
+            {"stop": "No source."},
+        ):
+            with self.subTest(static=response):
+                validate_output_v2("L0", response)
+
+    def test_v2_l3_boundary_and_four_state_labels_stay_out_of_model_wire(self):
+        validate_output_v2("L3", {"implement": "bounded patch", "notes": "local note"})
+        validate_output_v2("L3", {"implement": "bounded patch"})
+        validate_output_v2("L3", {"stop": "No safe implementation."})
+        for response in (
+            {"implement": "x", "stop": "y"},
+            {"stop": "y", "notes": "n"},
+            {"implement": "x", "notes": ""},
+            {"stop": ""},
+            {"implement": "x", "business_status": "PASS"},
+            {"implement": "x", "training_eligible": True},
+        ):
+            with self.subTest(invalid=response):
+                with self.assertRaises(ValidationError):
+                    validate_output_v2("L3", response)
+
+        projection = l2_projection()
+        stopped = l2_output_v2({"stop": "Evidence is insufficient."}, projection)
+        hole = l2_output_v2({"typed_hole": "Missing checked behavior."}, projection)
+        self.assertEqual((stopped["kind"], hole["kind"]), ("stop", "typed_hole"))
+        for adapted in (stopped, hole):
+            self.assertNotIn("business_status", adapted["payload"])
+            self.assertNotIn("verdict", adapted["payload"])
+            self.assertNotIn("label", canonical(adapted))
+
+    def test_v2_adapters_are_deterministic_and_do_not_mutate_inputs(self):
+        graph = self._revised_graph()
+        revision = self._revision_response()
+        projection = l2_projection()
+        projection["feedback"] = {
+            "kind": "feedback", "diagnostic_ref": "d", "reason_code": "R",
+        }
+        request = l0_request()
+        observations = {"obs:1": {
+            "requested_fact": "rate", "fact_value": 4, "source_refs": ("src:1",),
+        }}
+        fixtures = []
+
+        def record(label, function, *args, **kwargs):
+            before = deepcopy((args, kwargs))
+            first = function(*args, **kwargs)
+            after = (args, kwargs)
+            second = function(*args, **kwargs)
+            self.assertEqual(before, after, f"{label} mutated its inputs")
+            self.assertEqual(canonical(first), canonical(second), f"{label} is not deterministic")
+            fixtures.append((label, canonical(first)))
+
+        record("l1_v2_proposal_initial", l1_v2_proposal,
+               {"direct": "Trusted local contract."}, graph)
+        record("l1_revision_proposal", l1_revision_proposal,
+               graph, "root", revision, trigger="contract_change")
+        record("l2_input_v2", l2_input_v2, projection)
+        record("l2_output_v2", l2_output_v2,
+               {"plan": [{"action": "a", "check": "check-1"}], "uses": ["dep"]}, projection)
+        record("l0_input_v2", l0_input_v2, request, lookup_status="found",
+               observation={"observation_ref": "obs:1", "fact_value": 4})
+        record("l0_answer_v2", l0_answer_v2, {"observation_ref": "obs:1"}, request,
+               lookup_status="found", observations=observations)
+        self.assertEqual(len(fixtures), 6)
 
 
 if __name__ == "__main__":
