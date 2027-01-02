@@ -42,9 +42,14 @@ _SCOPE = _object({}, reads=_array(TEXT, unique=True), writes=_array(TEXT, unique
 _L1_CHECK = _object({"method": TEXT}, uses=_array(TEXT, unique=True))
 _L1_DUTY = _object({"requirement": TEXT, "checks": _array(_L1_CHECK, 1)})
 _L1_LINK = _object({"from_child": TEXT, "output": TEXT, "duty": TEXT, "purpose": TEXT})
+_L1_INHERIT_EXPLICIT = _object({"duty": TEXT, "purpose": TEXT})
+_L1_INHERITS = {"oneOf": [
+    _array(TEXT, unique=True),
+    _named(_L1_INHERIT_EXPLICIT),
+]}
 _L1_CHILD = _object(
     {"goal": TEXT, "outputs": _named(TEXT, 1), "duties": _named(_array(_L1_DUTY, 1), 1)},
-    scope=_SCOPE, constraints=_array(TEXT, unique=True), inherits=_array(TEXT, unique=True), inputs=_named(_L1_LINK),
+    scope=_SCOPE, constraints=_array(TEXT, unique=True), inherits=_L1_INHERITS, inputs=_named(_L1_LINK),
 )
 L1_INPUT = _object({
     "requirements": TEXT, "constraints": _array(TEXT),
@@ -161,7 +166,9 @@ def decomposition_proposal(graph, parent_id, specs, *, atomicity_evidence=None):
     for label, spec in sorted(specs.items()):
         node_id = ids[label]
         incoming = spec.get("inputs", {})
-        inherited = spec.get("inherits", [])
+        inherited_raw = spec.get("inherits", [])
+        explicit_inheritance = inherited_raw if isinstance(inherited_raw, dict) else {}
+        inherited = list(inherited_raw) if isinstance(inherited_raw, dict) else list(inherited_raw)
         if set(incoming) & set(inherited):
             raise ValueError("an input name must have one source")
         if not set(inherited) <= parent_inputs.keys():
@@ -207,14 +214,32 @@ def decomposition_proposal(graph, parent_id, specs, *, atomicity_evidence=None):
             witnessed = [(duty, checks[0]) for (duty, port), checks in coverage.items()
                          if port == name and checks]
             if not witnessed:
-                raise ValueError("inherited dependency input must be exercised by a local check")
-            duty, check = witnessed[0]
+                raise ValueError("inherited dependency input has no check coverage")
+            if name in explicit_inheritance:
+                requested = explicit_inheritance[name]
+                matching = [check for duty, check in witnessed if duty == requested["duty"]]
+                if not matching:
+                    raise ValueError("explicit inherited dependency duty has no covering check")
+                duty, check = requested["duty"], matching[0]
+                purpose = requested["purpose"]
+            else:
+                duties = {duty for duty, _ in witnessed}
+                if len(duties) != 1:
+                    raise ValueError("ambiguous inherited dependency requires duty and purpose")
+                duty, check = witnessed[0]
+                purpose = "Runtime-expanded unique inherited dependency."
             source = parent_edges[name]
             edges.append({
                 "producer_id": source.producer_id, "output_port": source.output_port,
                 "input_port": name, "obligation_id": duty, "acceptance_check": check,
-                "purpose": "Consume the declared inherited input.",
+                "purpose": purpose,
             })
+        for name in sorted(explicit_inheritance):
+            if name not in parent_edges:
+                raise ValueError("explicit inherited dependency requires a parent dependency")
+        for name in sorted(set(inherited) - parent_edges.keys()):
+            if name in explicit_inheritance:
+                raise ValueError("explicit inherited dependency requires a parent dependency")
         evidence_key = l1_child_evidence_key(graph, label, specs, parent_id=parent_id)
         evidence = (atomicity_evidence or {}).get(evidence_key, {})
         scope = spec.get("scope", {})
@@ -517,7 +542,7 @@ _L2_GOAL_V2 = _object({
     "checks": _array(TEXT, unique=True),
     "obligations": _array(_object({
         "id": TEXT, "requirement": TEXT, "checks": _array(TEXT, unique=True),
-    })),
+    }, mode={"enum": ["AND", "OR"]})),
 })
 _L2_APPLICABLE_V2 = _array(_object({"id": TEXT, "requirement": TEXT}))
 _L2_BOUNDARY_V2 = _object({
@@ -526,6 +551,11 @@ _L2_BOUNDARY_V2 = _object({
     "constraints": _array(TEXT, unique=True),
 })
 _L2_LOCAL_RESULTS_V2 = _named(_array(_named(TEXT)))
+_L2_INITIAL_FACT_V2 = _object({
+    "fact_value": {},
+    "source_refs": _array(TEXT, 1, unique=True),
+    "binding_ref": TEXT,
+})
 L2_INPUT_V2_RECURSIVE = _object({
     "goal": _L2_GOAL_V2,
     "applicable_obligations": _L2_APPLICABLE_V2,
@@ -533,7 +563,7 @@ L2_INPUT_V2_RECURSIVE = _object({
     "dependencies": _named(TEXT),
     "primitive_refs": _array(TEXT, unique=True),
     "local_results": _L2_LOCAL_RESULTS_V2,
-}, feedback=L2_FEEDBACK_SCHEMA)
+}, feedback=L2_FEEDBACK_SCHEMA, initial_facts=_named(_L2_INITIAL_FACT_V2, 1))
 L2_INPUT_V2_NONRECURSIVE = _object({
     "goal": _L2_GOAL_V2,
     "applicable_obligations": _L2_APPLICABLE_V2,
@@ -586,7 +616,7 @@ def l2_input_v2(projection, *, recursive=True):
                 goal[key] = raw_goal[key]
         if isinstance(raw_goal.get("obligations"), list):
             goal["obligations"] = [
-                {key: item[key] for key in ("id", "requirement", "checks") if key in item}
+                {key: item[key] for key in ("id", "requirement", "checks", "mode") if key in item}
                 if isinstance(item, dict) else item
                 for item in raw_goal["obligations"]
             ]
@@ -629,6 +659,10 @@ def l2_input_v2(projection, *, recursive=True):
         if "local_results" not in projection:
             raise ValueError("recursive L2 projection requires local_results")
         visible["local_results"] = projection["local_results"]
+        if "initial_facts" in projection:
+            if not isinstance(projection["initial_facts"], dict) or not projection["initial_facts"]:
+                raise ValueError("initial_facts must be a nonempty mapping")
+            visible["initial_facts"] = projection["initial_facts"]
         schema = L2_INPUT_V2_RECURSIVE
     else:
         schema = L2_INPUT_V2_NONRECURSIVE

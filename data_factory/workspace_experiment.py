@@ -35,9 +35,14 @@ def build_runner(store, job, policy, *, limits=None, run_id='workspace',
 
 
 def main(argv=None):
+    from .legacy_entries import ensure_not_production as _ensure_not_production
+    _ensure_not_production("workspace_experiment", argv)
     from .workspace_batch import main as batch_main
     return batch_main(argv)
 
 
 if __name__ == '__main__':
     raise SystemExit(main())
+
+from .legacy_entries import legacy_boundary as _legacy_boundary
+BOUNDARY = _legacy_boundary("workspace_experiment")

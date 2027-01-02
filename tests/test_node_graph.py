@@ -6,6 +6,7 @@ from dataclasses import replace
 from functools import cached_property
 from tempfile import TemporaryDirectory
 
+from data_factory import or_selection
 from data_factory.common.storage import Store
 from data_factory.node_graph import (
     Atomicity,
@@ -19,6 +20,7 @@ from data_factory.node_graph import (
     Scope,
 )
 from data_factory.role_queue import RoleQueue
+from data_factory.root_verification import verify_root
 
 
 ATOMIC = Atomicity(True, True, True, True, "Bounded contract and independent check")
@@ -220,6 +222,424 @@ class NodeGraphTests(unittest.TestCase):
         rechecked = updated.revise(updated.nodes, invalidate=("sibling",))
         self.assertEqual(rechecked.status("sibling"), "STALE")
         self.assertEqual(rechecked.status("new"), "READY")
+
+
+    def test_atomicity_credential_binds_all_fields_and_run_context(self):
+        from dataclasses import asdict
+        from data_factory.common.schema import digest
+        leaf = Node("root", "Contract for root", Scope(("source",), ("target",)),
+                    ("independent",), COMPOSITE)
+        graph = NodeGraph("task", (leaf,), 1, run_id="run-1")
+        criteria = ("local_responsibility", "bounded_context",
+                    "separable_contract", "independently_verifiable")
+        credential = {
+            "kind": "trusted_atomicity", "run_id": "run-1", "task_id": "task",
+            "node_id": "root", "node_version": 1, "graph_revision": 1,
+            "contract_digest": digest(asdict(leaf)),
+            "atomicity": dict.fromkeys(criteria, True),
+            "assessment_ref": "a" * 64, "proposal_invocation_id": "recursive:" + "b" * 64,
+            "training_eligible": False, "production_enabled": False, "formal_export": False,
+        }
+        value = evidence("root")
+        updated = graph.with_evidence(value, atomicity_credential=credential)
+        self.assertEqual(updated.status("root"), "VERIFIED")
+        for field, mutation in (
+            ("run_id", "other-run"), ("task_id", "other-task"), ("node_id", "other-node"),
+            ("node_version", 2), ("graph_revision", 2), ("contract_digest", "0" * 64),
+            ("assessment_ref", ""), ("proposal_invocation_id", ""),
+            ("training_eligible", True),
+        ):
+            with self.subTest(field=field), self.assertRaisesRegex(
+                    ValueError, "decomposition or independent"):
+                graph.with_evidence(value, atomicity_credential={
+                    **credential, field: mutation})
+        for field in ("run_id", "graph_revision", "assessment_ref", "proposal_invocation_id"):
+            with self.subTest(missing=field), self.assertRaisesRegex(
+                    ValueError, "decomposition or independent"):
+                graph.with_evidence(value, atomicity_credential={
+                    key: item for key, item in credential.items() if key != field})
+        failed = {**credential, "atomicity": {
+            **credential["atomicity"], "bounded_context": False}}
+        with self.assertRaisesRegex(ValueError, "decomposition or independent"):
+            graph.with_evidence(value, atomicity_credential=failed)
+        # A graph without a run binding fails closed.
+        unbound = NodeGraph("task", (leaf,), 1)
+        with self.assertRaisesRegex(ValueError, "decomposition or independent"):
+            unbound.with_evidence(value, atomicity_credential=credential)
+        # Re-submitting recorded evidence with a mismatched credential is rejected.
+        with self.assertRaisesRegex(ValueError, "decomposition or independent"):
+            updated.with_evidence(value, atomicity_credential={**credential,
+                                                               "run_id": "other-run"})
+
+
+    def _or_nodes(self, *, root_dependency=None):
+        root = Node(
+            "root", "OR root contract", Scope(("source",), ("target",)), ("compose",),
+            COMPOSITE, outputs=(VALUE,), constraints=("read one source",),
+            inputs=(INCOMING,) if root_dependency else (),
+            dependencies=(Dependency(root_dependency, "value", "incoming"),)
+            if root_dependency else (),
+            obligations=(group("alternative", "fast", "slow", mode="OR",
+                              checks=("compose",)),),
+        )
+        return (
+            root,
+            node("fast", "root", outputs=(VALUE,)),
+            node("slow", "root", outputs=(VALUE,)),
+        )
+
+    @staticmethod
+    def _or_evidence(node_id, *, task_id="or-task", revision=1,
+                     outputs=(), checks=(), choices=()):
+        return NodeEvidence(
+            task_id, node_id, revision,
+            tuple((port, f"artifact/{node_id}/{revision}") for port in outputs),
+            tuple((check, f"check/{node_id}/{revision}/{check}")
+                  for check in ("independent", *checks)),
+            choices,
+        )
+
+    def test_or_selection_accepts_unique_only_and_rejects_tampered_bindings(self):
+        from data_factory.or_selection import (
+            SelectionRejected, SelectionUncovered, resolve_selection,
+            store_selection, validate_selection_credential,
+        )
+
+        nodes = self._or_nodes()
+        fast_ev = self._or_evidence("fast", outputs=("value",))
+        slow_ev = self._or_evidence("slow", outputs=("value",))
+        graph = NodeGraph("or-task", nodes, run_id="run-or").with_evidence(fast_ev)
+        root = graph.nodes[0]
+        duty = root.obligations[0]
+        zero = resolve_selection(
+            NodeGraph("or-task", nodes, run_id="run-or"), root, duty, run_id="run-or",
+        )
+        self.assertEqual(zero["status"], "NO_CANDIDATE")
+        self.assertIsNone(zero["credential"])
+        with self.assertRaises(ValueError):
+            NodeGraph("or-task", nodes, run_id="run-or").composition_contributors("root")
+
+        unique = resolve_selection(graph, root, duty, run_id="run-or")
+        self.assertEqual(unique["status"], "SELECTED")
+        credential = unique["credential"]
+        self.assertEqual((credential["selected_node_id"],
+                          credential["unselected_node_ids"]), ("fast", ["slow"]))
+        self.assertEqual((credential["decided_by"], credential["decision_owner"],
+                          credential["policy"]), ("runtime", "runtime",
+                                                  "runtime.unique_legal_candidate"))
+        self.assertEqual(credential["basis_digest"], or_selection.digest(credential["basis"]))
+        self.assertFalse(credential["role_supervision_row"])
+        self.assertFalse(credential["training_supervision"])
+        self.assertFalse(credential["training_eligible"])
+        self.assertFalse(credential["production_enabled"])
+        self.assertFalse(credential["formal_export"])
+        self.assertEqual(validate_selection_credential(
+            graph, root, duty, credential, run_id="run-or"), credential)
+
+        reversed_root = replace(root, obligations=(
+            replace(duty, children=("slow", "fast")),
+        ))
+        reordered = NodeGraph(
+            "or-task", (reversed_root, nodes[1], nodes[2]), run_id="run-or",
+        ).with_evidence(fast_ev)
+        reordered_duty = reordered.nodes[0].obligations[0]
+        self.assertEqual(resolve_selection(
+            reordered, reordered.nodes[0], reordered_duty, run_id="run-or",
+        )["credential"]["selected_node_id"], "fast")
+        validate_selection_credential(
+            reordered, reordered.nodes[0], reordered_duty, credential, run_id="run-or",
+        )
+
+        graph = graph.with_evidence(slow_ev)
+        root = graph.nodes[0]
+        duty = root.obligations[0]
+        multi = resolve_selection(graph, root, duty, run_id="run-or")
+        self.assertEqual(multi["status"], "STRATEGY_UNCOVERED")
+        self.assertIsNone(multi["credential"])
+        with self.assertRaisesRegex(ValueError, "candidate set|unavailable"):
+            validate_selection_credential(graph, root, duty, credential, run_id="run-or")
+        with self.assertRaises(SelectionUncovered):
+            graph.composition_contributors("root")
+
+        decision = {"decided_by": "L2", "selected_node_id": "slow",
+                    "basis": "L2 reviewed local behavior of both alternatives."}
+        selected = resolve_selection(
+            graph, root, duty, run_id="run-or", decision=decision,
+        )
+        self.assertEqual(selected["status"], "SELECTED")
+        chosen = selected["credential"]
+        self.assertEqual(chosen["selected_node_id"], "slow")
+        self.assertEqual(chosen["policy"], "L2.local_behavior_decision")
+        validate_selection_credential(graph, root, duty, chosen, run_id="run-or")
+
+        mutations = {
+            "run": {**chosen, "run_id": "other-run"},
+            "task": {**chosen, "task_id": "other-task"},
+            "graph_revision": {**chosen, "graph_revision": 2},
+            "node": {**chosen, "node_id": "other-node"},
+            "node_version": {**chosen, "node_version": 2},
+            "obligation": {**chosen, "obligation_id": "other-duty"},
+            "candidate_digest": {**chosen, "candidate_set_digest": "0" * 64},
+            "selected_version": {**chosen, "selected_node_version": 2},
+            "unselected": {**chosen, "unselected_node_ids": []},
+            "owner": {**chosen, "decision_owner": "runtime"},
+            "evidence_kind": {**chosen, "decision_evidence_kind": "runtime_decision"},
+            "policy": {**chosen, "policy": "runtime.unique_legal_candidate"},
+            "basis": {**chosen, "basis": {"decision_basis": "tampered"}},
+            "basis_digest": {**chosen, "basis_digest": "0" * 64},
+            "role_row": {**chosen, "role_supervision_row": True},
+            "training": {**chosen, "training_supervision": True},
+            "boundary": {**chosen, "production_enabled": True},
+            "second_active": {**chosen, "selected_node_ids": ["fast", "slow"]},
+            "missing_basis_digest": {k: v for k, v in chosen.items()
+                                     if k != "basis_digest"},
+        }
+        for label, mutated in mutations.items():
+            with self.subTest(mutation=label):
+                with self.assertRaises(ValueError):
+                    validate_selection_credential(
+                        graph, root, duty, mutated, run_id="run-or",
+                    )
+        with self.assertRaisesRegex(ValueError, "unexpected fields"):
+            resolve_selection(
+                graph, root, duty, run_id="run-or",
+                decision={**decision, "selected_node_ids": ["fast", "slow"]},
+            )
+        quality = resolve_selection(
+            graph, root, duty, run_id="run-or",
+            resource_profiles={"fast": {"quality_score": 0.99},
+                               "slow": {"quality_score": 0.1}},
+        )
+        self.assertEqual(quality["status"], "STRATEGY_UNCOVERED")
+        self.assertFalse(or_selection.POLICY_REGISTRY["model.quality_score_assist"]["implemented"])
+        self.assertIsNone(quality["credential"])
+
+        # Evidence completion order and candidate-list order do not change the
+        # legal set, resource choice or credential digest.
+        base = NodeGraph("or-task", nodes, run_id="run-or")
+        fast_first = base.with_evidence(fast_ev).with_evidence(slow_ev)
+        slow_first = base.with_evidence(slow_ev).with_evidence(fast_ev)
+        decision = {"decided_by": "L1", "selected_node_id": "slow",
+                    "basis": "L1 reviewed the global tradeoff."}
+        first_credential = resolve_selection(
+            fast_first, fast_first.nodes[0], fast_first.nodes[0].obligations[0],
+            run_id="run-or", decision=decision,
+        )["credential"]
+        second_credential = resolve_selection(
+            slow_first, slow_first.nodes[0], slow_first.nodes[0].obligations[0],
+            run_id="run-or", decision=decision,
+        )["credential"]
+        self.assertEqual(first_credential, second_credential)
+        profile_a = {"fast": {"cost": 2, "latency": 1},
+                     "slow": {"cost": 1, "latency": 2}}
+        profile_b = {"slow": {"cost": 1, "latency": 2},
+                     "fast": {"cost": 2, "latency": 1}}
+        resource_a = resolve_selection(
+            fast_first, fast_first.nodes[0], fast_first.nodes[0].obligations[0],
+            run_id="run-or", resource_profiles=profile_a,
+        )["credential"]
+        resource_b = resolve_selection(
+            slow_first, slow_first.nodes[0], slow_first.nodes[0].obligations[0],
+            run_id="run-or", resource_profiles=profile_b,
+        )["credential"]
+        self.assertEqual(resource_a, resource_b)
+        self.assertEqual(resource_a["selected_node_id"], "slow")
+
+        # Storage binding is idempotent on replay and rejects a conflicting
+        # second active selection for the same candidate set.
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        store = Store(directory.name)
+        graph = NodeGraph("or-task", nodes, run_id="run-or").with_evidence(fast_ev)
+        graph = graph.with_evidence(slow_ev)
+        root = graph.nodes[0]
+        duty = root.obligations[0]
+        fast_credential = resolve_selection(
+            graph, root, duty, run_id="run-or",
+            decision={"decided_by": "L1", "selected_node_id": "fast",
+                      "basis": "L1 reviewed the global tradeoff."},
+        )["credential"]
+        slow_credential = resolve_selection(
+            graph, root, duty, run_id="run-or",
+            decision={"decided_by": "L1", "selected_node_id": "slow",
+                      "basis": "L1 reviewed the global tradeoff."},
+        )["credential"]
+        ref = store_selection(
+            store, run_id="run-or", graph=graph, node=root,
+            obligation=duty, credential=fast_credential,
+        )
+        self.assertEqual(ref, store_selection(
+            store, run_id="run-or", graph=graph, node=root,
+            obligation=duty, credential=fast_credential,
+        ))
+        with self.assertRaises(SelectionRejected):
+            store_selection(
+                store, run_id="run-or", graph=graph, node=root,
+                obligation=duty, credential=slow_credential,
+            )
+
+
+    def test_removed_candidate_verification_or_permission_changes_selection(self):
+        from data_factory.or_selection import resolve_selection, validate_selection_credential
+
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        store = Store(directory.name)
+        outputs = {name: store.artifact({"branch": name}) for name in ("fast", "slow")}
+        checks = {name: store.artifact({"check": name}) for name in ("fast", "slow")}
+        nodes = self._or_nodes()
+        graph = NodeGraph("or-task", nodes, run_id="run-or")
+        for name in ("fast", "slow"):
+            graph = graph.with_evidence(NodeEvidence(
+                "or-task", name, 1, (("value", outputs[name]),),
+                (("independent", checks[name]), ("check", checks[name])),
+            ))
+        root = graph.nodes[0]
+        duty = root.obligations[0]
+        profiles = {"fast": {"cost": 1, "latency": 1},
+                    "slow": {"cost": 2, "latency": 2}}
+        credential = resolve_selection(
+            graph, root, duty, run_id="run-or", resource_profiles=profiles,
+            read=store.read,
+        )["credential"]
+        self.assertEqual(credential["selected_node_id"], "fast")
+        validate_selection_credential(
+            graph, root, duty, credential, run_id="run-or", read=store.read,
+        )
+
+        # Removing one candidate's independent artifact drops it from the legal
+        # set; no cached first-choice dispatch survives the counterfactual.
+        (store.root / "artifacts" / f"{outputs['fast']}.json").unlink()
+        remaining = resolve_selection(
+            graph, root, duty, run_id="run-or", resource_profiles=profiles,
+            read=store.read,
+        )
+        self.assertEqual(remaining["status"], "SELECTED")
+        self.assertEqual(remaining["credential"]["selected_node_id"], "slow")
+        self.assertEqual(remaining["credential"]["policy"],
+                         "runtime.unique_legal_candidate")
+        with self.assertRaisesRegex(ValueError, "candidate set changed"):
+            validate_selection_credential(
+                graph, root, duty, credential, run_id="run-or", read=store.read,
+            )
+
+        # Narrowing the fast branch's authorized write scope is a graph/permission
+        # revision: its evidence is stale, the untouched branch remains verified,
+        # and the old two-candidate credential cannot be rebound.
+        graph2 = NodeGraph("or-task", nodes, run_id="run-or")
+        fast_out = store.artifact({"branch": "fast2"})
+        slow_out = store.artifact({"branch": "slow2"})
+        for name, ref in (("fast", fast_out), ("slow", slow_out)):
+            graph2 = graph2.with_evidence(NodeEvidence(
+                "or-task", name, 1, (("value", ref),),
+                (("independent", checks[name]), ("check", checks[name])),
+            ))
+        root2 = graph2.nodes[0]
+        duty2 = root2.obligations[0]
+        old_credential = resolve_selection(
+            graph2, root2, duty2, run_id="run-or", resource_profiles=profiles,
+            read=store.read,
+        )["credential"]
+        revised_nodes = list(graph2.nodes)
+        fast_node = next(node for node in revised_nodes if node.node_id == "fast")
+        revised_nodes[revised_nodes.index(fast_node)] = replace(
+            fast_node, scope=Scope(("source",), ()),
+        )
+        revised = NodeGraph("or-task", revised_nodes, run_id="run-or")
+        revised = revised.with_evidence(NodeEvidence(
+            "or-task", "slow", 1, (("value", slow_out),),
+            (("independent", checks["slow"]), ("check", checks["slow"])),
+        ))
+        self.assertIsNone(revised.evidence_for("fast"))
+        self.assertIsNotNone(revised.evidence_for("slow"))
+        revised_root = revised.nodes[0]
+        revised_duty = revised_root.obligations[0]
+        after_permission = resolve_selection(
+            revised, revised_root, revised_duty, run_id="run-or", read=store.read,
+        )
+        self.assertEqual(after_permission["credential"]["selected_node_id"], "slow")
+        with self.assertRaises(ValueError):
+            validate_selection_credential(
+                revised, revised_root, revised_duty, old_credential,
+                run_id="run-or", read=store.read,
+            )
+
+    def test_direct_composition_and_root_verification_share_or_gate(self):
+        from data_factory.or_selection import (
+            resolve_selection, validate_selection_credential,
+        )
+
+        nodes = self._or_nodes(root_dependency="slow")
+        original = NodeGraph("or-task", nodes, run_id="run-or")
+        fast_ev = self._or_evidence("fast", outputs=("value",))
+        slow_ev = self._or_evidence("slow", outputs=("value",))
+        graph = original.with_evidence(fast_ev).with_evidence(slow_ev)
+        root = graph.nodes[0]
+        duty = root.obligations[0]
+        credential = resolve_selection(
+            graph, root, duty, run_id="run-or",
+            decision={"decided_by": "L2", "selected_node_id": "fast",
+                      "basis": "L2 reviewed both local alternatives."},
+        )["credential"]
+        root_ev = self._or_evidence(
+            "root", outputs=("value",), checks=("compose",),
+            choices=(("alternative", "fast"),),
+        )
+        graph = graph.with_evidence(root_ev)
+
+        # The selected OR branch and the unselected branch's real dependency
+        # edge both remain in the actual contribution closure.
+        contributors = graph.composition_contributors(
+            "root", selections={"root": {"alternative": "fast"}},
+            selection_credentials={("root", "alternative"): credential},
+        )
+        self.assertEqual(contributors, ["fast", "slow"])
+        with self.assertRaisesRegex(ValueError, "differs from its credential"):
+            graph.composition_contributors(
+                "root", selections={"root": {"alternative": "slow"}},
+                selection_credentials={("root", "alternative"): credential},
+            )
+
+        read = lambda ref: {"fixture_ref": ref}
+        with self.assertRaisesRegex(ValueError, "selection credential is missing"):
+            verify_root(graph, original, root_ev, read=read)
+        with self.assertRaises(ValueError):
+            verify_root(graph, original, root_ev, read=read,
+                        selections={("root", "alternative"): {
+                            **credential, "basis": {"decision_basis": "tampered"}}})
+        basis = verify_root(graph, original, root_ev, read=read,
+                            selections={("root", "alternative"): credential})
+        self.assertEqual(basis["status"], "VERIFIED")
+        self.assertEqual(basis["root_obligations"][0]["selected_child"], "fast")
+        self.assertEqual(basis["root_obligations"][0]["contributing_nodes"], ["fast"])
+        self.assertEqual(set(basis["closure"]), {"root", "fast", "slow"})
+
+        # Same text under a different original obligation ID cannot pass root P-01.
+        changed = replace(root, obligations=(
+            replace(duty, obligation_id="renamed-duty"),
+        ))
+        original_renamed = NodeGraph(
+            "or-task", (changed, nodes[1], nodes[2]), run_id="run-or",
+        )
+        renamed = verify_root(
+            graph, original_renamed, root_ev, read=read,
+            selections={("root", "alternative"): credential},
+        )
+        self.assertEqual(renamed["status"], "FAIL")
+        self.assertEqual(renamed["root_obligations"][0]["status"], "FAIL")
+
+        # Missing current graph revision and missing independent child evidence
+        # both fail closed; a valid current credential control still passes.
+        with self.assertRaisesRegex(ValueError, "current graph"):
+            verify_root(graph, original, replace(root_ev, revision=2), read=read,
+                        selections={("root", "alternative"): credential})
+        unclosed = original
+        with self.assertRaises(ValueError):
+            verify_root(unclosed, original, root_ev, read=read,
+                        selections={("root", "alternative"): credential})
+        validate_selection_credential(
+            graph, root, duty, credential, run_id="run-or", read=read,
+        )
 
 
 class NodeGraphStoreTests(unittest.TestCase):

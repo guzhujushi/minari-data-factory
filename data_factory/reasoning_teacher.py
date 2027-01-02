@@ -59,6 +59,8 @@ def replay(task, actions, store, max_calls=4):
 
 
 def main():
+    from .legacy_entries import ensure_not_production as _ensure_not_production
+    _ensure_not_production("reasoning_teacher", sys.argv[1:])
     if sys.argv[1:2] == ["d2"]:
         from .d2_pilot import main as run_d2
         return run_d2(sys.argv[2:])
@@ -68,3 +70,6 @@ def main():
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
+from .legacy_entries import legacy_boundary as _legacy_boundary
+BOUNDARY = _legacy_boundary("reasoning_teacher")

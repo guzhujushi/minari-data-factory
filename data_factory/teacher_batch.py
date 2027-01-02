@@ -205,6 +205,8 @@ def run_batch(store, vault, manifest, *, run_id, search, harness_limits, transcr
 
 
 def main(argv=None):
+    from .legacy_entries import ensure_not_production as _ensure_not_production
+    _ensure_not_production("teacher_batch", argv)
     parser = argparse.ArgumentParser(description='Offline fixture batch; no network client is created')
     for option in ('manifest', 'private-store', 'output-store', 'transcripts', 'limits'):
         parser.add_argument('--' + option, required=True, type=Path)
@@ -221,3 +223,6 @@ def main(argv=None):
 
 if __name__ == '__main__':
     raise SystemExit(main())
+
+from .legacy_entries import legacy_boundary as _legacy_boundary
+BOUNDARY = _legacy_boundary("teacher_batch")

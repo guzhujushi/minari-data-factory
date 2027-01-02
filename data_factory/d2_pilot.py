@@ -156,6 +156,8 @@ def verify_staged_d2(store, record, *, source_root=ROOT):
 
 
 def main(argv=None):
+    from .legacy_entries import ensure_not_production as _ensure_not_production
+    _ensure_not_production("d2_pilot", argv)
     parser = argparse.ArgumentParser(description="Stage or verify a local D2 run")
     parser.add_argument("--root", required=True)
     operation = parser.add_mutually_exclusive_group()
@@ -179,3 +181,6 @@ def main(argv=None):
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
+from .legacy_entries import legacy_boundary as _legacy_boundary
+BOUNDARY = _legacy_boundary("d2_pilot")

@@ -1866,12 +1866,15 @@ def run_real_repo_teacher(store, task_bundle: dict, *, producer, run_id: str,
                           assessor=None, runner_factory=None,
                           revision: str = "rev1", repo_root: Path = ROOT,
                           limits=None,
-                          source_evidence_authority: str = "offline-real-repo-teacher") -> dict:
+                          source_evidence_authority: str = "offline-real-repo-teacher",
+                          production: bool = False) -> dict:
     """Run offline teacher invocations for real-repo tasks and persist candidates.
 
     The producer is injected by the caller (offline fixture/mock in tests).
     This function never builds a live model client or touches the network.
     """
+    from .legacy_entries import ensure_not_production
+    ensure_not_production("real_repo_teacher", production=production)
     if not run_id or not isinstance(run_id, str):
         raise ValueError("run_id required")
     if task_bundle.get("schema_version") != TASK_BUNDLE_SCHEMA:
@@ -2285,6 +2288,8 @@ def _configuration_paths(config: dict, base_dir: Path | None = None) -> dict:
 
 
 def main(argv=None) -> int:
+    from .legacy_entries import ensure_not_production
+    ensure_not_production("real_repo_teacher", argv)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path,
                         default=Path("configs/real_repo_teacher_20261227.json"))
@@ -2337,3 +2342,6 @@ def make_candidate_verifier(store, task: dict, oracle: dict, role: str = "L3",
             runner=runner, repo_root=repo_root, limits=limits)
         return verification_verdict(record)
     return verifier
+
+from .legacy_entries import legacy_boundary as _legacy_boundary
+BOUNDARY = _legacy_boundary("real_repo_teacher")

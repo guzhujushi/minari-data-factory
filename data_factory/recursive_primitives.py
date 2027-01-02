@@ -10,6 +10,23 @@ from .supervisor_review import review_candidate
 from .teacher_suggestions import stage_suggestion
 
 BOUNDARY = {"training_eligible": False, "formal_export": False}
+PRIMITIVE_REVIEW_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "status": {"enum": ["PASS", "FAIL", "UNKNOWN"]},
+        "summary": {"type": "string", "pattern": r"\S"},
+        "findings": {"type": "array", "items": {"type": "string", "pattern": r"\S"}},
+        "requires_human_signoff": {"const": True},
+    },
+    "required": ["status", "summary", "requires_human_signoff"],
+    "additionalProperties": False,
+}
+PRIMITIVE_REVIEW_PROMPT = (
+    "You are the advisory Primitive review reviewer. Review only the supplied "
+    "candidate and public evidence. Return status PASS, FAIL or UNKNOWN with a "
+    "concise summary and findings. Your decision is advisory: it never grants "
+    "G4 admission, installation or visibility; requires_human_signoff is true."
+)
 
 
 def retrieve(store, projector, graph, node, work, grants):
@@ -89,6 +106,11 @@ def stage_nomination(runtime, task_id, node_id, invocation, raw):
     review_ref = queue_review(runtime.store, nomination_ref, outcome.get("candidate_id"))
     runtime._event(task_id, node_id, "PRIMITIVE_NOMINATION_STAGED",
                    invocation_id=invocation, nomination_ref=nomination_ref, review_ref=review_ref)
+    if getattr(runtime, "ai_review_enabled", False) and hasattr(runtime, "_call"):
+        ai_review_candidate(
+            runtime, review_ref, task_id=task_id, node_id=node_id, invocation=invocation,
+            packet={"nomination_ref": nomination_ref},
+        )
     return nomination_ref
 
 
@@ -116,7 +138,8 @@ def queue_review(store, origin_ref, candidate_id, *, packet=None, diagnose_fn=No
     return ref
 
 
-def promote_reviewed(store, review_ref, target, *, authority, evidence, reason):
+def promote_reviewed(store, review_ref, target, *, authority, evidence, reason,
+                     ai_review_ref=None):
     """Explicit operator handoff to the established candidate promotion gates."""
     review = store.get("review", review_ref)
     if not review or review.get("kind") != "recursive-primitive-review":
@@ -126,6 +149,18 @@ def promote_reviewed(store, review_ref, target, *, authority, evidence, reason):
     candidate_id = review["candidate_id"]
     if primitive_status(store, candidate_id) is None:
         raise ValueError("reviewed candidate is unavailable")
+    evidence = list(evidence)
+    if ai_review_ref is not None:
+        ai_review = store.get("review", ai_review_ref)
+        if (not ai_review or ai_review.get("kind") != "recursive-primitive-ai-review"
+                or ai_review.get("candidate_id") != candidate_id
+                or ai_review.get("review_ref") != review_ref):
+            raise ValueError("AI Review does not match the candidate review record")
+        history_refs = {ref for row in store.records("primitive_promotions")
+                        if row.get("candidate_id") == candidate_id
+                        for ref in row.get("evidence_refs", [])}
+        if ai_review_ref not in history_refs:
+            evidence.append(ai_review_ref)
     promoted = promote(store, candidate_id, target, authority=authority, evidence=evidence, reason=reason)
     if promoted["to_state"] == "Reusable":
         handoff = {
@@ -133,7 +168,8 @@ def promote_reviewed(store, review_ref, target, *, authority, evidence, reason):
             "candidate_sha256": promoted["candidate_sha256"], "promotion_id": promoted["promotion_id"],
             "review_ref": review_ref, "formal_admission": "AWAITING_EXTERNAL_APPROVAL",
             "installation": "NOT_RUN", "retrieval_visibility": "NOT_PUBLISHED",
-            "execution": "NOT_RUN", **BOUNDARY,
+            "execution": "NOT_RUN",
+            **({"ai_review_ref": ai_review_ref} if ai_review_ref else {}), **BOUNDARY,
         }
         handoff_ref = store.artifact(handoff)
         store.append("review", handoff_ref, handoff)
@@ -142,7 +178,7 @@ def promote_reviewed(store, review_ref, target, *, authority, evidence, reason):
 
 
 def implementation_feedback(runtime, graph, node, invocation, order, artifact_ref, checks,
-                            nomination_ref, *, verified_writes):
+                            nomination_ref, *, verified_writes, root_check=None):
     """Use the old verified-edit lane when an authorized adapter supplies an edit."""
     feedback = order.get("primitive_feedback")
     if feedback is None:
@@ -153,6 +189,23 @@ def implementation_feedback(runtime, graph, node, invocation, order, artifact_re
     data = feedback(artifact)
     if data is None:
         return
+    source_context = (runtime.fim_source_context(graph)
+                      if hasattr(runtime, "fim_source_context") else {})
+    if source_context:
+        source = dict(data.get("source") or {"path": data["edit"].get("path")})
+        inherited = list(source.get("source_refs") or [])
+        for item in source_context.get("sources", ()):
+            inherited.append({k: item[k] for k in (
+                "source_ref", "source_snapshot_ref", "license", "license_status",
+                "permissions", "contamination_status", "training_prohibited",
+                "source_admission_ref",
+            ) if k in item})
+        source["source_refs"] = inherited
+        source["source_inheritance_ref"] = source_context.get("source_inheritance_ref")
+        source["permission_ref"] = source_context.get("permission_ref")
+        source["license"] = source_context.get("license")
+        source["exclusion_matches"] = source_context.get("exclusion_matches", [])
+        data["source"] = source
     edit = data["edit"]
     if (edit["target"] != node.node_id or data["plan"]["target"] != node.node_id
             or edit["path"] not in node.scope.writes or edit["path"] not in verified_writes):
@@ -188,6 +241,25 @@ def implementation_feedback(runtime, graph, node, invocation, order, artifact_re
             }
     elif artifact["content"] != edit["replacement"]:
         raise ValueError("implementation feedback differs from the verified artifact")
+    hidden_oracle = {"status": "NOT_RUN", "reason": "hidden_oracle_not_configured"}
+    if edit["mode"] == "fim" and getattr(runtime, "fim_oracle", None) is not None:
+        observed = runtime.fim_oracle(
+            artifact_ref, base_snapshot_ref=base_ref, edit=edit, node_id=node.node_id,
+        )
+        if not isinstance(observed, dict) or observed.get("status") not in (
+            "PASS", "FAIL", "UNKNOWN",
+        ):
+            raise ValueError("hidden FIM oracle returned an invalid result")
+        evidence_ref = observed.get("evidence_ref")
+        if not isinstance(evidence_ref, str):
+            raise ValueError("hidden FIM oracle lacks evidence")
+        runtime.store.read(evidence_ref)
+        hidden_oracle = {
+            "status": observed["status"], "evidence_ref": evidence_ref,
+            "result_digest": digest(observed), "training_eligible": False,
+        }
+        if observed["status"] != "PASS":
+            raise ValueError("FIM hidden oracle did not pass")
     nomination = runtime.store.read(nomination_ref) if nomination_ref else None
     suggestion_outcomes = [] if nomination is None else [
         {"proposal_name": nomination["suggestion"]["name"], **nomination["outcome"]},
@@ -206,12 +278,60 @@ def implementation_feedback(runtime, graph, node, invocation, order, artifact_re
         "node_version": graph.node_version(node.node_id), "invocation_id": invocation,
         "artifact_ref": artifact_ref, "base_snapshot_ref": base_ref,
         "check_refs": [check["evidence_ref"] for check in checks.values()],
-        "nomination_ref": nomination_ref, "result": result, **BOUNDARY,
+        "nomination_ref": nomination_ref, "result": result,
+        "hidden_oracle": hidden_oracle, "root_check": root_check,
+        "source_inheritance_ref": source_context.get("source_inheritance_ref"),
+        "source_refs": source_context.get("sources", []),
+        "exclusion_matches": source_context.get("exclusion_matches", []),
+        **BOUNDARY,
     })
     review_refs = [queue_review(runtime.store, ref, candidate.get("candidate_id"))
                    for candidate in result["candidate_records"]]
     runtime._event(graph.task_id, node.node_id, "PRIMITIVE_IMPLEMENTATION_FEEDBACK",
                    invocation_id=invocation, feedback_ref=ref, review_refs=review_refs)
+
+
+def ai_review_candidate(runtime, review_ref, *, task_id, node_id, invocation, packet=None):
+    """Run one guarded advisory AI Review call and close its evidence link."""
+    review = runtime.store.get("review", review_ref)
+    if not review or review.get("kind") != "recursive-primitive-review":
+        raise ValueError("AI Review requires a persisted nomination review")
+    visible = {
+        "review_ref": review_ref, "candidate_id": review.get("candidate_id"),
+        "origin_ref": review["origin_ref"], "disposition": review.get("disposition"),
+        "advisory_review": review.get("review"), "packet": packet or {},
+    }
+    from jsonschema import Draft202012Validator
+    nomination = {}
+    try:
+        nomination = runtime.store.read(review["origin_ref"])
+    except (KeyError, OSError, TypeError, ValueError):
+        nomination = {}
+    work = {
+        "work_item_id": nomination.get("work_item_id") or "ai-review:" + digest(review_ref),
+        "node_version": nomination.get("node_version") or 1,
+        "graph_revision": nomination.get("graph_revision") or 1,
+    }
+    raw, _adapted, actual_invocation, _candidate, _tokens = runtime._call(
+        task_id, node_id, "AIReview", visible, work=work,
+        adapt=lambda response: response, purpose="primitive_review",
+    )
+    Draft202012Validator(PRIMITIVE_REVIEW_SCHEMA).validate(raw)
+    record = {
+        "kind": "recursive-primitive-ai-review", "review_ref": review_ref,
+        "candidate_id": review.get("candidate_id"), "origin_ref": review["origin_ref"],
+        "task_id": task_id, "node_id": node_id, "invocation_id": actual_invocation,
+        "decision": raw, "raw_response_ref": runtime.store.artifact(raw),
+        "advisory_only": True, "requires_human_signoff": True,
+        "formal_admission": "AWAITING_EXTERNAL_APPROVAL",
+        "installation": "NOT_RUN", "retrieval_visibility": "NOT_PUBLISHED",
+        "execution": "NOT_RUN", **BOUNDARY,
+    }
+    ref = runtime.store.artifact(record)
+    runtime.store.append("review", ref, record)
+    runtime._event(task_id, node_id, "PRIMITIVE_AI_REVIEW", invocation_id=actual_invocation,
+                   review_ref=review_ref, ai_review_ref=ref, status=raw["status"])
+    return ref
 
 
 def call_links(read, events, invoked, invocation, request, returned, decision):
@@ -287,6 +407,10 @@ def research_rows(read, events, calls, *, run_id, task_id, source_kind):
                 "routes": {**data["routes"], "R3": "L2_DECISION" if call and call["adapted_ref"] else "NOT_RUN",
                            "R4": "LOCAL_CHECK" if local else "NOT_RUN"},
                 "exposed_ids": sorted(exposed), "teacher_decision_ref": call["raw_ref"] if call else None,
+                "nomination_event_refs": (
+                    list(call["extensions"]["C5"]["nomination_event_refs"])
+                    if call and call.get("extensions", {}).get("C5") else []
+                ),
                 "teacher_call": call, "behavior_evidence_refs": checks,
                 "candidates": [
                     {**row, "exposed": row["id"] in exposed, "labels": {

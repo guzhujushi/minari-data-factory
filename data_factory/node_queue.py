@@ -396,8 +396,10 @@ class NodeQueue:
         self.sync(task_id)
         return graph
 
-    def record_evidence(self, task_id, evidence):
-        graph = self.graphs.record_evidence(task_id, evidence)
+    def record_evidence(self, task_id, evidence, *, atomicity_credential=None):
+        graph = self.graphs.record_evidence(
+            task_id, evidence, atomicity_credential=atomicity_credential,
+        )
         self.sync(task_id)
         return graph
 
@@ -517,7 +519,8 @@ class NodeQueue:
             )
             return self._work_dict_from_row(self._get_work_row(db, work_item_id))
 
-    def complete(self, work_item_id, *, result_ref=None, evidence=None):
+    def complete(self, work_item_id, *, result_ref=None, evidence=None,
+                 atomicity_credential=None):
         _identifier("work_item_id", work_item_id)
         if result_ref is not None:
             _identifier("result_ref", result_ref)
@@ -547,20 +550,9 @@ class NodeQueue:
                     raise ValueError("evidence belongs to a different work item")
                 if evidence.revision != graph.revision:
                     raise ValueError("evidence revision must match current graph revision")
-                graph.with_evidence(evidence)
-        if evidence is not None:
-            self.graphs.record_evidence(work["task_id"], evidence)
-        with closing(self.store.connect()) as db, db:
-            db.execute("BEGIN IMMEDIATE")
-            row = self._get_work_row(db, work_item_id)
-            if row is None:
-                raise ValueError("unknown work item")
-            current = self._work_dict_from_row(row)
-            if current["status"] != "CLAIMED":
-                raise ValueError("completion requires claimed work")
-            graph = self.graphs._load(db, work["task_id"])
-            if graph is None:
-                raise ValueError("graph unavailable")
+                self.graphs._record_evidence(
+                    db, graph, evidence, atomicity_credential=atomicity_credential,
+                )
             now = _utc_now()
             db.execute(
                 "UPDATE node_queue_work SET status='DONE', result_ref=?, updated_at=? "
@@ -680,57 +672,60 @@ class NodeQueue:
         _identifier("work_item_id", work_item_id)
         with closing(self.store.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            row = self._get_work_row(db, work_item_id)
-            if row is None:
-                raise ValueError("unknown work item")
-            work = self._work_dict_from_row(row)
-            node_row = self._get_node_row(db, work["task_id"], work["node_id"])
-            if node_row is None:
-                raise ValueError("unknown queue node")
-            node = self._node_dict_from_row(node_row)
-            if work["status"] == "FAILED_TERMINAL" or node["status"] == "FAILED_TERMINAL":
-                raise ValueError("terminal failure cannot be retried")
-            if work["status"] != "FAILED_RETRYABLE" or node["status"] != "FAILED_RETRYABLE":
-                raise ValueError("only retryable failure can be retried")
-            graph = self.graphs._load(db, work["task_id"])
-            if graph is None or work["node_id"] not in {n.node_id for n in graph.nodes}:
-                self._sync_db(db, work["task_id"])
-                raise ValueError("work item is stale")
-            if graph.node_version(work["node_id"]) != work["node_version"]:
-                self._sync_db(db, work["task_id"])
-                raise ValueError("work item is stale")
-            nodes = {n.node_id: n for n in graph.nodes}
-            base, reason, graph_status = _dispatch_state(graph, work["node_id"], nodes)
-            if base != "READY":
-                raise ValueError(f"node cannot be retried: {base} ({reason})")
-            if node["claim_count"] >= self.max_claims:
-                raise ValueError("claim budget exhausted")
-            active = db.execute(
-                "SELECT work_item_id FROM node_queue_work WHERE run_id=? "
-                "AND task_id=? AND node_id=? AND status='CLAIMED'",
-                (self.run_id, work["task_id"], work["node_id"]),
-            ).fetchone()
-            if active is not None:
-                raise ValueError("node is already claimed")
-            retry_reason = "STALE_REQUEUE" if graph_status == "STALE" else "RETRY_READY"
-            now = _utc_now()
-            db.execute(
-                "UPDATE node_queue_nodes SET status='READY', reason=?, graph_revision=?, "
-                "graph_status=?, active_work_item_id=NULL, error=NULL, updated_at=? "
-                "WHERE run_id=? AND task_id=? AND node_id=?",
-                (retry_reason, graph.revision, graph_status, now,
-                 self.run_id, work["task_id"], work["node_id"]),
-            )
-            self._log_event(
-                db, task_id=work["task_id"], node_id=work["node_id"],
-                graph_revision=graph.revision, node_version=work["node_version"],
-                event="RETRIED",
-                detail={"work_item_id": work_item_id, "attempt": work["attempt"],
-                        "reason": retry_reason}, now=now,
-            )
-            return self._node_dict_from_row(
-                self._get_node_row(db, work["task_id"], work["node_id"])
-            )
+            return self._retry_in_tx(db, work_item_id)
+
+    def _retry_in_tx(self, db, work_item_id):
+        row = self._get_work_row(db, work_item_id)
+        if row is None:
+            raise ValueError("unknown work item")
+        work = self._work_dict_from_row(row)
+        node_row = self._get_node_row(db, work["task_id"], work["node_id"])
+        if node_row is None:
+            raise ValueError("unknown queue node")
+        node = self._node_dict_from_row(node_row)
+        if work["status"] == "FAILED_TERMINAL" or node["status"] == "FAILED_TERMINAL":
+            raise ValueError("terminal failure cannot be retried")
+        if work["status"] != "FAILED_RETRYABLE" or node["status"] != "FAILED_RETRYABLE":
+            raise ValueError("only retryable failure can be retried")
+        graph = self.graphs._load(db, work["task_id"])
+        if graph is None or work["node_id"] not in {n.node_id for n in graph.nodes}:
+            self._sync_db(db, work["task_id"])
+            raise ValueError("work item is stale")
+        if graph.node_version(work["node_id"]) != work["node_version"]:
+            self._sync_db(db, work["task_id"])
+            raise ValueError("work item is stale")
+        nodes = {n.node_id: n for n in graph.nodes}
+        base, reason, graph_status = _dispatch_state(graph, work["node_id"], nodes)
+        if base != "READY":
+            raise ValueError(f"node cannot be retried: {base} ({reason})")
+        if node["claim_count"] >= self.max_claims:
+            raise ValueError("claim budget exhausted")
+        active = db.execute(
+            "SELECT work_item_id FROM node_queue_work WHERE run_id=? "
+            "AND task_id=? AND node_id=? AND status='CLAIMED'",
+            (self.run_id, work["task_id"], work["node_id"]),
+        ).fetchone()
+        if active is not None:
+            raise ValueError("node is already claimed")
+        retry_reason = "STALE_REQUEUE" if graph_status == "STALE" else "RETRY_READY"
+        now = _utc_now()
+        db.execute(
+            "UPDATE node_queue_nodes SET status='READY', reason=?, graph_revision=?, "
+            "graph_status=?, active_work_item_id=NULL, error=NULL, updated_at=? "
+            "WHERE run_id=? AND task_id=? AND node_id=?",
+            (retry_reason, graph.revision, graph_status, now,
+             self.run_id, work["task_id"], work["node_id"]),
+        )
+        self._log_event(
+            db, task_id=work["task_id"], node_id=work["node_id"],
+            graph_revision=graph.revision, node_version=work["node_version"],
+            event="RETRIED",
+            detail={"work_item_id": work_item_id, "attempt": work["attempt"],
+                    "reason": retry_reason}, now=now,
+        )
+        return self._node_dict_from_row(
+            self._get_node_row(db, work["task_id"], work["node_id"])
+        )
 
     def finalize_failure(self, work_item_id, *, error=None):
         _identifier("work_item_id", work_item_id)

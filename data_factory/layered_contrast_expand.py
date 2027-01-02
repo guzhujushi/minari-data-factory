@@ -2038,6 +2038,8 @@ def write_report(summary, path=None, *, date='2026-12-21'):
 
 
 def main(argv=None):
+    from .legacy_entries import ensure_not_production as _ensure_not_production
+    _ensure_not_production("layered_contrast_expand", argv)
     parser = argparse.ArgumentParser(
         description='Run expanded layered contrast with hidden business assertions and repair probes. '
                     'Demonstration uses UNIVERSITY_* (default qwen3.8-27b); DeepSeek is repair-only.'
@@ -2085,3 +2087,6 @@ def main(argv=None):
 
 if __name__ == '__main__':
     raise SystemExit(main())
+
+from .legacy_entries import legacy_boundary as _legacy_boundary
+BOUNDARY = _legacy_boundary("layered_contrast_expand")

@@ -77,8 +77,9 @@ def checked_pair(read, record, *, anchor_ref, source_kind):
         if (better["artifact_ref"] != worse["artifact_ref"]
                 or sides[0]["requirements_ref"] == sides[1]["requirements_ref"]
                 or sides[0]["source_ref"] != sides[1]["source_ref"]
-                or sides[0]["language"] != sides[1]["language"]):
-            raise ValueError("Alignment counterfactual must vary only reviewed requirements")
+                or sides[0]["language"] != sides[1]["language"]
+                or sides[0]["task_id"] != sides[1]["task_id"]):
+            raise ValueError("Alignment counterfactual must vary only reviewed requirements of one task")
     else:
         if better["origin_ref"] != worse["origin_ref"] or better["artifact_ref"] == worse["artifact_ref"]:
             raise ValueError("Quality counterfactual must vary only the implementation")
@@ -149,10 +150,21 @@ def record_root_review(runtime, task_id, *, review):
     anchor_ref = route["routing"]["requirement_record_ref"]
     candidate = root_candidate(runtime, task_id)
     candidate_ref = runtime.store.artifact(candidate)
+    def reviewed_output(ref):
+        payload = runtime.store.read(ref)
+        if isinstance(payload, dict) and isinstance(payload.get("artifact_ref"), str):
+            try:
+                artifact = runtime.store.read(payload["artifact_ref"])
+            except (KeyError, OSError, ValueError):
+                artifact = None
+            if isinstance(artifact, dict) and "content" in artifact:
+                return artifact
+        return payload
+
     result = review({
         "origin_ref": anchor_ref, "candidate_ref": candidate_ref,
         "requirements": runtime.store.read(route["initial_state"]["requirements_ref"]),
-        "outputs": {key: runtime.store.read(ref) for key, ref in candidate["outputs"].items()},
+        "outputs": {key: reviewed_output(ref) for key, ref in candidate["outputs"].items()},
     })
     record = {"view": "alignment", "scope": "root_requirements", "task_id": task_id,
               "candidate_ref": candidate_ref, "review_ref": runtime.store.artifact(result), **c6.BOUNDARY}

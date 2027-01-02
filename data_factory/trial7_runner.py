@@ -1214,6 +1214,8 @@ def run_trial7(store, vault, manifest, *, run_id, teacher,
 
 
 def main(argv=None):
+    from .legacy_entries import ensure_not_production as _ensure_not_production
+    _ensure_not_production("trial7_runner", argv)
     """Live entry for the approved trial-7 manifest (digest approval is mandatory)."""
     import argparse
     import os
@@ -1283,3 +1285,6 @@ def main(argv=None):
 
 if __name__ == '__main__':
     raise SystemExit(main())
+
+from .legacy_entries import legacy_boundary as _legacy_boundary
+BOUNDARY = _legacy_boundary("trial7_runner")

@@ -475,7 +475,7 @@ class L3CompositionTests(unittest.TestCase):
         order = l3.create_composition_order(
             task_id="task", invocation_id="comp-1", graph_revision=1,
             artifacts=self._artifacts_a_b(),
-            original_obligations=("Complete all",),
+            original_obligations=({"obligation_id": "all", "requirement": "Complete all"},),
             global_verification={"passed": True, "check_refs": (self.ref("global:check:1"),)},
         )
         self.assertEqual(order["kind"], "WIRING_COMPOSITION")
@@ -517,7 +517,7 @@ class L3CompositionTests(unittest.TestCase):
         same = l3.create_composition_order(
             task_id="task", invocation_id="comp-1", graph_revision=1,
             artifacts=self._artifacts_a_b(),
-            original_obligations=("Complete all",),
+            original_obligations=({"obligation_id": "all", "requirement": "Complete all"},),
             global_verification={"passed": True, "check_refs": (self.ref("global:check:1"),)},
         )
         self.assertEqual(same, order)
@@ -680,7 +680,7 @@ class L3CompositionTests(unittest.TestCase):
         unclosed = l3.create_composition_order(
             task_id="task", invocation_id="comp-unclosed",
             artifacts=self._artifacts_a_b(),
-            original_obligations=("Complete all",),
+            original_obligations=({"obligation_id": "all", "requirement": "Complete all"},),
             global_verification={"passed": True, "check_refs": (self.ref("global:check:1"),)},
         )
         self.assertFalse(unclosed["root_closed"])
@@ -700,7 +700,7 @@ class L3CompositionTests(unittest.TestCase):
         closed = l3.create_composition_order(
             task_id="task", invocation_id="comp-closed",
             artifacts=self._artifacts_a_b(),
-            original_obligations=("Complete all",),
+            original_obligations=({"obligation_id": "all", "requirement": "Complete all"},),
             global_verification={"passed": True, "check_refs": (self.ref("global:check:2"),)},
         )
         self.assertTrue(closed["root_closed"])
@@ -720,7 +720,7 @@ class L3CompositionTests(unittest.TestCase):
         no_global = l3.create_composition_order(
             task_id="task", invocation_id="comp-no-global",
             artifacts=self._artifacts_a_b(),
-            original_obligations=("Complete all",),
+            original_obligations=({"obligation_id": "all", "requirement": "Complete all"},),
         )
         self.assertTrue(no_global["root_closed"])
         self.assertEqual(no_global["status"], "UNKNOWN")
@@ -732,7 +732,7 @@ class L3CompositionTests(unittest.TestCase):
         global_fail = l3.create_composition_order(
             task_id="task", invocation_id="comp-global-fail",
             artifacts=self._artifacts_a_b(),
-            original_obligations=("Complete all",),
+            original_obligations=({"obligation_id": "all", "requirement": "Complete all"},),
             global_verification={
                 "passed": False, "check_refs": (self.ref("global:fail:1"),),
                 "responsible_node_id": "b",
@@ -752,7 +752,7 @@ class L3CompositionTests(unittest.TestCase):
         missing_original = l3.create_composition_order(
             task_id="task", invocation_id="comp-missing-original",
             artifacts=self._artifacts_a_b(),
-            original_obligations=("Missing requirement",),
+            original_obligations=({"obligation_id": "missing", "requirement": "Missing requirement"},),
             global_verification={"passed": True, "check_refs": (self.ref("global:check:3"),)},
         )
         self.assertEqual(missing_original["status"], "FAIL")
@@ -784,14 +784,12 @@ class L3CompositionTests(unittest.TestCase):
                 {"node_id": "fast", "port": "value",
                  "artifact_ref": self.ref("artifact:fast:value"),
                  "port_version": 1, "graph_revision": 1},
-                {"node_id": "slow", "port": "value",
-                 "artifact_ref": self.ref("artifact:slow:value"),
-                 "port_version": 1, "graph_revision": 1},
             ),
-            original_obligations=("Pick one verified alternative",),
+            original_obligations=({"obligation_id": "pick", "requirement": "Pick one verified alternative"},),
             global_verification={"passed": True, "check_refs": (self.ref("global:or:1"),)},
         )
         self.assertTrue(order["root_closed"])
+        self.assertEqual(order["contributions"]["unselected_or_excluded"], ["slow"])
         self.assertEqual(order["status"], "PASS")
         self.assertTrue(order["root_business_pass"])
         self.assertTrue(order["node_results"]["fast"]["business_pass"])
@@ -804,6 +802,98 @@ class L3CompositionTests(unittest.TestCase):
         self.assertEqual(slow_work["status"], "DONE")
         self.assertEqual(slow_work["local_verification"], "PASS")
         self.assertFalse(slow_work["business_pass"])
+
+
+    def test_direct_composition_consumes_or_credential_and_real_unselected_dependency(self):
+        from data_factory import or_selection
+        from data_factory.common.schema import canonical
+
+        root = Node(
+            "root", "OR composition root", Scope(("source",), ("region:fast", "region:slow")),
+            ("independent", "compose"), COMPOSITE, constraints=("read one source",),
+            inputs=(INCOMING,), outputs=(),
+            obligations=(Obligation(
+                "pick", "Choose one verified alternative", ("fast", "slow"), "OR",
+                ("compose",),
+            ),),
+            dependencies=(Dependency("slow", "value", "incoming"),),
+        )
+        fast = leaf("fast", "root")
+        slow = leaf("slow", "root")
+        queue, rounds, l3 = self._stack((root, fast, slow), task_id="or-comp")
+        fast_art = self.ref("p2-or:fast")
+        slow_art = self.ref("p2-or:slow")
+        fast_work = self._claim(l3, "fast", task_id="or-comp", invocation="p2-or-inv-fast")
+        slow_work = self._claim(l3, "slow", task_id="or-comp", invocation="p2-or-inv-slow")
+        self._pass(l3, fast_work, artifact=fast_art)
+        self._pass(l3, slow_work, artifact=slow_art)
+        queue.record_evidence("or-comp", NodeEvidence(
+            "or-comp", "fast", 1, (("value", fast_art),),
+            (("independent", self.ref("p2-or:check:fast")),),
+        ))
+        queue.record_evidence("or-comp", NodeEvidence(
+            "or-comp", "slow", 1, (("value", slow_art),),
+            (("independent", self.ref("p2-or:check:slow")),),
+        ))
+        queue.record_evidence("or-comp", NodeEvidence(
+            "or-comp", "root", 1, (),
+            (("independent", self.ref("p2-or:check:root")),
+             ("compose", self.ref("p2-or:check:compose"))),
+            (("pick", "fast"),),
+        ))
+        artifacts = (
+            {"node_id": "fast", "port": "value", "artifact_ref": fast_art,
+             "port_version": 1, "graph_revision": 1},
+            {"node_id": "slow", "port": "value", "artifact_ref": slow_art,
+             "port_version": 1, "graph_revision": 1},
+        )
+        original = {"obligation_id": "pick", "requirement": "Choose one verified alternative"}
+        global_check = {"passed": True, "check_refs": (self.ref("p2-or:global"),)}
+        with self.assertRaises(CompositionConflict) as rejected:
+            l3.create_composition_order(
+                task_id="or-comp", invocation_id="p2-or-missing-credential",
+                artifacts=artifacts, original_obligations=(original,),
+                global_verification=global_check,
+            )
+        self.assertEqual(rejected.exception.conflict_type, "selection_rejected")
+
+        graph = queue.graphs.load("or-comp")
+        root_node = next(node for node in graph.nodes if node.node_id == "root")
+        obligation = root_node.obligations[0]
+        result = or_selection.resolve_selection(
+            graph, root_node, obligation, run_id="run",
+            resource_profiles={
+                "fast": {"cost": 1, "latency": 2},
+                "slow": {"cost": 2, "latency": 1},
+            },
+            read=self.store.read,
+        )
+        credential = result["credential"]
+        credential_ref = or_selection.store_selection(
+            self.store, run_id="run", graph=graph, node=root_node,
+            obligation=obligation, credential=credential,
+        )
+        order = l3.create_composition_order(
+            task_id="or-comp", invocation_id="p2-or-with-credential",
+            artifacts=artifacts, original_obligations=(original,),
+            global_verification=global_check,
+        )
+        self.assertTrue(order["root_closed"])
+        self.assertTrue(order["root_business_pass"])
+        self.assertEqual(set(order["contributions"]["nodes"]), {"root", "fast", "slow"})
+        self.assertEqual(order["node_inputs"]["root"]["incoming"], slow_art)
+
+        credential_path = self.store.root / "artifacts" / (credential_ref + ".json")
+        credential_path.write_text(canonical({
+            **credential, "basis": {**credential["basis"], "rule": "tampered"},
+        }))
+        with self.assertRaises(CompositionConflict) as tampered:
+            l3.create_composition_order(
+                task_id="or-comp", invocation_id="p2-or-tampered-credential",
+                artifacts=artifacts, original_obligations=(original,),
+                global_verification=global_check,
+            )
+        self.assertEqual(tampered.exception.conflict_type, "selection_rejected")
 
     def test_sqlite_reopen_restores_l3_records_and_invocations_are_idempotent(self):
         role_queue = RoleQueue(self.store, run_id="run", max_claims=1)
@@ -862,7 +952,7 @@ class L3CompositionTests(unittest.TestCase):
         order = l3.create_composition_order(
             task_id="ready", invocation_id="comp-ready", graph_revision=1,
             artifacts=artifacts_ready,
-            original_obligations=("Complete all",),
+            original_obligations=({"obligation_id": "all", "requirement": "Complete all"},),
             global_verification={"passed": True, "check_refs": (self.ref("global:2"),)},
         )
 
@@ -949,7 +1039,7 @@ class L3CompositionTests(unittest.TestCase):
         replayed_order = reopened.create_composition_order(
             task_id="ready", invocation_id="comp-ready", graph_revision=1,
             artifacts=artifacts_ready,
-            original_obligations=("Complete all",),
+            original_obligations=({"obligation_id": "all", "requirement": "Complete all"},),
             global_verification={"passed": True, "check_refs": (self.ref("global:2"),)},
         )
         self.assertEqual(replayed_order, order)
@@ -1669,7 +1759,7 @@ class L3CompositionTests(unittest.TestCase):
         failed_order = l3.create_composition_order(
             task_id="task", invocation_id="comp-fail",
             artifacts=self._artifacts_a_b(),
-            original_obligations=("Complete all",),
+            original_obligations=({"obligation_id": "all", "requirement": "Complete all"},),
             global_verification={
                 "passed": False, "check_refs": (self.ref("global:fail"),),
                 "responsible_node_id": "b",
@@ -1882,7 +1972,7 @@ class L3CompositionTests(unittest.TestCase):
         order = l3.create_composition_order(
             task_id="task", invocation_id="comp-requirement",
             artifacts=artifacts,
-            original_obligations=("Missing requirement",),
+            original_obligations=({"obligation_id": "missing", "requirement": "Missing requirement"},),
             global_verification={"passed": True, "check_refs": (global_ref,)},
         )
         self.assertEqual(order["status"], "FAIL")
@@ -1890,17 +1980,17 @@ class L3CompositionTests(unittest.TestCase):
         self.assertEqual(flow["failure_class"], "requirement")
         self.assertEqual(flow["target_role"], "L1")
         self.assertNotIn(global_ref, flow["evidence_refs"])
-        self.assertIn("original-obligation:Missing requirement", flow["evidence_refs"])
+        self.assertIn("original-obligation:missing", flow["evidence_refs"])
         self.assertEqual(order["primary_failure"]["branch"], "original_obligation")
         self.assertEqual(len(order["failures"]), 1)
         self.assertEqual(
             order["failures"][0]["evidence_refs"],
-            ["original-obligation:Missing requirement"],
+            ["original-obligation:missing"],
         )
         both = l3.create_composition_order(
             task_id="task", invocation_id="comp-global-and-requirement",
             artifacts=artifacts,
-            original_obligations=("Missing requirement",),
+            original_obligations=({"obligation_id": "missing", "requirement": "Missing requirement"},),
             global_verification={
                 "passed": False, "check_refs": (self.ref("global:fail"),),
                 "responsible_node_id": "leaf",
@@ -1984,7 +2074,7 @@ class L3CompositionTests(unittest.TestCase):
         inputs = {
             "task_id": "task", "invocation_id": "comp-history",
             "artifacts": artifacts,
-            "original_obligations": ("Complete all",),
+            "original_obligations": ({"obligation_id": "all", "requirement": "Complete all"},),
             "global_verification": {"passed": True, "check_refs": (global_ref,)},
         }
         order = l3.create_composition_order(**inputs, graph_revision=1)

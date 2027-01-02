@@ -860,6 +860,8 @@ def run_role_supplement(store, manifest, teacher, *, run_id, approved_manifests,
 
 
 def main(argv=None):
+    from .legacy_entries import ensure_not_production as _ensure_not_production
+    _ensure_not_production("trial7_supplement", argv)
     parser = argparse.ArgumentParser(
         description='Task-specific trial-7 fix-supplement continuation')
     parser.add_argument('--mode', choices=('scoring', 'roles', 'audit', 'feedback-loop'), required=True)
@@ -1232,3 +1234,6 @@ def run_feedback_candidate_loop(store, manifest, teacher, *, run_id,
     store.append('raw', 'trial7-feedback-candidate-loop:' + digest([
         run_id, parent_candidate_id, invocation_id, digest(child_results)]), record)
     return record
+
+from .legacy_entries import legacy_boundary as _legacy_boundary
+BOUNDARY = _legacy_boundary("trial7_supplement")

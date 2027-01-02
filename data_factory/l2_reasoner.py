@@ -18,9 +18,10 @@ from behavior_proto.validator import validate as validate_behavior
 
 from .common.schema import canonical, digest
 from .common.storage import safe
-from .l0_recovery import L2_GAP_PREFIX, resolved_l2_gap
+from .l0_recovery import L2_GAP_PREFIX, l2_gap_requested_fact, resolved_l2_gap
 from .l3_composition import L3FlowbackRejected, read_l2_failure
-from .node_graph import NodeEvidence
+from . import or_selection
+from .node_graph import NodeEvidence, atomicity_credential_errors, validate_atomicity_assessment
 from .node_queue import _parent_obligations_ready
 from .node_rounds import NodeRounds
 
@@ -179,6 +180,79 @@ def _artifact_ref(kind, payload):
     return "l2:" + digest([kind, payload])
 
 
+def initial_fact_source_binding(source):
+    """Bind the exact authorized source entry used by a projected initial fact."""
+    return {
+        "source_ref": source.get("source_ref"),
+        "source_snapshot_ref": source.get("source_snapshot_ref"),
+        "resource": source.get("resource"),
+        "roles": sorted(source.get("roles", ())),
+        "license_ref": source.get("license_ref"),
+        "permission_ref": source.get("permission_ref"),
+        "source_admission_ref": source.get("source_admission_ref"),
+        "source_entry_digest": digest(source),
+    }
+
+
+def _source_entry_current(source, *, task_id, read):
+    """Recheck the current source/permission receipts without granting new rights."""
+    if not isinstance(source, dict):
+        return False
+    snapshot = source.get("source_snapshot_ref")
+    if not isinstance(snapshot, str) or not snapshot.strip():
+        return False
+    try:
+        read(snapshot)
+        license_decision = source.get("license_decision")
+        if license_decision is not None and license_decision != "allowed":
+            return False
+        contamination_status = source.get("contamination_status")
+        if contamination_status is not None and contamination_status != "clear":
+            return False
+        permission_status = source.get("permission_status")
+        if (permission_status is not None
+                and permission_status not in ("recorded", "allowed")):
+            return False
+        license_ref = source.get("license_evidence_ref")
+        if license_ref is not None:
+            license_evidence = read(license_ref)
+            if (not isinstance(license_evidence, dict)
+                    or license_evidence.get("kind") != "source_license_evidence"
+                    or license_evidence.get("content_ref") != snapshot
+                    or license_evidence.get("license") != source.get("license")
+                    or license_evidence.get("decision") != "allowed"):
+                return False
+        contamination_ref = source.get("contamination_evidence_ref")
+        if contamination_ref is not None:
+            contamination = read(contamination_ref)
+            if (not isinstance(contamination, dict)
+                    or contamination.get("kind") != "source_contamination_evidence"
+                    or contamination.get("content_ref") != snapshot
+                    or contamination.get("status") != "clean"
+                    or contamination.get("matches") != []):
+                return False
+        permission_ref = source.get("permission_receipt_ref")
+        if permission_ref is not None:
+            receipt = read(permission_ref)
+            if (not isinstance(receipt, dict)
+                    or receipt.get("kind") != "source_permission_receipt"
+                    or receipt.get("task_id") != task_id
+                    or receipt.get("content_ref") != snapshot
+                    or receipt.get("permission") != "teacher_context"
+                    or receipt.get("resource") != source.get("resource")
+                    or sorted(receipt.get("roles", ())) != sorted(source.get("roles", ()))):
+                return False
+        admission_ref = source.get("source_admission_ref")
+        if admission_ref is not None:
+            admission = read(admission_ref)
+            if (not isinstance(admission, dict)
+                    or admission.get("training_admission_reasons") != []):
+                return False
+    except (KeyError, OSError, TypeError, ValueError):
+        return False
+    return True
+
+
 def _validate_scope(scope, boundary):
     _fields(scope, ("reads", "writes"))
     for access in ("reads", "writes"):
@@ -232,7 +306,16 @@ def _validate_parts(parts, visible):
         if "constraints" in part:
             _refs(part["constraints"])
         if "inherits" in part:
-            _refs(part["inherits"])
+            inherited = part["inherits"]
+            if isinstance(inherited, dict):
+                for port, spec in inherited.items():
+                    _string(port)
+                    if not isinstance(spec, dict) or set(spec) != {"duty", "purpose"}:
+                        _reject("explicit inherited dependency requires duty and purpose")
+                    _string(spec["duty"])
+                    _string(spec["purpose"])
+            else:
+                _refs(inherited)
         if "inputs" in part:
             incoming = part["inputs"]
             if not isinstance(incoming, dict):
@@ -364,11 +447,16 @@ class L2Reasoner:
 
     def __init__(self, rounds: NodeRounds, *, checker, primitive_allowlist=None,
                  recursive=False, gap_claim_verifier=None,
-                 hidden_match_min_length=8):
+                 hidden_match_min_length=8, scoped_composition=False,
+                 or_selection_decision=None, or_resource_profiles=None):
         if not callable(checker):
             raise ValueError("an independent local checker is required")
         if gap_claim_verifier is not None and not callable(gap_claim_verifier):
             raise ValueError("gap_claim_verifier must be callable")
+        for name, hook in (("or_selection_decision", or_selection_decision),
+                           ("or_resource_profiles", or_resource_profiles)):
+            if hook is not None and not callable(hook):
+                raise ValueError(name + " must be callable")
         if (type(hidden_match_min_length) is not int
                 or hidden_match_min_length < 1):
             raise ValueError("hidden_match_min_length must be a positive integer")
@@ -377,6 +465,11 @@ class L2Reasoner:
         self.run_id = rounds.run_id
         self.checker = checker
         self.recursive = recursive
+        # Retained for callers that inspect the old flag; both paths now use
+        # the same OR selection gate and never default to the first child.
+        self.scoped_composition = scoped_composition
+        self.or_selection_decision = or_selection_decision
+        self.or_resource_profiles = or_resource_profiles
         self.gap_claim_verifier = gap_claim_verifier
         self.hidden_match_min_length = hidden_match_min_length
         self.primitive_allowlist = {
@@ -493,8 +586,8 @@ class L2Reasoner:
                 return True
         return False
 
-    def _l1_continuation_feedback(self, graph, node, ref):
-        """Resolve the actual bound L1 revision evidence instead of synthesizing text."""
+    def _l1_continuation_feedback(self, db, graph, node, prev, ref):
+        """Read structural provenance at its original revision, never as closure evidence."""
         try:
             artifact = self.store.read(ref)
         except (ValueError, OSError) as error:
@@ -503,14 +596,25 @@ class L2Reasoner:
                 or artifact.get("schema_version") != "minari.l1/1"):
             _reject("L1 feedback does not reference a current L1 validator artifact")
         binding = artifact.get("binding")
-        if not isinstance(binding, dict) or any(binding.get(key) != expected for key, expected in (
-            ("run_id", self.run_id), ("task_id", graph.task_id),
-            ("node_id", node.node_id), ("graph_revision", graph.revision),
-            ("node_version", graph.node_version(node.node_id)),
-        )):
+        origin = self.rounds.graphs._load(db, graph.task_id, prev["graph_revision"])
+        if origin is None:
+            _reject("L1 feedback validator graph snapshot is unavailable")
+        original = next((item for item in origin.nodes if item.node_id == node.node_id), None)
+        if original != node:
+            _reject("L1 feedback no longer describes the current node contract")
+        expected = {
+            "run_id": self.run_id, "task_id": graph.task_id, "node_id": node.node_id,
+            "graph_revision": origin.revision, "node_version": origin.node_version(node.node_id),
+            "work_item_id": prev["work_item_id"], "invocation_id": prev["invocation_id"],
+            "candidate_id": prev["candidate_id"],
+        }
+        if not isinstance(binding, dict) or any(binding.get(key) != value for key, value in expected.items()):
             _reject("L1 feedback validator binding is stale")
         payload = artifact.get("payload")
-        if not isinstance(payload, dict) or payload.get("result") != "ACCEPTED":
+        if (not isinstance(payload, dict) or payload.get("result") != "ACCEPTED"
+                or payload.get("output_revision") != origin.revision
+                or payload.get("output_ref") not in prev["output_refs"]
+                or payload.get("proposal_ref") not in prev["input_refs"]):
             _reject("L1 feedback validator did not accept the revision")
         for key in ("proposal_ref", "output_ref"):
             candidate = payload.get(key)
@@ -544,7 +648,7 @@ class L2Reasoner:
         if self.recursive and prev["role"] == "L1":
             if kind != "feedback" or not graph.children_of(node.node_id):
                 _reject("L1 continuation requires completed local child work")
-            return self._l1_continuation_feedback(graph, node, ref)
+            return self._l1_continuation_feedback(db, graph, node, prev, ref)
         feedback = self._read(db, ref, "validator")
         if feedback["output_ref"] not in prev["output_refs"]:
             _reject("feedback is not bound to the preceding round output")
@@ -626,7 +730,91 @@ class L2Reasoner:
                 return row[0]
         _reject("CLAIM_REQUIRED: L2 gap requires a current CLAIMED queue work item")
 
-    def _projection(self, db, task_id, node_id, primitive_refs, change_kind, feedback_ref):
+    @staticmethod
+    def _selection_hook(hook, request):
+        return hook(request) if callable(hook) else hook
+
+    @staticmethod
+    def _selection_value(selections, node_id, obligation_id):
+        value = (selections or {}).get(node_id, {}).get(obligation_id)
+        if isinstance(value, dict) and value.get("schema") == or_selection.SELECTION_SCHEMA:
+            return value.get("selected_node_id")
+        return value
+
+    def _prepare_or_selections(self, graph, node):
+        """Resolve and persist currently legal OR selections before a write tx."""
+        if graph.evidence_for(node.node_id) is not None:
+            return {}
+        or_duties = [item for item in node.obligations
+                     if item.mode == "OR" and item.children]
+        if not or_duties:
+            return {}
+        with closing(self.store.connect()) as db:
+            try:
+                existing = or_selection.node_selections(
+                    db, self.store, run_id=self.run_id, graph=graph, node_id=node.node_id,
+                )
+            except or_selection.SelectionRejected:
+                raise
+            except (ValueError, OSError):
+                existing = {}
+        current = existing.get(node.node_id, {})
+        selections = {node.node_id: {}}
+        for obligation in or_duties:
+            candidates = or_selection.legal_candidates(
+                graph, obligation, read=self.store.read,
+            )
+            if not candidates:
+                continue
+            if obligation.obligation_id in current:
+                selections[node.node_id][obligation.obligation_id] = (
+                    current[obligation.obligation_id])
+                continue
+            request = or_selection.selection_request(
+                graph, node, obligation, run_id=self.run_id, read=self.store.read,
+            )
+            decision = None
+            profiles = None
+            if len(candidates) > 1:
+                try:
+                    decision = self._selection_hook(self.or_selection_decision, request)
+                    profiles = self._selection_hook(self.or_resource_profiles, request)
+                except or_selection.SelectionRejected:
+                    raise
+                except (OSError, ValueError, TypeError) as error:
+                    raise or_selection.SelectionRejected(
+                        "or selection hook evidence is invalid"
+                    ) from error
+            outcome = or_selection.resolve_selection(
+                graph, node, obligation, run_id=self.run_id,
+                decision=decision, resource_profiles=profiles,
+                read=self.store.read,
+            )
+            if outcome["status"] == "NO_CANDIDATE":
+                continue
+            if outcome["status"] != "SELECTED":
+                raise or_selection.SelectionUncovered(
+                    outcome.get("reason") or "OR selection strategy uncovered"
+                )
+            credential = outcome["credential"]
+            or_selection.store_selection(
+                self.store, run_id=self.run_id, graph=graph, node=node,
+                obligation=obligation, credential=credential,
+            )
+            selections[node.node_id][obligation.obligation_id] = credential["selected_node_id"]
+        return selections if selections[node.node_id] else {}
+
+    def _prepare_context_or_selections(self, task_id, node_id):
+        """Best-effort context lookup for pre-transaction OR resolution."""
+        try:
+            with closing(self.store.connect()) as db:
+                graph, node, _, _ = self._context(db, task_id, node_id)
+        except L2Rejected:
+            return
+        self._prepare_or_selections(graph, node)
+
+    def _projection(self, db, task_id, node_id, primitive_refs, change_kind, feedback_ref,
+                    initial_facts=None):
         graph, node, nodes, dependencies = self._context(db, task_id, node_id)
         version = graph.node_version(node_id)
         self._validate_primitives(task_id, node_id, version, primitive_refs)
@@ -653,7 +841,8 @@ class L2Reasoner:
                      "outputs": _port_map(node.outputs), "checks": checks,
                      "obligations": [
                          {"id": item.obligation_id, "requirement": item.requirement,
-                          "checks": item.checks} for item in node.obligations
+                          "checks": item.checks, "mode": item.mode}
+                         for item in node.obligations
                      ]},
             "ancestor_obligations": obligations,
             "boundary": {**asdict(node.scope), "constraints": node.constraints},
@@ -662,12 +851,27 @@ class L2Reasoner:
             "feedback": feedback,
         })
         if self.recursive:
-            visible["local_results"] = {
-                obligation.obligation_id: [dict(graph.evidence_for(child).outputs)
-                                           for child in obligation.children
-                                           if graph.evidence_for(child) is not None]
-                for obligation in node.obligations if obligation.children
-            }
+            try:
+                selections = or_selection.node_selections(
+                    db, self.store, run_id=self.run_id, graph=graph, node_id=node_id,
+                )
+            except or_selection.SelectionRejected:
+                raise
+            except (ValueError, OSError) as error:
+                raise L2Rejected("stored OR selection credential is stale or mismatched") from error
+            visible["local_results"] = self._local_results(graph, node, selections=selections)
+            if initial_facts is not None:
+                if not isinstance(initial_facts, dict) or not initial_facts:
+                    _reject("initial_facts must be a nonempty mapping")
+                allowed_entries = self._authorized_fact_entries(db, task_id, node)
+                checked_facts = {}
+                for key, item in sorted(initial_facts.items()):
+                    _string(key)
+                    checked_facts[key] = self._validate_initial_fact(
+                        graph, node, key, item, allowed_entries,
+                    )
+                if checked_facts:
+                    visible["initial_facts"] = checked_facts
         released = set(dependencies.values())
         for results in visible.get("local_results", {}).values():
             released.update(ref for result in results for ref in result.values())
@@ -684,8 +888,153 @@ class L2Reasoner:
             **({"feedback_ref": feedback_ref} if self.recursive else {}),
         }
 
+    def _authorized_fact_entries(self, db, task_id, node):
+        """Return currently authorized L2 source entries under the durable route."""
+        has_route = db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='recursive_tasks'"
+        ).fetchone()
+        if has_route is None:
+            _reject("initial fact authorization is unavailable")
+        row = db.execute(
+            "SELECT route_ref FROM recursive_tasks WHERE run_id=? AND task_id=?",
+            (self.run_id, task_id),
+        ).fetchone()
+        if row is None or not row[0]:
+            _reject("initial fact authorization is unavailable")
+        try:
+            route = self.store.read(row[0])
+            inheritance = self.store.read(route["source_inheritance_ref"])
+            sources = inheritance["sources"][1:]
+        except (KeyError, OSError, TypeError, ValueError):
+            _reject("initial fact authorization is unavailable")
+        if not isinstance(sources, list):
+            _reject("initial fact authorization is unavailable")
+        allowed = {}
+        for source in sources:
+            if (not isinstance(source, dict)
+                    or "L2" not in source.get("roles", ())
+                    or source.get("resource") not in node.scope.reads):
+                continue
+            snapshot = source.get("source_snapshot_ref")
+            if (not isinstance(snapshot, str) or not snapshot.strip()
+                    or not _source_entry_current(
+                        source, task_id=task_id, read=self.store.read,
+                    )):
+                continue
+            allowed[snapshot] = source
+        return allowed
+
+    def _authorized_fact_sources(self, db, task_id, node):
+        """Return snapshots this node's L2 role may read under the durable route."""
+        return set(self._authorized_fact_entries(db, task_id, node))
+
+    def _validate_initial_fact(self, graph, node, key, item, allowed_entries):
+        if not isinstance(item, dict) or set(item) != {
+            "fact_value", "source_refs", "binding_ref"
+        }:
+            _reject("initial fact has an invalid shape")
+        refs = _refs(item["source_refs"])
+        if not refs:
+            _reject("initial fact requires source references")
+        binding_ref = _string(item["binding_ref"])
+        try:
+            binding = self.store.read(binding_ref)
+        except (OSError, ValueError):
+            _reject("initial fact version binding is unavailable")
+        expected = {
+            "task_id": graph.task_id, "node_id": node.node_id,
+            "graph_revision": graph.revision,
+            "node_version": graph.node_version(node.node_id), "fact_key": key,
+            "fact_value_digest": digest(item["fact_value"]),
+            "source_refs": list(refs),
+        }
+        if not isinstance(binding, dict) or any(
+            binding.get(field) != value for field, value in expected.items()
+        ):
+            _reject("initial fact version binding is stale or mismatched")
+        if any(ref not in allowed_entries for ref in refs):
+            _reject("initial fact source is not authorized for this node")
+        if "source_bindings" in binding:
+            expected_bindings = sorted(
+                (initial_fact_source_binding(allowed_entries[ref]) for ref in refs),
+                key=lambda entry: (entry["source_ref"], entry["source_snapshot_ref"]),
+            )
+            if canonical(binding["source_bindings"]) != canonical(expected_bindings):
+                _reject("initial fact version binding is stale or mismatched")
+        observed_values = set()
+        observed_refs = set()
+        for ref in sorted(allowed_entries):
+            try:
+                content = self.store.read(ref)
+            except (OSError, ValueError):
+                continue
+            facts = content.get("facts") if isinstance(content, dict) else None
+            if not isinstance(facts, dict) or key not in facts:
+                continue
+            observed_values.add(canonical(facts[key]))
+            observed_refs.add(ref)
+        value_digest = canonical(item["fact_value"])
+        if not observed_values:
+            _reject("initial fact is absent from authorized sources")
+        if observed_values != {value_digest}:
+            _reject("initial fact conflicts with authorized sources")
+        if not set(refs) <= observed_refs:
+            _reject("initial fact source does not provide the projected value")
+        return item
+
+    def _current_initial_facts(self, db, graph, node, visible):
+        """Revalidate projection facts against current sources and permissions."""
+        initial = visible.get("initial_facts")
+        if not isinstance(initial, dict):
+            return {}, {}
+        try:
+            allowed_entries = self._authorized_fact_entries(db, graph.task_id, node)
+        except L2Rejected as error:
+            return {}, {key: str(error) for key in initial}
+        current, invalid = {}, {}
+        for key, item in sorted(initial.items()):
+            try:
+                current[key] = self._validate_initial_fact(
+                    graph, node, key, item, allowed_entries,
+                )
+            except L2Rejected as error:
+                invalid[key] = str(error)
+        return current, invalid
+
+    def _local_results(self, graph, node, selections=None):
+        results = {}
+        for duty in node.obligations:
+            if not duty.children:
+                continue
+            if duty.mode == "OR":
+                selected = self._selection_value(
+                    selections, node.node_id, duty.obligation_id,
+                )
+                if selected is not None:
+                    children = graph.contributing_children(
+                        node.node_id, duty, selections,
+                    )
+                else:
+                    candidates = or_selection.legal_candidates(
+                        graph, duty, read=self.store.read,
+                    )
+                    if not candidates:
+                        children = ()
+                    elif len(candidates) == 1:
+                        children = (candidates[0]["node_id"],)
+                    else:
+                        raise or_selection.SelectionUncovered(
+                            "OR selection strategy uncovered: multiple verified "
+                            "alternatives require a current selection credential"
+                        )
+            else:
+                children = duty.children
+            results[duty.obligation_id] = [dict(graph.evidence_for(child).outputs)
+                                          for child in children if graph.evidence_for(child) is not None]
+        return results
+
     def project(self, task_id, node_id, *, primitive_refs=(), change_kind=None,
-                feedback_ref=None, **extra_fields):
+                feedback_ref=None, initial_facts=None, **extra_fields):
         """Persist and return the exact teacher-visible input plus its replay reference."""
         try:
             task_id, node_id = _json([_string(task_id), _string(node_id)])
@@ -693,6 +1042,7 @@ class L2Reasoner:
             self._ingress_rejection(entrypoint="L2.project", stage="envelope",
                                     reason_code="invalid_identity", error=error)
             raise
+        self._prepare_context_or_selections(task_id, node_id)
         with closing(self.store.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             try:
@@ -702,6 +1052,7 @@ class L2Reasoner:
                     db, task_id, node_id, _refs(primitive_refs),
                     None if change_kind is None else _string(change_kind),
                     None if feedback_ref is None else _string(feedback_ref),
+                    initial_facts=initial_facts,
                 )
                 ref = self._put(db, "projection", {"input": visible, **cause})
             except L2Rejected as error:
@@ -778,6 +1129,33 @@ class L2Reasoner:
                 except (ValueError, OSError) as error:
                     raise L2Rejected("independent check evidence is unavailable") from error
 
+    def _atomicity_credential(self, graph, node, ref):
+        if ref is None:
+            return None
+        try:
+            credential = self.store.read(_string(ref))
+        except (OSError, ValueError):
+            _reject("atomicity credential is unavailable")
+        require_assessment = not node.atomicity.is_atomic
+        errors = atomicity_credential_errors(
+            credential, run_id=self.run_id, task_id=graph.task_id, node=node,
+            node_version=graph.node_version(node.node_id), graph_revision=graph.revision,
+            require_assessment=require_assessment,
+        )
+        if errors:
+            _reject("atomicity credential is stale or mismatched")
+        if require_assessment:
+            try:
+                validate_atomicity_assessment(
+                    self.store.read, credential, run_id=self.run_id,
+                    task_id=graph.task_id, node_id=node.node_id,
+                    node_version=graph.node_version(node.node_id),
+                    graph_revision=graph.revision,
+                )
+            except ValueError:
+                _reject("atomicity credential is stale or mismatched")
+        return credential
+
     def _admit(self, db, task_id, node_id, args, fingerprint):
         key = (self.run_id, args["invocation_id"])
         existing = db.execute(
@@ -798,6 +1176,19 @@ class L2Reasoner:
         if (target["task_id"], target["node_id"]) != (task_id, node_id):
             _reject("projection belongs to a different task or node")
         graph, node, _, dependencies = self._context(db, task_id, node_id)
+        atomicity_credential = self._atomicity_credential(
+            graph, node, args.get("atomicity_credential_ref"),
+        )
+        selection_error = None
+        try:
+            selections = or_selection.node_selections(
+                db, self.store, run_id=self.run_id, graph=graph, node_id=node_id,
+            )
+        except or_selection.SelectionRejected:
+            raise
+        except (ValueError, OSError) as error:
+            selections = {}
+            selection_error = error
         prev = self.rounds._last_round(db, task_id, node_id)
         if (target["revision"] != graph.revision
                 or target["node_version"] != graph.node_version(node_id)
@@ -814,16 +1205,54 @@ class L2Reasoner:
             _reject("stale L2 feedback projection")
         output = args["output"]
         if self.recursive:
-            for duty in node.obligations:
-                current = [dict(graph.evidence_for(child).outputs) for child in duty.children
-                           if graph.evidence_for(child) is not None]
-                if duty.children and current != visible["local_results"][duty.obligation_id]:
-                    _reject("stale local child results")
+            try:
+                current_local = self._local_results(
+                    graph, node, selections=selections,
+                )
+            except or_selection.SelectionUncovered as error:
+                raise L2Rejected("stale local child results") from error
+            if current_local != visible["local_results"]:
+                _reject("stale local child results")
+            if selection_error is not None:
+                raise or_selection.SelectionRejected(
+                    "stored OR selection credential is invalid"
+                ) from selection_error
         kind, hidden = self._validate_local_output(graph, node, visible, output)
         if (kind is OutputKind.CHILD_PROPOSAL and graph.children_of(node_id)
                 and "contract_change" not in output["payload"]):
             _reject("ordinary proposal cannot revise an already decomposed node")
-        queue_work_id = self._claimed_gap_work(db, graph, node_id) if kind is OutputKind.GAP else None
+        current_initial, invalid_initial = (
+            self._current_initial_facts(db, graph, node, visible)
+            if self.recursive else ({}, {})
+        )
+        gap_not_needed = None
+        if kind is OutputKind.GAP:
+            fact_key = l2_gap_requested_fact(output["payload"])
+            projected = (visible.get("initial_facts")
+                         if isinstance(visible.get("initial_facts"), dict) else {})
+            item = current_initial.get(fact_key) if fact_key in projected else None
+            if item is not None:
+                gap_not_needed = {
+                    "status": "GAP_NOT_NEEDED",
+                    "reason": "same-key unique current authorized fact is already projected",
+                    "fact_key": fact_key,
+                    "fact_value_digest": digest(item["fact_value"]),
+                    "source_refs": list(item["source_refs"]),
+                    "binding_ref": item["binding_ref"],
+                    "projection_ref": projection_ref,
+                    "graph_revision": graph.revision,
+                    "node_version": target["node_version"],
+                    **_BOUNDARY,
+                    "formal_export": False,
+                }
+            elif set(invalid_initial) - {fact_key}:
+                _reject("initial fact is stale or no longer authorized")
+        elif invalid_initial:
+            _reject("initial fact is stale or no longer authorized")
+        queue_work_id = (
+            self._claimed_gap_work(db, graph, node_id)
+            if kind is OutputKind.GAP and gap_not_needed is None else None
+        )
         if kind is OutputKind.TYPED_HOLE and not self.recursive:
             _reject("typed holes require a recursive runtime")
         output_ref = _artifact_ref("output", output)
@@ -844,9 +1273,12 @@ class L2Reasoner:
         validator_ref = _artifact_ref("validator", validation)
         verdicts = {item["verdict"] for item in checks.values()}
         business_status = "FAIL" if "FAIL" in verdicts else "UNKNOWN"
-        close = args["close"]
+        # Recursive closure requests with independent counterevidence are
+        # completed reasoning rounds, with no published closure.
+        close = args["close"] and not (self.recursive and business_status == "FAIL")
         if close:
-            if not (node.atomicity.is_atomic or bool(graph.children_of(node_id))):
+            if not (node.atomicity.is_atomic or bool(graph.children_of(node_id))
+                    or atomicity_credential is not None):
                 _reject("CLOSE_NOT_ADMISSIBLE: closure requires an atomic node and a local result")
             if kind not in (OutputKind.BINDING, OutputKind.INTERMEDIATE_BEHAVIOR):
                 _reject("CLOSE_NOT_ADMISSIBLE: closure requires a local result")
@@ -860,11 +1292,11 @@ class L2Reasoner:
                 task_id, node_id, graph.revision,
                 tuple((port.name, output_ref) for port in node.outputs),
                 tuple((check, item["evidence_ref"]) for check, item in checks.items()),
-                choices=self.closure_choices(graph, node) if self.recursive else (),
+                choices=self._closure_choices(graph, node, selections),
             )
             try:
                 # Validate against the RD-01 closure rules without publishing graph evidence.
-                graph.with_evidence(evidence)
+                graph.with_evidence(evidence, atomicity_credential=atomicity_credential)
             except ValueError:
                 _reject("CLOSE_NOT_ADMISSIBLE: closure evidence does not satisfy the node's independent checks")
             business_status = "PASS"
@@ -889,7 +1321,19 @@ class L2Reasoner:
         self._put(db, "validator", validation)
         request = None
         proposal = None
-        if kind is OutputKind.GAP:
+        if gap_not_needed is not None:
+            gap_not_needed = {
+                **gap_not_needed,
+                "round_work_item_id": round_item["work_item_id"],
+                "invocation_id": args["invocation_id"],
+            }
+            self._event(
+                db, task_id, node_id, "GAP_NOT_NEEDED",
+                "same-key current authorized fact already projected: "
+                + gap_not_needed["fact_key"],
+                ref=gap_not_needed["binding_ref"],
+            )
+        elif kind is OutputKind.GAP:
             round_work_id = round_item["work_item_id"]
             request = {
                 "request_id": L2_GAP_PREFIX + digest([self.run_id, round_work_id]),
@@ -909,7 +1353,9 @@ class L2Reasoner:
             }
         receipt = _json({
             "round": round_item, "work_status": "DONE", "business_status": business_status,
-            "node_closed": close, "request": request, "proposal": proposal, **_BOUNDARY,
+            "node_closed": close, "request": request, "proposal": proposal,
+            **({"gap_not_needed": gap_not_needed} if gap_not_needed is not None else {}),
+            **_BOUNDARY,
         })
         db.execute(
             "INSERT INTO l2_reason_submissions VALUES(?,?,?,?,?,?,?,?)",
@@ -918,14 +1364,98 @@ class L2Reasoner:
         )
         return receipt, None
 
-    @staticmethod
-    def closure_choices(graph, node):
-        return tuple((duty.obligation_id, next(child for child in duty.children
-                                              if graph.evidence_for(child) is not None))
-                     for duty in node.obligations if duty.mode == "OR")
+    def _closure_choices(self, graph, node, selections):
+        choices = []
+        for duty in node.obligations:
+            if duty.mode != "OR" or not duty.children:
+                continue
+            selected = self._selection_value(
+                selections, node.node_id, duty.obligation_id,
+            )
+            if selected is not None:
+                children = graph.contributing_children(
+                    node.node_id, duty, selections,
+                )
+                choices.append((duty.obligation_id, children[0]))
+                continue
+            candidates = or_selection.legal_candidates(
+                graph, duty, read=self.store.read,
+            )
+            if not candidates:
+                # Zero legal alternatives leave this OR obligation unclosed;
+                # NodeGraph.with_evidence will reject the incomplete choice set.
+                continue
+            if len(candidates) == 1:
+                choices.append((duty.obligation_id, candidates[0]["node_id"]))
+                continue
+            raise or_selection.SelectionUncovered(
+                "OR selection strategy uncovered: multiple verified alternatives "
+                "require a current selection credential"
+            )
+        return tuple(choices)
+
+    def closure_choices(self, graph, node, selections=None):
+        if selections is None:
+            selections = self._prepare_or_selections(graph, node)
+            with closing(self.store.connect()) as db:
+                try:
+                    stored = or_selection.node_selections(
+                        db, self.store, run_id=self.run_id, graph=graph,
+                        node_id=node.node_id,
+                    ).get(node.node_id, {})
+                except or_selection.SelectionRejected:
+                    raise
+                except (ValueError, OSError) as error:
+                    raise or_selection.SelectionRejected(
+                        "stored OR selection credential is invalid"
+                    ) from error
+        else:
+            with closing(self.store.connect()) as db:
+                try:
+                    stored = or_selection.node_selections(
+                        db, self.store, run_id=self.run_id, graph=graph,
+                        node_id=node.node_id,
+                    ).get(node.node_id, {})
+                except or_selection.SelectionRejected:
+                    raise
+                except (ValueError, OSError):
+                    stored = {}
+        choices = []
+        for duty in node.obligations:
+            if duty.mode != "OR" or not duty.children:
+                continue
+            selected = self._selection_value(
+                selections, node.node_id, duty.obligation_id,
+            )
+            candidates = or_selection.legal_candidates(
+                graph, duty, read=self.store.read,
+            )
+            if selected is None:
+                if not candidates:
+                    continue
+                if len(candidates) == 1 and not stored:
+                    choices.append((duty.obligation_id, candidates[0]["node_id"]))
+                    continue
+                if len(candidates) == 1 and stored.get(duty.obligation_id) == candidates[0]["node_id"]:
+                    choices.append((duty.obligation_id, candidates[0]["node_id"]))
+                    continue
+                if len(candidates) > 1:
+                    raise or_selection.SelectionUncovered(
+                        "OR selection strategy uncovered: multiple verified alternatives "
+                        "require a current selection credential"
+                    )
+                continue
+            if len(candidates) > 1 and stored.get(duty.obligation_id) != selected:
+                raise or_selection.SelectionRejected(
+                    "OR selection requires a current selection credential"
+                )
+            children = graph.contributing_children(node.node_id, duty, selections)
+            choices.append((duty.obligation_id, children[0]))
+        return tuple(choices)
 
     def submit(self, task_id, node_id, *, projection_ref, invocation_id, candidate_id,
-               output, close=False, attempt=None, tokens_used=0):
+               output, close=False, attempt=None, tokens_used=0,
+               atomicity_credential_ref=None):
         """Check and atomically admit one synthetic result as an independent L2 round."""
         try:
             task_id, node_id = _json([_string(task_id), _string(node_id)])
@@ -946,6 +1476,8 @@ class L2Reasoner:
                     "projection_ref": _string(projection_ref),
                     "invocation_id": _string(invocation_id), "candidate_id": _string(candidate_id),
                     "output": output, "close": close, "attempt": attempt, "tokens_used": tokens_used,
+                    **({"atomicity_credential_ref": _string(atomicity_credential_ref)}
+                       if atomicity_credential_ref is not None else {}),
                 })
                 receipt, error = self._admit(db, task_id, node_id, args, digest([task_id, node_id, args]))
             except L2Rejected as rejected:

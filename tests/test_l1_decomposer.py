@@ -287,6 +287,27 @@ class L1DecomposerTests(unittest.TestCase):
                     feedback="or-single-review")
         self.assertEqual(self.l1.graphs.load("alternative").revision, 2)
 
+    def test_pending_or_root_allocates_two_alternatives(self):
+        pending = Obligation(
+            "root-duty", "Read by either method", mode="OR",
+            checks=("root-check",), allocation="pending",
+        )
+        self.l1.graphs.create("pending-or", (root(pending),))
+        self.assertEqual(
+            self.l1.graphs.load("pending-or").nodes[0].obligations[0].allocation, "pending",
+        )
+        left, right = child("left", "Read from the index"), child("right", "Read by key")
+        self.submit(proposal(left, right, mode="OR"), task="pending-or",
+                    invocation="pending-two")
+        updated = self.l1.graphs.load("pending-or")
+        obligation = updated.nodes[0].obligations[0]
+        self.assertEqual(obligation.allocation, "assigned")
+        self.assertEqual(obligation.mode, "OR")
+        self.assertEqual(set(obligation.children), {"left", "right"})
+        self.l1.graphs.create("pending-or-one", (root(pending),))
+        self.reject(proposal(left, mode="OR"), "at least two alternatives",
+                    task="pending-or-one", invocation="pending-one")
+
     def test_depth_and_node_counts_reject_with_durable_events(self):
         bounded = L1Decomposer(self.store, run_id="run", max_depth=1, max_children=1, max_nodes=2)
         first = child("first", "Read the sample fields", atomic=False)

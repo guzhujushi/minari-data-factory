@@ -227,6 +227,22 @@ CREATE TABLE IF NOT EXISTS node_round_events (
 );
 CREATE INDEX IF NOT EXISTS node_round_events_task
     ON node_round_events(run_id, task_id, event_id);
+CREATE TABLE IF NOT EXISTS node_round_metering (
+    run_id TEXT NOT NULL,
+    invocation_id TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    node_id TEXT NOT NULL,
+    role TEXT NOT NULL,
+    byte_proxy INTEGER NOT NULL CHECK(byte_proxy>=0),
+    budget_tokens INTEGER NOT NULL CHECK(budget_tokens>=0),
+    prompt_tokens INTEGER NOT NULL CHECK(prompt_tokens>=0),
+    completion_tokens INTEGER NOT NULL CHECK(completion_tokens>=0),
+    token_source TEXT NOT NULL,
+    estimated INTEGER NOT NULL CHECK(estimated IN (0,1)),
+    estimated_fields TEXT NOT NULL,
+    provider_usage TEXT,
+    PRIMARY KEY(run_id, invocation_id)
+);
 """
 
 
@@ -540,14 +556,51 @@ class NodeRounds:
                      tokens=tokens - (prior["tokens_used"] if prior else 0),
                      invocations=0 if prior else 1, now=now)
 
-    def settle_invocation(self, db, invocation_id, *, tokens):
+    def settle_invocation(self, db, invocation_id, *, tokens, metering=None):
+        """Settle one invocation; metered calls charge reported/estimated tokens.
+
+        ``byte_proxy`` is retained only as a separate transport diagnostic. It
+        is never substituted for provider-reported usage, and a missing usage
+        block is explicitly recorded as estimated by the caller.
+        """
         row = db.execute(
-            "SELECT task_id,node_id,tokens,returned FROM node_round_invocations "
+            "SELECT task_id,node_id,role,tokens,returned FROM node_round_invocations "
             "WHERE run_id=? AND invocation_id=?", (self.run_id, invocation_id),
         ).fetchone()
-        if row is None or row[3] or tokens < row[2]:
+        if row is None or row[4]:
             raise ValueError("invocation cannot be settled")
-        task_id, node_id, reserved, _ = row
+        task_id, node_id, role, reserved, _ = row
+        if metering is None:
+            if tokens < reserved:
+                raise ValueError("invocation cannot be settled")
+        else:
+            if not isinstance(metering, dict):
+                raise ValueError("invocation metering must be an object")
+            if (type(metering.get("budget_tokens")) is not int or metering["budget_tokens"] < 0
+                    or metering["budget_tokens"] != tokens):
+                raise ValueError("metered budget tokens do not reconcile")
+            for key in ("byte_proxy", "prompt_tokens", "completion_tokens"):
+                if type(metering.get(key)) is not int or metering[key] < 0:
+                    raise ValueError("metering counts must be nonnegative integers")
+            if (metering["prompt_tokens"] + metering["completion_tokens"] != tokens
+                    or metering["token_source"] not in ("response", "estimated", "mixed")
+                    or type(metering.get("estimated")) is not bool
+                    or metering["estimated"] != (metering["token_source"] != "response")):
+                raise ValueError("metering source or totals are inconsistent")
+            fields = metering.get("estimated_fields")
+            if (not isinstance(fields, list) or any(not isinstance(item, str) for item in fields)
+                    or len(set(fields)) != len(fields)):
+                raise ValueError("metering estimated_fields must be unique strings")
+            db.execute(
+                "INSERT INTO node_round_metering(run_id,invocation_id,task_id,node_id,role,"
+                "byte_proxy,budget_tokens,prompt_tokens,completion_tokens,token_source,"
+                "estimated,estimated_fields,provider_usage) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (self.run_id, invocation_id, task_id, node_id, role,
+                 metering["byte_proxy"], tokens, metering["prompt_tokens"],
+                 metering["completion_tokens"], metering["token_source"],
+                 int(metering["estimated"]), canonical(sorted(fields)),
+                 canonical(metering.get("provider_usage"))),
+            )
         db.execute(
             "UPDATE node_round_invocations SET tokens=?,returned=1 WHERE run_id=? AND invocation_id=?",
             (tokens, self.run_id, invocation_id),
@@ -975,6 +1028,26 @@ class NodeRounds:
         _identifier("invocation_id", invocation_id)
         with closing(self.store.connect()) as db:
             return self._get_round_by_invocation(db, invocation_id)
+
+    def get_metering(self, invocation_id):
+        """Return the persisted token-accounting receipt for one invocation."""
+        _identifier("invocation_id", invocation_id)
+        with closing(self.store.connect()) as db:
+            row = db.execute(
+                "SELECT byte_proxy,budget_tokens,prompt_tokens,completion_tokens,"
+                "token_source,estimated,estimated_fields,provider_usage "
+                "FROM node_round_metering WHERE run_id=? AND invocation_id=?",
+                (self.run_id, invocation_id),
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "byte_proxy": row[0], "budget_tokens": row[1],
+            "prompt_tokens": row[2], "completion_tokens": row[3],
+            "token_source": row[4], "estimated": bool(row[5]),
+            "estimated_fields": json.loads(row[6]),
+            "provider_usage": json.loads(row[7]) if row[7] is not None else None,
+        }
 
     def rounds(self, task_id, node_id=None):
         _identifier("task_id", task_id)

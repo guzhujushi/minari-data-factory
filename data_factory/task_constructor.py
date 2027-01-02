@@ -9,7 +9,7 @@ from pathlib import Path
 import re
 import symtable
 import textwrap
-from typing import Protocol
+from typing import Mapping, Protocol
 
 from jsonschema import Draft202012Validator, ValidationError
 
@@ -29,6 +29,36 @@ COMMIT = {"type": "string", "pattern": "^[0-9a-f]{40}$"}
 LINE = {"type": "integer", "minimum": 1}
 SPLITS = ("train", "validation", "test")
 SHAPES = c6.SHAPES[:-1]
+RULES_SCHEMA = {"type": "array", "items": {"enum": list(RULES)}, "minItems": 2, "maxItems": 2,
+                "uniqueItems": True}
+VERSION_SCHEMA = {"const": VERSION}
+
+
+def checked_rules(value, *, entry, required=False):
+    """Validate inbound rule/version fields instead of trusting self-stamped output."""
+    if not isinstance(value, Mapping):
+        if required:
+            raise CannotConstruct(f"{entry} requires inbound rules and version")
+        return
+    has_any = "rules" in value or "version" in value
+    if required and not has_any:
+        raise CannotConstruct(f"{entry} requires inbound rules and version")
+    if "rules" in value:
+        try:
+            checked(RULES_SCHEMA, value["rules"])
+        except ValidationError as error:
+            raise CannotConstruct(f"{entry} rules fail the inbound schema gate") from error
+        if list(value["rules"]) != list(RULES):
+            raise CannotConstruct(f"{entry} rules do not match the frozen constructor rules")
+    if "version" in value:
+        try:
+            checked(VERSION_SCHEMA, value["version"])
+        except ValidationError as error:
+            raise CannotConstruct(f"{entry} version fails the inbound schema gate") from error
+        if value["version"] != VERSION:
+            raise CannotConstruct(f"{entry} version is not the active constructor version")
+    if required and ("rules" not in value or "version" not in value):
+        raise CannotConstruct(f"{entry} requires both rules and version")
 
 
 def array(items, **options):
@@ -344,8 +374,23 @@ class TaskConstructor:
         self.review_requirements = review_requirements
 
     def construct(self, attempt_id, *, repo_root, source, target, training_role, distribution,
-                  existing_assignments=()):
+                  existing_assignments=(), rules=None, version=None):
         checked(SOURCE, source)
+        inbound = {}
+        if isinstance(distribution, Mapping):
+            for key in ("rules", "version"):
+                if key in distribution:
+                    inbound[key] = distribution[key]
+        if rules is not None:
+            inbound["rules"] = rules
+        if version is not None:
+            inbound["version"] = version
+        if inbound:
+            checked_rules(inbound, entry="construct.distribution", required=False)
+            if "rules" in inbound and "version" not in inbound:
+                raise CannotConstruct("construct distribution supplies rules without version")
+            if "version" in inbound and "rules" not in inbound:
+                raise CannotConstruct("construct distribution supplies version without rules")
         checked(c6.choice(*c6.LEVELS, c6.UNKNOWN), target)
         checked(c6.choice(*c6.ROLES, "Retriever", "Quality", "Alignment"), training_role)
         repo = fim._normalized_repo(source["repo"])
@@ -540,6 +585,9 @@ class TaskConstructor:
                 or self.audit.root in peer.parents or peer in self.audit.root.parents):
             raise CannotConstruct("separate stores and offline Runtime required")
         result = self.audit.read(result_ref)
+        checked_rules(result, entry="start_offline.result", required=True)
+        if result.get("version") != VERSION or list(result.get("rules", ())) != list(RULES):
+            raise CannotConstruct("construction result rules/version differ from active contract")
         link = self.audit.get("quarantine", "c7:" + digest(result["attempt_id"]) + ":result")
         if link is None or link["result_ref"] != result_ref or result["status"] != "CONSTRUCTED":
             raise CannotConstruct("no accepted construction receipt")
@@ -604,9 +652,25 @@ class TaskConstructor:
 
         def grant(content, roles):
             ref = runtime.store.artifact(content)
+            identities = sorted({source["repo"], source["lineage_repo"], source["commit"]})
+            license_evidence_ref = runtime.store.artifact({
+                "kind": "source_license_evidence", "content_ref": ref,
+                "license": source["license"], "decision": "allowed", "identities": identities,
+            })
+            contamination_evidence_ref = runtime.store.artifact({
+                "kind": "source_contamination_evidence", "content_ref": ref, "status": "clean",
+                "matches": [], "exclusion_table_sha256": ExclusionTable.load().sha256,
+                "identities": identities,
+            })
+            permission_receipt_ref = runtime.store.artifact({
+                "kind": "source_permission_receipt", "task_id": task_id, "content_ref": ref,
+                "permission": "teacher_context", "resource": "project", "roles": list(roles),
+            })
             review_ref = runtime.store.artifact({
-                "task_id": task_id, "content_ref": ref, "identities": sorted({source["repo"], source["lineage_repo"], source["commit"]}),
-                "license": source["license"], "permission": "teacher_context", "contamination": "clean",
+                "task_id": task_id, "content_ref": ref, "identities": identities,
+                "license": source["license"], "license_evidence_ref": license_evidence_ref,
+                "contamination": "clean", "contamination_evidence_ref": contamination_evidence_ref,
+                "permission": "teacher_context", "permission_receipt_ref": permission_receipt_ref,
                 "roles": list(roles), "resource": "project",
             })
             return SourceGrant(ref, review_ref)
@@ -681,7 +745,7 @@ def distribution_report(results, *, languages, soft_targets=None, joint_targets=
     # Per-scope share and history incidence use unique constructed tasks as the denominator.
     target_delta = {shape: sum(cells[shape] for cells in actual.values()) / len(rows) - target
                     if rows else c6.UNKNOWN for shape, target in (soft_targets or {}).items()}
-    return {"rules": list(RULES), "total": len(rows), "primary_c6": primary,
+    return {"version": VERSION, "rules": list(RULES), "total": len(rows), "primary_c6": primary,
             "statuses": dict(Counter(row["status"] for row in results)),
             "shape_by_language": actual, "missing_cells": missing, "joint_targets": targets,
             "joint_share_minus_target": joint_bias, "share_minus_target": target_delta,
@@ -693,6 +757,11 @@ def distribution_report(results, *, languages, soft_targets=None, joint_targets=
 
 def expansion_plan(report, *, supported_languages):
     """Present real gaps to an operator even when no corresponding adapter exists."""
+    if not isinstance(report, Mapping):
+        raise CannotConstruct("expansion report must be an object")
+    checked_rules(report, entry="expansion_plan.report", required=True)
+    if report.get("version") != VERSION or list(report.get("rules", ())) != list(RULES):
+        raise CannotConstruct("expansion report rules/version differ from active contract")
     supported = {language.casefold() for language in supported_languages}
     return {"rules": list(RULES), "requests": [{
         "language": language, "seek_shapes": shapes, "builder_available": language in supported,

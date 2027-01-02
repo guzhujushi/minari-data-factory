@@ -57,6 +57,8 @@ def _live_config(config, response_mode):
 
 
 def main(argv=None):
+    from .legacy_entries import ensure_not_production as _ensure_not_production
+    _ensure_not_production("teacher_trials", argv)
     parser = argparse.ArgumentParser(description="Inspect or re-run Ticket B's three recorded trials")
     parser.add_argument("--live", action="store_true")
     parser.add_argument("--config", type=Path, default=ROOT / "configs/data_factory.json")
@@ -84,3 +86,6 @@ def main(argv=None):
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
+from .legacy_entries import legacy_boundary as _legacy_boundary
+BOUNDARY = _legacy_boundary("teacher_trials")

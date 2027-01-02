@@ -4614,6 +4614,8 @@ def run_trial(
 
 
 def main(argv: list[str] | None = None) -> int:
+    from .legacy_entries import ensure_not_production
+    ensure_not_production("rd09_trial", argv)
     parser = argparse.ArgumentParser(
         description="RD-09 isolated node-level school trial (training_eligible=false)"
     )

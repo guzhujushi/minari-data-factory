@@ -8,6 +8,7 @@
 |---|---|---|
 | [研究总企划](MINARI_PROPOSAL.md) | v0.10.0：项目目标、理论与四角色体系、总体研究路线 | 总企划修订稿 |
 | [模型与训练](MODEL_AND_TRAINING.md) | 选型、完整数学主线、独立角色训练、多候选与评价、仓库补全及实验 | 专题研究设计 v0.1 |
+| [模型选型与动态驻留](MODEL_SELECTION_AND_RESIDENCY.md) | L1 首选 Granite 4.2 8B、L2 Qwen3.5-4B 教师数据微调（2027-01-02 更新）、量化与驻留策略 | 暂定实验候选，未验证 |
 | [Runtime 架构](RUNTIME_ARCHITECTURE.md) | Python 参考 Runtime、队列与双向执行、模型/引擎接口、实验接口、Rust 迁移 | 专题架构设计 v0.2 |
 | [部署优化](DEPLOYMENT_OPTIMIZATION.md) | 条件计算、分层存储、计算/I/O 重叠、模型架构专业化 | 专题研究设计 v0.2 |
 | [递归分解与任务队列生产边界](TASK_QUEUE_PRODUCTION_BOUNDARY.md) | 核心 P0：递归分解、节点 DAG、多轮、局部训练、反馈与组合；旧素材鉴定和 Runtime 性能边界 | 修订 v0.2，未验收 |

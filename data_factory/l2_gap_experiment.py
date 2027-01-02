@@ -2973,6 +2973,8 @@ def write_preflight_log(summary, store_root=None):
 
 
 def main(argv=None):
+    from .legacy_entries import ensure_not_production as _ensure_not_production
+    _ensure_not_production("l2_gap_experiment", argv)
     parser = argparse.ArgumentParser(
         description='Run the C1/C2/NL gap-compensation controlled experiment. '
                     'UNIVERSITY_* is first-pass; DeepSeek is repair-only; secrets are never printed.'
@@ -3053,3 +3055,6 @@ def main(argv=None):
 
 if __name__ == '__main__':
     raise SystemExit(main())
+
+from .legacy_entries import legacy_boundary as _legacy_boundary
+BOUNDARY = _legacy_boundary("l2_gap_experiment")

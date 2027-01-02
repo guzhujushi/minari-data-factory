@@ -12,6 +12,9 @@ import unittest
 from pathlib import Path
 
 from data_factory import node_export, rd09_trial
+from data_factory.lineage_registry import (
+    LineageConflictError, LineageRegistry, LineageRegistryError,
+)
 from data_factory.common.schema import canonical, digest, parse
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -232,6 +235,28 @@ def _make_diagnostic_store(root: Path, calls: list[dict], *, run_id: str = "run"
         db.close()
 
 
+def _synthetic_positive_row(rows, layer="L2"):
+    """Reviewed autonomous-row fixture for row-validation tests."""
+    row = copy.deepcopy(next(item for item in rows if item["layer"] == layer))
+    row["provenance"]["source_kind"] = "autonomous_model"
+    row["origin_class"] = "autonomous_model"
+    row["source_inheritance"] = {
+        "status": "verified", "formal_training_allowed": False,
+        "positive_supervision_allowed": True, "training_prohibited": False,
+    }
+    row["supervision"] = {"eligible": True, "target": "output.raw"}
+    row["output"] = {"raw": canonical(row["output"])}
+    row["validator"] = {
+        **row["validator"], "verdict": "PASS",
+        "kind": node_export._SUPERVISION_CHECKS[layer],
+    }
+    if not row["validator_refs"]:
+        row["validator_refs"] = ["synthetic-validator"]
+    row["outcome"].update(label="positive_candidate", positive_candidate=True,
+                          quarantine_reasons=[], validator_verdict="PASS")
+    return row
+
+
 class NodeExportTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -247,8 +272,27 @@ class NodeExportTest(unittest.TestCase):
         cls.export_dir = cls.tmp / "export"
         cls.manifest = node_export.export_node_views(
             cls.stores, cls.export_dir, forbidden_tokens=cls.forbidden)
+        raw_rows = [parse(line) for line in
+                    (cls.export_dir / "nodes.jsonl").read_text(encoding="utf-8").splitlines()
+                    if line.strip()]
+        cls.reviewed_digests = [digest(row) for row in raw_rows]
+        cls.component_by_task = {
+            row["root_task_id"]: "rd10-component:" + digest(row["root_task_id"])
+            for row in raw_rows
+        }
+        cls.splits_by_component = {
+            component: frozenset({node_export.split_for_group(
+                node_export.group_id_for(task_id),
+            )})
+            for task_id, component in cls.component_by_task.items()
+        }
+        cls.lineage = node_export.LineageIndex(
+            component_by_task=cls.component_by_task,
+            splits_by_component=cls.splits_by_component,
+        )
         cls.consumer = node_export.NodeTrainingConsumer(
-            cls.export_dir, forbidden_tokens=cls.forbidden, store_roots=cls.stores)
+            cls.export_dir, forbidden_tokens=cls.forbidden, store_roots=cls.stores,
+            reviewed_digests=cls.reviewed_digests, lineage=cls.lineage)
         cls.rows = cls.consumer.rows
 
     @classmethod
@@ -271,11 +315,10 @@ class NodeExportTest(unittest.TestCase):
         self.assertEqual(manifest["formal_admission"], "not_performed")
         self.assertEqual(manifest["row_count"], 46)
         self.assertEqual(manifest["layer_counts"], {"L0": 2, "L1": 12, "L2": 26, "L3": 6})
-        self.assertEqual(manifest["label_counts"], {
-            "diagnostic_gap": 2,
-            "negative_local_failure": 4,
-            "positive_candidate": 40,
-        })
+        self.assertEqual(manifest["label_counts"], {"quarantine": 46})
+        self.assertIs(manifest["formal_training_admitted"], False)
+        self.assertEqual(manifest["scope_separation"],
+                         {"isolated_preview": True, "formal_training": False})
         self.assertEqual(manifest["reconciliation"]["unexplained_orphans"]["total"], 0)
         self.assertEqual(manifest["leak_check"]["status"], "PASS")
         self.assertEqual(manifest["leak_check"]["matches"], [])
@@ -287,6 +330,9 @@ class NodeExportTest(unittest.TestCase):
             self.assertIs(row["formal_export"], False)
             self.assertEqual(row["schema_version"], node_export.SCHEMA_VERSION)
             self.assertEqual(node_export.validate_node_row(row), [])
+            self.assertEqual(row["outcome"]["label"], "quarantine")
+            self.assertIs(row["outcome"]["positive_candidate"], False)
+            self.assertIn("fixed_template_control", row["outcome"]["quarantine_reasons"])
 
     def test_03_layer_counts_reconcile_with_store_denominators(self):
         rec = self.manifest["reconciliation"]
@@ -353,14 +399,15 @@ class NodeExportTest(unittest.TestCase):
         self.assertTrue(all(row["outcome"]["task_outcome"] == "FAIL" for row in git_r5))
         # task_outcome is an audit snapshot; root failure does not propagate into local labels.
         self.assertFalse(any(row["outcome"]["label"] == "negative_task_failure" for row in git_r5))
-        self.assertEqual(sum(1 for row in git_r5 if row["outcome"]["label"] == "positive_candidate"), 8)
-        self.assertEqual(sum(1 for row in git_r5
-                             if row["outcome"]["label"] == "negative_local_failure"), 1)
-        self.assertEqual(sum(1 for row in git_r5 if row["outcome"]["label"] == "diagnostic_gap"), 1)
+        self.assertTrue(all(row["outcome"]["label"] == "quarantine" for row in git_r5))
+        self.assertTrue(all("fixed_template_control" in row["outcome"]["quarantine_reasons"]
+                            for row in git_r5))
+        self.assertTrue(any(row["validator"]["verdict"] == "PASS" for row in git_r5))
+        self.assertTrue(any(row["validator"]["verdict"] == "FAIL" for row in git_r5))
         self.assertTrue(all(row["outcome"]["task_outcome"] == "PASS" for row in git_r6))
-        self.assertEqual(sum(1 for row in git_r6 if row["outcome"]["label"] == "positive_candidate"), 8)
-        self.assertEqual(sum(1 for row in git_r6 if row["outcome"]["label"] == "diagnostic_gap"), 1)
-        self.assertEqual(sum(1 for row in git_r6 if row["outcome"]["label"] == "negative_local_failure"), 1)
+        self.assertTrue(all(row["outcome"]["label"] == "quarantine" for row in git_r6))
+        self.assertTrue(all("fixed_template_control" in row["outcome"]["quarantine_reasons"]
+                            for row in git_r6))
         self.assertFalse({row["export_id"] for row in git_r5} & {row["export_id"] for row in git_r6})
         self.assertEqual({row["group_id"] for row in git_r5}, {row["group_id"] for row in git_r6})
         other_r5 = [
@@ -370,14 +417,16 @@ class NodeExportTest(unittest.TestCase):
         ]
         self.assertEqual(len(other_r5), 26)
         self.assertTrue(all(row["outcome"]["task_outcome"] == "PASS" for row in other_r5))
-        self.assertEqual(sum(1 for row in other_r5 if row["outcome"]["label"] == "positive_candidate"), 24)
-        self.assertEqual(sum(1 for row in other_r5 if row["outcome"]["label"] == "negative_local_failure"), 2)
+        self.assertTrue(all(row["outcome"]["label"] == "quarantine" for row in other_r5))
+        self.assertTrue(all("fixed_template_control" in row["outcome"]["quarantine_reasons"]
+                            for row in other_r5))
         self.assertEqual(sum(1 for row in self.rows if row["validator"]["verdict"] == "FAIL"), 4)
         l1_rows = [row for row in self.rows if row["layer"] == "L1"]
         self.assertEqual(len(l1_rows), 12)
         self.assertTrue(all(":L1:" in row["call_id"] and ":f0:" in row["call_id"] for row in l1_rows))
         self.assertTrue(all(":f0:" not in row["invocation_id"] for row in l1_rows))
-        self.assertTrue(all(row["outcome"]["quarantine_reasons"] == [] for row in self.rows))
+        self.assertTrue(all("fixed_template_control" in row["outcome"]["quarantine_reasons"]
+                            for row in self.rows))
 
     def test_05_multi_round_l2_feedback_and_l3_links(self):
         l2_rows = [row for row in self.rows if row["layer"] == "L2"]
@@ -423,7 +472,9 @@ class NodeExportTest(unittest.TestCase):
             and row["run_id"].endswith("r5")
         ]
         self.assertEqual(len(git_multi), 2)
-        self.assertTrue(all(row["outcome"]["label"] == "positive_candidate" for row in git_multi))
+        self.assertTrue(all(row["outcome"]["label"] == "quarantine" for row in git_multi))
+        self.assertTrue(all("fixed_template_control" in row["outcome"]["quarantine_reasons"]
+                            for row in git_multi))
 
     def test_06_inputs_are_historical_visible_snapshots(self):
         stores = {
@@ -530,27 +581,25 @@ class NodeExportTest(unittest.TestCase):
     def test_08_reference_consumer_excludes_non_positive_and_invalid_rows(self):
         report = self.consumer.report()
         self.assertTrue(self.consumer.validation["ok"], self.consumer.validation["errors"])
-        self.assertEqual(report["positive_count"], 40)
-        self.assertEqual(report["positive_by_layer"], {"L0": 2, "L1": 12, "L2": 20, "L3": 6})
-        self.assertEqual(report["excluded_count"], 6)
+        self.assertEqual(report["positive_count"], 0)
+        self.assertEqual(report["positive_by_layer"], {"L0": 0, "L1": 0, "L2": 0, "L3": 0})
+        self.assertEqual(report["excluded_count"], 46)
         self.assertEqual(report["positive_count"] + report["excluded_count"],
                          report["row_count"])
-        self.assertEqual(report["excluded_reason_counts"], {
-            "label:diagnostic_gap": 2,
-            "label:negative_local_failure": 4,
-        })
+        self.assertGreaterEqual(report["excluded_reason_counts"].get("quarantined", 0), 46)
+        self.assertTrue(all(receipt["label"] == "quarantine"
+                            for receipt in self.consumer.consumption["excluded"]))
         positive_ids = {row["export_id"] for row in self.consumer.positive_examples()}
-        self.assertEqual(len(positive_ids), 40)
+        self.assertEqual(len(positive_ids), 0)
         for row in self.consumer.positive_examples():
             self.assertIn(row["task_outcome"], ("PASS", "FAIL", "UNKNOWN"))
             self.assertEqual(row["group_id"], node_export.group_id_for(row["root_task_id"]))
         for row in self.consumer.consumption["excluded"]:
             self.assertNotIn(row["export_id"], positive_ids)
-        # Root task failure is an audit snapshot and does not propagate into local labels.
         self.assertTrue(any(
             row["run_id"] == "rd09-trial-20261230-r5"
             and row["root_task_id"] == "rd09:git-masked-projection-gate"
-            for row in self.consumer.positive_examples()
+            for row in self.consumer.rows
         ))
         plans = [
             row for row in self.rows
@@ -558,20 +607,18 @@ class NodeExportTest(unittest.TestCase):
         ]
         self.assertEqual(len(plans), 6)
         positive_plans = [row for row in plans if row["outcome"]["positive_candidate"]]
-        self.assertEqual(len(positive_plans), 6)
+        self.assertEqual(len(positive_plans), 0)
         for row in plans:
             self.assertEqual(row["validator"]["verdict"], "PASS")
             self.assertEqual(row["outcome"]["business_status"], "UNKNOWN")
             self.assertIs(row["outcome"]["node_closed"], False)
-            self.assertEqual(row["outcome"]["label"], "positive_candidate")
-        for row in positive_plans:
+            self.assertEqual(row["outcome"]["label"], "quarantine")
+            self.assertIn("fixed_template_control", row["outcome"]["quarantine_reasons"])
+        for row in plans:
             self.assertIn(row["outcome"]["task_outcome"], ("PASS", "FAIL"))
         self.assertFalse(any(row["outcome"]["label"] == "negative_task_failure"
                              for row in plans))
-        base = copy.deepcopy(next(
-            row for row in self.rows
-            if row["outcome"]["label"] == "positive_candidate" and row["layer"] == "L2"
-        ))
+        base = _synthetic_positive_row(self.rows, "L2")
         cases = []
         missing = copy.deepcopy(base)
         missing.pop("validator_refs")
@@ -588,11 +635,8 @@ class NodeExportTest(unittest.TestCase):
         quarantined = copy.deepcopy(base)
         quarantined["outcome"]["quarantine_reasons"] = ["tampered"]
         cases.append(("positive_with_quarantine", quarantined, "positive_with_quarantine"))
-        multi = copy.deepcopy(next(
-            row for row in self.rows
-            if row["layer"] == "L2" and row["round"] == 2
-            and row["outcome"]["label"] == "positive_candidate"
-        ))
+        multi = _synthetic_positive_row(
+            [row for row in self.rows if row["layer"] == "L2" and row["round"] == 2], "L2")
         multi["feedback_ref"] = "l2:" + "0" * 64
         cases.append(("invalid_feedback_link", multi, "invalid_feedback_link"))
         for name, bad_row, expected_reason in cases:
@@ -634,11 +678,7 @@ class NodeExportTest(unittest.TestCase):
                          ["rd09-trial-20261230-r5", "rd09-trial-20261230-r6"])
         self.assertEqual(git_group["task_outcomes"], ["FAIL", "PASS"])
         self.assertEqual(git_group["layers"], {"L0": 2, "L1": 4, "L2": 12, "L3": 2})
-        self.assertEqual(git_group["labels"], {
-            "diagnostic_gap": 2,
-            "negative_local_failure": 2,
-            "positive_candidate": 16,
-        })
+        self.assertEqual(git_group["labels"], {"quarantine": 20})
         total_split = sum(
             len(self.consumer.select_split(split))
             for split in ("train", "validation", "test")
@@ -659,10 +699,11 @@ class NodeExportTest(unittest.TestCase):
         self.assertTrue((self.export_dir / "manifest.json").is_file())
 
     def test_11_finalize_row_label_decision_table(self):
-        template = next(
-            row for row in self.rows
-            if row["layer"] == "L2" and row["outcome"]["label"] == "positive_candidate"
-        )
+        template = copy.deepcopy(next(
+            row for row in self.rows if row["layer"] == "L2"
+        ))
+        template["provenance"]["source_kind"] = "autonomous_model"
+        template["outcome"]["quarantine_reasons"] = []
 
         def classify(*, task="PASS", verdict="PASS", row_kind=None,
                      output_kind=None, reasons=None, settlement=None):
@@ -741,19 +782,13 @@ class NodeExportTest(unittest.TestCase):
             node_export.export_id_for(**{**identity, "round_no": None}),
             node_export.export_id_for(**{**identity, "round_no": 0}),
         )
-        row = copy.deepcopy(next(
-            item for item in self.rows
-            if item["layer"] == "L2" and item["outcome"]["label"] == "positive_candidate"
-        ))
+        row = _synthetic_positive_row(self.rows, "L2")
         row["export_id"] = "rd10:" + "0" * 64
         self.assertIn("export_id_mismatch", node_export.validate_node_row(row))
 
     def test_13_row_validation_rejects_boundary_and_role_evidence_corruption(self):
         l1 = copy.deepcopy(next(row for row in self.rows if row["layer"] == "L1"))
-        l2 = copy.deepcopy(next(
-            row for row in self.rows
-            if row["layer"] == "L2" and row["outcome"]["label"] == "positive_candidate"
-        ))
+        l2 = _synthetic_positive_row(self.rows, "L2")
         l2_multi = copy.deepcopy(next(
             row for row in self.rows if row["layer"] == "L2" and int(row["round"] or 0) > 1
         ))
@@ -844,10 +879,7 @@ class NodeExportTest(unittest.TestCase):
             "invalid_feedback_link",
             {reason for item in invalid_multi["excluded"] for reason in item["reasons"]},
         )
-        l3 = copy.deepcopy(next(
-            row for row in self.rows
-            if row["layer"] == "L3" and row["outcome"]["label"] == "positive_candidate"
-        ))
+        l3 = _synthetic_positive_row(self.rows, "L3")
         l3_key = (l3["run_id"], l3["root_task_id"], l3["node_id"])
         same_node_l2 = [
             row for row in l2_rows
@@ -870,10 +902,7 @@ class NodeExportTest(unittest.TestCase):
             shutil.copytree(self.export_dir, destination)
             nodes_path = destination / "nodes.jsonl"
             lines = nodes_path.read_text(encoding="utf-8").splitlines()
-            positive_line = next(
-                line for line in lines
-                if json.loads(line)["outcome"]["label"] == "positive_candidate"
-            )
+            positive_line = lines[0]
             duplicate_id = json.loads(positive_line)["export_id"]
             nodes_path.write_text("\n".join([positive_line, *lines]) + "\n",
                                   encoding="utf-8")
@@ -890,11 +919,8 @@ class NodeExportTest(unittest.TestCase):
         self.assertTrue(all("duplicate_export_id" in item["reasons"]
                             for item in duplicate["excluded"]))
 
-        round_one = copy.deepcopy(next(
-            row for row in self.rows
-            if row["layer"] == "L2" and row["round"] == 1
-            and row["outcome"]["label"] == "positive_candidate"
-        ))
+        round_one = _synthetic_positive_row(
+            [row for row in self.rows if row["layer"] == "L2" and row["round"] == 1], "L2")
         round_one["feedback_ref"] = "l2:" + "0" * 64
         feedback_first = node_export.consume_rows([round_one])
         self.assertEqual(feedback_first["positive_count"], 0)
@@ -938,10 +964,7 @@ class NodeExportTest(unittest.TestCase):
             node_export.group_plan(conflict)
 
     def test_16_leak_scan_detects_scoped_tokens_and_respects_l3_output_skip(self):
-        row = copy.deepcopy(next(
-            item for item in self.rows
-            if item["layer"] == "L2" and item["outcome"]["label"] == "positive_candidate"
-        ))
+        row = _synthetic_positive_row(self.rows, "L2")
         l3 = copy.deepcopy(next(row for row in self.rows if row["layer"] == "L3"))
         token = "SECRET_LEAK_TOKEN_9f3"
         row["input"] = {"system": f"prefix {token}", "visible": {}}
@@ -1116,14 +1139,10 @@ class NodeExportTest(unittest.TestCase):
     def test_20_quarantined_row_is_retained_and_not_trained(self):
         victim = next(
             row for row in self.rows
-            if row["run_id"].endswith("r6")
-            and row["layer"] == "L1"
-            and row["outcome"]["label"] == "positive_candidate"
+            if row["run_id"].endswith("r6") and row["layer"] == "L1"
         )
         r6_rows = [row for row in self.rows if row["run_id"].endswith("r6")]
-        expected_positives = sum(
-            row["outcome"]["label"] == "positive_candidate" for row in r6_rows
-        ) - 1
+        expected_positives = 0
         with tempfile.TemporaryDirectory() as tmp:
             store = Path(tmp) / "store"
             shutil.copytree(STORE_R6, store)
@@ -1149,11 +1168,15 @@ class NodeExportTest(unittest.TestCase):
             manifest = node_export.export_node_views(
                 [store], destination, forbidden_tokens=self.forbidden)
             self.assertEqual(manifest["row_count"], len(r6_rows))
-            self.assertEqual(manifest["label_counts"].get("quarantine"), 1)
+            self.assertEqual(manifest["label_counts"].get("quarantine"), len(r6_rows))
             self.assertEqual(
-                manifest["label_counts"].get("positive_candidate"), expected_positives)
+                manifest["label_counts"].get("positive_candidate", 0), expected_positives)
+            fresh_rows = [parse(line) for line in
+                          (destination / "nodes.jsonl").read_text(encoding="utf-8").splitlines()
+                          if line.strip()]
             consumer = node_export.NodeTrainingConsumer(
-                destination, forbidden_tokens=self.forbidden, store_roots=[store])
+                destination, forbidden_tokens=self.forbidden, store_roots=[store],
+                reviewed_digests=[digest(row) for row in fresh_rows], lineage=self.lineage)
             self.assertTrue(consumer.validation["ok"], consumer.validation["errors"])
             affected = next(
                 row for row in consumer.rows if row["export_id"] == victim["export_id"]
@@ -1164,7 +1187,7 @@ class NodeExportTest(unittest.TestCase):
             self.assertIn("l1_not_accepted", affected["outcome"]["quarantine_reasons"])
             self.assertEqual(consumer.consumption["positive_count"], expected_positives)
             self.assertEqual(
-                consumer.report()["excluded_reason_counts"].get("quarantined"), 1)
+                consumer.report()["excluded_reason_counts"].get("quarantined"), len(r6_rows))
 
     def test_21_consumer_rejects_tampered_manifest_and_duplicate_rows(self):
         manifest_cases = (
@@ -1244,10 +1267,7 @@ class NodeExportTest(unittest.TestCase):
             shutil.copytree(self.export_dir, duplicate_dir)
             nodes_path = duplicate_dir / "nodes.jsonl"
             lines = nodes_path.read_text(encoding="utf-8").splitlines()
-            positive_line = next(
-                line for line in lines
-                if json.loads(line)["outcome"]["label"] == "positive_candidate"
-            )
+            positive_line = lines[0]
             duplicate_id = json.loads(positive_line)["export_id"]
             nodes_path.write_text("\n".join([positive_line, *lines]) + "\n",
                                   encoding="utf-8")
@@ -1417,8 +1437,9 @@ class NodeExportTest(unittest.TestCase):
             self.assertEqual(len(l0_rows), 1)
             row = l0_rows[0]
             self.assertEqual(row["outcome"]["business_status"], "ABANDONED")
-            self.assertEqual(row["outcome"]["label"], "stopped")
+            self.assertEqual(row["outcome"]["label"], "quarantine")
             self.assertIs(row["outcome"]["positive_candidate"], False)
+            self.assertIn("fixed_template_control", row["outcome"]["quarantine_reasons"])
             self.assertEqual(row["provenance"]["abandoned_reason"], "no authorized source")
             self.assertNotIn("l0_not_woken", row["outcome"]["quarantine_reasons"])
             self.assertEqual(node_export.validate_node_row(row), [])
@@ -1428,3 +1449,226 @@ class NodeExportTest(unittest.TestCase):
             self.assertEqual(consumption["positive_count"], expected)
             self.assertNotIn(row["export_id"],
                              {item["export_id"] for item in consumption["positive_rows"]})
+
+class LineageExportInterfaceTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+
+    def _registry(self, name="registry.sqlite"):
+        registry = LineageRegistry(self.root / name)
+        registry.register_source("lineage-source", language="Python",
+                                 evidence_ref="lineage-source-evidence")
+        registry.register_family("lineage-family", language="Python",
+                                 evidence_ref="lineage-family-evidence")
+        return registry
+
+    def _row(self, registry, *, task_id="lineage-task", layer="L2", round_no=1,
+             feedback_ref=None, positive=True):
+        resolved = registry.resolve_group(run_id="lineage-run", root_task_id=task_id)
+        basis = copy.deepcopy(resolved["group_basis"])
+        if not basis.get("split") and resolved.get("history"):
+            basis["split"] = resolved["history"][0]
+        row_kind = "local_implementation" if layer == "L3" else "initial_judgment"
+        validator_kind = node_export._SUPERVISION_CHECKS[layer]
+        row = {
+            "schema_version": node_export.SCHEMA_VERSION,
+            "schema": node_export.GUARDED_ROLE_VIEW_SCHEMA,
+            "export_id": node_export.export_id_for(
+                run_id="lineage-run", layer=layer, root_task_id=task_id,
+                node_id="node-1", invocation_key="inv-1", round_no=round_no, attempt_no=1),
+            "run_id": "lineage-run", "source_store": "lineage-test-store",
+            "root_task_id": task_id, "group_id": resolved["group_id"],
+            "group_split": basis.get("split") or node_export.split_for_group(resolved["group_id"]),
+            "group_basis": basis, "lineage_refs": resolved["lineage_refs"] or ["lineage-registry:test"],
+            "layer": layer, "role": layer, "row_kind": row_kind,
+            "node_id": "node-1", "work_item_id": "work-1",
+            "round": round_no, "attempt": 1, "invocation_id": "inv-1",
+            "call_id": "1", "feedback_ref": feedback_ref,
+            "input_refs": ["input-ref"], "output_refs": ["output-ref"],
+            "validator_refs": ["validator-ref"],
+            "request_ref": "a" * 64, "response_ref": "b" * 64,
+            "input": {"goal": "reviewed local contract"},
+            "output": {"raw": {"bind": {"amount": 7}}},
+            "validator": {"kind": validator_kind, "verdict": "PASS"},
+            "provenance": {
+                "source_kind": "autonomous_model", "candidate_id": "candidate:1",
+                "decision": "bind", "view": "guarded_role_supervision",
+            },
+            "outcome": {
+                "task_outcome": "PASS", "label": "positive_candidate",
+                "positive_candidate": True, "business_status": "PASS",
+                "node_closed": True, "validator_verdict": "PASS",
+                "quarantine_reasons": [],
+            },
+            **node_export.BOUNDARY,
+            "export_scope": node_export.ISOLATED_PREVIEW, "review_only": True,
+            "origin_class": "autonomous_model",
+            "source_inheritance": {
+                "status": "verified", "formal_training_allowed": False,
+                "positive_supervision_allowed": True, "training_prohibited": False,
+            },
+            "supervision": {"eligible": True, "target": "output.raw"},
+            "loss_policy": node_export._preview_loss_policy(),
+        }
+        if not positive:
+            row["provenance"]["source_kind"] = "offline_scripted"
+            row["origin_class"] = "scripted_or_mock"
+            row["source_inheritance"] = {
+                "status": "verified", "formal_training_allowed": False,
+                "positive_supervision_allowed": False, "training_prohibited": True,
+            }
+            row["outcome"].update(label="quarantine", positive_candidate=False,
+                                  quarantine_reasons=["scripted_or_mock"])
+            row["supervision"] = {"eligible": False}
+        row["row_digest"] = node_export._role_row_digest(row)
+        return row
+
+    def test_lineage_registry_cross_root_grouping_conflicts_and_readback(self):
+        registry = self._registry()
+        first = registry.register_task(
+            "lineage-root-a", run_id="run-a", source_ref="lineage-source",
+            family_ref="lineage-family", language="Python", evidence_ref="evidence-a",
+        )
+        second = registry.register_task(
+            "lineage-root-b", run_id="run-b", source_ref="lineage-source",
+            family_ref="lineage-family", language="Chinese", evidence_ref="evidence-b",
+        )
+        self.assertEqual(first["group_id"], second["group_id"])
+        self.assertEqual(node_export.group_id_for(
+            "lineage-root-a", source_ref="lineage-source",
+            family_ref="lineage-family", language="Python"),
+            node_export.group_id_for(
+                "lineage-root-b", source_ref="lineage-source",
+                family_ref="lineage-family", language="Chinese"))
+        resolved = registry.resolve_group(root_task_id="lineage-root-a")
+        self.assertTrue(resolved["basis_complete"])
+        self.assertEqual(resolved["group_basis"]["languages"], ["Chinese", "Python"])
+        usage = registry.record_usage(component_ref=first["component_id"], split="train",
+                                      evidence_ref="usage-train")
+        self.assertEqual(usage["history"], ["train"])
+        with self.assertRaises(LineageConflictError) as caught:
+            registry.record_usage(component_ref=second["component_id"], split="test",
+                                  evidence_ref="usage-test")
+        self.assertEqual(caught.exception.reason_code, "lineage_split_conflict")
+        # Cross-split component merge is isolated.
+        registry.register_source("lineage-source-b", evidence_ref="evidence-sb")
+        registry.register_family("lineage-family-b", evidence_ref="evidence-fb")
+        other = registry.register_task(
+            "lineage-root-c", run_id="run-c", source_ref="lineage-source-b",
+            family_ref="lineage-family-b", evidence_ref="evidence-c",
+        )
+        registry.record_usage(component_ref=other["component_id"], split="test",
+                              evidence_ref="usage-test-b")
+        with self.assertRaises(LineageConflictError):
+            registry.register_task(
+                "lineage-root-merge", run_id="run-merge", source_ref="lineage-source",
+                family_ref="lineage-family-b", evidence_ref="evidence-merge",
+            )
+        readback = registry.readback()
+        self.assertTrue(readback["ok"])
+        self.assertEqual(len(readback["conflicts"]), 2)
+        self.assertEqual(readback["event_count"], 11)
+        # Missing usage history remains unverified for a trusted consumer index.
+        registry.register_source("lineage-source-c", evidence_ref="evidence-sc")
+        registry.register_family("lineage-family-c", evidence_ref="evidence-fc")
+        nohist = registry.register_task(
+            "lineage-root-nohist", run_id="run-nohist",
+            source_ref="lineage-source-c", family_ref="lineage-family-c",
+            evidence_ref="evidence-nohist",
+        )
+        index = registry.trusted_index()
+        errors = index.row_errors([{
+            "export_id": "nohist-row", "root_task_id": "lineage-root-nohist",
+            "group_id": nohist["group_id"], "group_split": "train",
+        }])
+        self.assertEqual(errors, {"nohist-row": "lineage_history_unverified"})
+        self.assertEqual(index.group_id_by_task["lineage-root-a"],
+                         index.group_id_by_task["lineage-root-b"])
+        # Raw DB tampering fails the guarded readback.
+        tampered = self.root / "tampered.sqlite"
+        shutil.copy2(registry.path, tampered)
+        db = sqlite3.connect(tampered)
+        try:
+            db.execute("UPDATE tasks SET evidence_ref='tampered' WHERE root_task_id='lineage-root-a'")
+            db.commit()
+        finally:
+            db.close()
+        with self.assertRaisesRegex(LineageRegistryError, "integrity_error"):
+            LineageRegistry(tampered, create=False).readback()
+
+    def test_guarded_role_view_consumer_gates_and_row_digest(self):
+        registry = self._registry()
+        receipt = registry.register_task(
+            "lineage-task", run_id="lineage-run", source_ref="lineage-source",
+            family_ref="lineage-family", evidence_ref="task-evidence",
+        )
+        registry.record_usage(component_ref=receipt["component_id"], split="train",
+                              evidence_ref="usage-evidence")
+        row = self._row(registry)
+        self.assertEqual(node_export.validate_node_row(row), [])
+        lineage = registry.trusted_index()
+        preview = node_export.consume_rows(
+            [row], scope=node_export.ISOLATED_PREVIEW,
+            reviewed_digests=[digest(row)], lineage=lineage,
+        )
+        self.assertEqual(preview["positive_count"], 1)
+        self.assertEqual(preview["training_positive_count"], 0)
+        wrong = node_export.consume_rows(
+            [row], scope=node_export.ISOLATED_PREVIEW,
+            reviewed_digests=["0" * 64], lineage=lineage,
+        )
+        self.assertEqual(wrong["positive_count"], 0)
+        self.assertIn("preview_review_not_authorized", wrong["excluded_reason_counts"])
+        formal = node_export.consume_rows(
+            [row], scope=node_export.FORMAL_TRAINING,
+            reviewed_digests=[digest(row)], lineage=lineage,
+        )
+        self.assertEqual(formal["positive_count"], 0)
+        for reason in ("FORMAL_TRAINING_NOT_ADMITTED", "review_only_forbidden",
+                       "training_ineligible"):
+            self.assertIn(reason, formal["excluded_reason_counts"])
+        missing = node_export.consume_rows(
+            [row], scope=node_export.ISOLATED_PREVIEW,
+            reviewed_digests=[digest(row)],
+        )
+        self.assertEqual(missing["positive_count"], 0)
+        self.assertIn("lineage_history_unverified", missing["excluded_reason_counts"])
+        tampered = copy.deepcopy(row)
+        tampered["outcome"].update(label="negative_local_failure", positive_candidate=False,
+                                   validator_verdict="FAIL")
+        self.assertIn("row_digest_mismatch", node_export.validate_node_row(tampered))
+        self.assertEqual(node_export.consume_rows(
+            [tampered], scope=node_export.ISOLATED_PREVIEW,
+            reviewed_digests=[digest(tampered)], lineage=lineage,
+        )["positive_count"], 0)
+        duplicate = node_export.consume_rows(
+            [row, row], scope=node_export.ISOLATED_PREVIEW,
+            reviewed_digests=[digest(row)], lineage=lineage,
+        )
+        self.assertEqual(duplicate["positive_count"], 0)
+        self.assertIn("duplicate_export_id", duplicate["excluded_reason_counts"])
+        audit = {"schema": node_export.GUARDED_ROW_SCHEMA, "export_id": row["export_id"]}
+        self.assertEqual(node_export.validate_node_row(audit),
+                         ["guarded_audit_not_training_row"])
+        audit_consumed = node_export.consume_rows(
+            [audit], scope=node_export.ISOLATED_PREVIEW,
+            reviewed_digests=[digest(audit)], lineage=lineage,
+        )
+        self.assertEqual(audit_consumed["positive_count"], 0)
+        self.assertIn("guarded_audit_not_training_row",
+                      audit_consumed["excluded_reason_counts"])
+        renamed = copy.deepcopy(audit)
+        renamed["schema"] = node_export.GUARDED_ROLE_VIEW_SCHEMA
+        self.assertTrue(node_export.validate_node_row(renamed))
+        self.assertEqual(node_export.consume_rows(
+            [renamed], scope=node_export.ISOLATED_PREVIEW,
+            reviewed_digests=[digest(renamed)], lineage=lineage,
+        )["positive_count"], 0)
+        with self.assertRaisesRegex(PermissionError, "FORMAL_TRAINING_NOT_ADMITTED"):
+            node_export.export_guarded_role_supervision(
+                self.root, self.root / "unused",
+                run_id="lineage-run", task_id="lineage-task",
+                export_scope=node_export.FORMAL_TRAINING,
+            )

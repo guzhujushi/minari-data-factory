@@ -66,7 +66,9 @@ def prompt(view, language):
 
 
 def scoring_input(view, language, role, projected, candidate):
-    keys = ("goal", "behavior", "boundary", "scope", "dependencies", "local_checks")
+    keys = ("goal", "behavior", "boundary", "scope", "dependencies", "local_checks",
+            "requirements", "constraints", "obligations", "inputs", "outputs",
+            "requested_fact", "question", "lookup_status", "observation", "tools")
     local = {key: projected[key] for key in keys if key in projected}
     if "frozen_requirements" in projected:
         local["user_requirements"] = projected["frozen_requirements"]["text"]
@@ -91,6 +93,14 @@ def verification(checks, needed):
 
 
 def ranked(candidate):
+    """Return the deterministic formal rank, never for R3 hypotheses.
+
+    Hard independent verification is a prerequisite. R3 requirement scores are
+    retained as auxiliary records but do not enter formal ranking, candidate
+    selection, sampling triggers or feedback revisions.
+    """
+    if candidate.get("requirement_level") == "R3":
+        return None
     if candidate["verification"] != "PASS":
         return None
     means = [candidate["scores"].get(view, {}).get("aggregate") for view in ("alignment", "quality")]
@@ -100,9 +110,17 @@ def ranked(candidate):
 
 
 def choose(candidates):
+    """Choose one candidate deterministically under an explicit policy.
+
+    Multiple independently passing candidates are ordered by alignment then
+    quality, with candidate identity as the final deterministic tie-break. The
+    policy, not a soft score alone, owns selection. Unselected candidates stay
+    preserved and are never labelled as errors.
+    """
     ranked_candidates = [candidate for candidate in candidates if ranked(candidate) is not None]
     if ranked_candidates:
-        return max(ranked_candidates, key=ranked), "independent_pass_then_alignment_quality"
+        selected = max(ranked_candidates, key=lambda item: (ranked(item), item["id"]))
+        return selected, "independent_pass_then_alignment_quality_then_candidate_id"
     passing = next((item for item in candidates if item["verification"] == "PASS"), None)
     return (passing, "independent_pass_without_complete_ratings") if passing else (
         candidates[0], "original_action_without_passing_alternative"
@@ -124,18 +142,28 @@ def error_kind(error):
 
 
 def run(runtime, graph, node, role, work, visible, initial, *, adapt, check, policy, language,
-        origin_ref, action):
+        origin_ref, action, verify=None, same_action=None, required_checks=None):
     task_id = graph.task_id
     node_id = node.node_id
     batch = initial[2]
     state = digest([runtime.run_id, task_id, node_id, work["work_item_id"], graph.revision,
                     work["node_version"], visible, origin_ref])
-    needed = set(node.verification_conditions).union(*(duty.checks for duty in node.obligations))
+    needed = (set(required_checks) if required_checks is not None else
+              set(node.verification_conditions).union(*(duty.checks for duty in node.obligations)))
+    try:
+        origin_record = runtime.store.read(origin_ref)
+        requirement_level = origin_record.get("level") if isinstance(origin_record, dict) else None
+    except (KeyError, OSError, TypeError, ValueError):
+        requirement_level = None
+    if requirement_level not in ("R0", "R1", "R2", "R3"):
+        requirement_level = None
+    decision_eligible = requirement_level != "R3"
 
     def emit(name, **payload):
         runtime._event(task_id, node_id, "C4_" + name, batch=batch, state=state, role=role,
                        node_version=work["node_version"], graph_revision=work["graph_revision"],
-                       work_item_id=work["work_item_id"], origin_ref=origin_ref, **payload)
+                       work_item_id=work["work_item_id"], origin_ref=origin_ref,
+                       requirement_level=requirement_level, **payload)
 
     attempt_count = 0
 
@@ -154,13 +182,16 @@ def run(runtime, graph, node, role, work, visible, initial, *, adapt, check, pol
 
     def evaluate(call, *, parent=None):
         raw, output, invocation, candidate, _ = call
-        same_action = action in raw and (
-            role != "L2" or raw.get("implement") == initial[0].get("implement")
-        )
+        if same_action is not None:
+            matches = bool(same_action(initial[0], raw, output))
+        else:
+            matches = action in raw and (
+                role != "L2" or raw.get("implement") == initial[0].get("implement")
+            )
         checks, reason = {}, "different_action"
-        if same_action:
+        if matches:
             try:
-                observed = check(output)
+                observed = verify(raw, output) if verify is not None else check(output)
                 for item in observed.values():
                     if item["verdict"] not in ("PASS", "FAIL", c6.UNKNOWN):
                         raise ValueError("unknown independent verification status")
@@ -178,7 +209,7 @@ def run(runtime, graph, node, role, work, visible, initial, *, adapt, check, pol
         emit("CANDIDATE", invocation_id=invocation, candidate_id=candidate, verification_ref=proof,
              verification=verdict, parent_id=parent, negative_sample=False)
         scores = {}
-        if same_action:
+        if matches:
             for view in DIMENSIONS:
                 def prepare(projected):
                     return scoring_input(view, language, role, projected, raw)
@@ -187,7 +218,8 @@ def run(runtime, graph, node, role, work, visible, initial, *, adapt, check, pol
                                           adapt=lambda response: checked_rating(view, response))
                 record = {"view": view, "candidate_id": candidate, "verification_ref": proof,
                           "status": c6.UNKNOWN, "failure": failure, "ratings": None, "scoring_attempt": attempt_ref,
-                          "aggregate": None, "label_invocation_id": None, **c6.BOUNDARY}
+                          "aggregate": None, "label_invocation_id": None,
+                          "auxiliary_only": not decision_eligible, **c6.BOUNDARY}
                 if scored is not None:
                     ratings, aggregate, score_id, _, _ = scored
                     record.update(ratings=ratings, aggregate=aggregate, label_invocation_id=score_id)
@@ -198,16 +230,21 @@ def run(runtime, graph, node, role, work, visible, initial, *, adapt, check, pol
                 scores[view] = record
                 emit("SCORE", candidate_id=candidate, view=view, status=record["status"],
                      score_ref=runtime.store.artifact(record))
-        return {"call": call, "id": candidate, "verification": verdict, "scores": scores}
+        return {"call": call, "id": candidate, "verification": verdict, "scores": scores,
+                "requirement_level": requirement_level, "decision_eligible": decision_eligible}
 
     emit("BATCH", action=action, language=language, candidate_limit=policy.max_candidates,
-         revision_limit=policy.max_revisions)
+         revision_limit=policy.max_revisions, decision_eligible=decision_eligible)
     candidates = [evaluate(initial)]
     parent = candidates[0]
     rank = ranked(parent)
-    should_sample = parent["verification"] == "FAIL" or (rank is not None and min(rank) < policy.quality_floor)
+    should_sample = decision_eligible and (
+        parent["verification"] == "FAIL" or (rank is not None and min(rank) < policy.quality_floor)
+    )
     if not should_sample:
-        emit("CONDITION", status="SKIPPED", reason="no_passing_low_score_or_independent_failure")
+        emit("CONDITION", status="SKIPPED",
+             reason=("requirement_level_auxiliary_only" if not decision_eligible
+                     else "no_passing_low_score_or_independent_failure"))
     elif policy.max_candidates == 1:
         emit("CONDITION", status="SKIPPED", reason="candidate_budget_exhausted")
     else:
@@ -261,11 +298,19 @@ def reconcile(read, calls, events, *, origin_ref):
     audit = [event for event in events if event["event"].startswith("C4_")]
     if not audit:
         return [], {}
+    origin_level = None
+    if origin_ref is not None:
+        try:
+            origin_record = read(origin_ref)
+            origin_level = origin_record.get("level") if isinstance(origin_record, dict) else None
+        except (KeyError, OSError, TypeError, ValueError):
+            origin_level = None
     by_call = {call["invocation_id"]: call for call in calls}
     batches = {}
     candidates = {}
     score_calls = set()
     stopped_attempts = {}
+    batch_state = {}
     for event in audit:
         kind = event["event"]
         if "batch" not in event:
@@ -276,12 +321,26 @@ def reconcile(read, calls, events, *, origin_ref):
         if kind == "C4_BATCH":
             if batch_id in batches or batch_id not in by_call:
                 raise ValueError("duplicate or unbound candidate batch")
+            if not all(key in event for key in (
+                "action", "language", "candidate_limit", "revision_limit", "decision_eligible",
+            )):
+                raise ValueError("candidate batch lacks frozen policy fields")
+            if (origin_level is not None
+                    and event.get("requirement_level") != origin_level):
+                raise ValueError("candidate batch requirement level differs from frozen origin")
             batches[batch_id] = dict(event)
+            batch_state[batch_id] = {
+                "choices": [], "selected": [], "exposures": {},
+                "feedback": {}, "reverified": {}, "candidate_events": [],
+                "feedback_required": set(),
+            }
         batch = batches[batch_id]
         if any(event[key] != batch[key] for key in (
             "state", "node_id", "node_version", "graph_revision", "work_item_id", "role",
         )) or event["origin_ref"] != origin_ref:
             raise ValueError("candidate event differs from frozen state")
+        if event.get("requirement_level") != batch.get("requirement_level"):
+            raise ValueError("candidate event differs from batch requirement level")
         if kind == "C4_ATTEMPT_STOPPED":
             if event["scoring_attempt"] in stopped_attempts:
                 raise ValueError("duplicate stopped scoring attempt")
@@ -315,7 +374,12 @@ def reconcile(read, calls, events, *, origin_ref):
                     raise ValueError("independent sample has a feedback parent")
             if request != read(initial["request_ref"]):
                 raise ValueError("candidate did not use the same base projection")
-            candidates[candidate] = {**event, "scores": {}, "call": item, "proof": proof}
+            candidates[candidate] = {
+                **event, "scores": {}, "call": item, "proof": proof,
+                "requirement_level": batch.get("requirement_level"),
+                "decision_eligible": batch.get("decision_eligible"),
+            }
+            batch_state[batch_id]["candidate_events"].append(candidate)
         elif kind == "C4_SCORE":
             candidate = candidates[event["candidate_id"]]
             view = event["view"]
@@ -355,31 +419,79 @@ def reconcile(read, calls, events, *, origin_ref):
             candidate = candidates[event["candidate_id"]]
             if candidate["batch"] != batch_id:
                 raise ValueError("candidate assigned to the wrong batch")
+            state = batch_state[batch_id]
             if kind == "C4_EXPOSURE":
-                if event["negative_sample"] is not False or "selected" in candidate:
+                if (event["negative_sample"] is not False
+                        or candidate["candidate_id"] in state["exposures"]
+                        or "selected" in candidate):
                     raise ValueError("exposure cannot assign negative labels or duplicate candidates")
                 candidate["selected"] = event["selected"]
+                state["exposures"][candidate["candidate_id"]] = event["selected"]
             elif kind == "C4_FEEDBACK":
+                if candidate["candidate_id"] in state["feedback"]:
+                    raise ValueError("duplicate C4_FEEDBACK for candidate")
                 Draft202012Validator(GUIDANCE).validate(read(event["feedback_ref"]))
                 candidate["feedback_ref"] = event["feedback_ref"]
+                state["feedback"][candidate["candidate_id"]] = event["feedback_ref"]
+                state["feedback_required"].add(candidate["candidate_id"])
+            elif kind == "C4_CHOICE":
+                if state["choices"]:
+                    raise ValueError("duplicate C4_CHOICE in candidate batch")
+                eligible = [candidates[item] for item in state["candidate_events"]
+                            if item in candidates]
+                expected, expected_basis = choose(eligible)
+                if (event["candidate_id"] != expected["candidate_id"]
+                        or event["basis"] != expected_basis):
+                    raise ValueError("C4_CHOICE differs from deterministic candidate selection")
+                state["choices"].append(event)
             elif kind == "C4_REVERIFIED":
+                if candidate["candidate_id"] in state["reverified"]:
+                    raise ValueError("duplicate C4_REVERIFIED for candidate")
                 parent = candidates[event["parent_id"]]
                 if (event["status"] != candidate["verification"] or parent["batch"] != batch_id
                         or candidate["parent_id"] != parent["candidate_id"]
+                        or parent["candidate_id"] not in state["feedback"]
                         or event["preference_accepted"] != revise_is_better(candidate, parent)):
                     raise ValueError("revision comparison does not reconcile")
+                state["reverified"][candidate["candidate_id"]] = event
+                state["feedback_required"].discard(parent["candidate_id"])
             elif kind == "C4_SELECTED":
-                if ("final_selection" in batch or candidate.get("selected") is not True
+                if state["selected"]:
+                    raise ValueError("duplicate C4_SELECTED in candidate batch")
+                if (candidate.get("selected") is not True
                         or event["verification"] != candidate["verification"]
                         or event["invocation_id"] != candidate["invocation_id"]):
                     raise ValueError("selection does not reconcile")
                 batch["final_selection"] = candidate["candidate_id"]
+                state["selected"].append(event)
 
     for batch_id, batch in batches.items():
+        state = batch_state[batch_id]
         grouped = [item for item in candidates.values() if item["batch"] == batch_id]
-        if "final_selection" in batch and (
-            sum(item.get("selected") is True for item in grouped) != 1
-            or any("selected" not in item for item in grouped)
-        ):
+        if len(state["choices"]) != 1:
+            raise ValueError("candidate batch requires exactly one C4_CHOICE")
+        if len(state["selected"]) != 1 or "final_selection" not in batch:
+            raise ValueError("candidate batch requires exactly one C4_SELECTED")
+        if set(state["exposures"]) != {item["candidate_id"] for item in grouped}:
+            raise ValueError("candidate batch exposure set is incomplete")
+        if sum(item.get("selected") is True for item in grouped) != 1:
             raise ValueError("candidate dispositions differ from final selection")
+        if any("selected" not in item for item in grouped):
+            raise ValueError("candidate batch lacks exposure disposition")
+        for candidate_id in state["feedback_required"]:
+            stopped = any(item["batch"] == batch_id and item["purpose"] == "refine"
+                          for item in stopped_attempts.values())
+            if not stopped:
+                raise ValueError("C4_FEEDBACK lacks C4_REVERIFIED or stopped refine attempt")
+        choice_id = state["choices"][0]["candidate_id"]
+        current = choice_id
+        accepted = {parent: child for child, event in state["reverified"].items()
+                    if event["preference_accepted"] is True for parent in [event["parent_id"]]}
+        while current in accepted:
+            following = accepted[current]
+            if following in [current]:
+                raise ValueError("revision preference cycle")
+            current = following
+        if batch["final_selection"] != current:
+            raise ValueError("C4_SELECTED is not the accepted descendant of C4_CHOICE")
     return audit, candidates

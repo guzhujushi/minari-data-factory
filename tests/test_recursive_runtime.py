@@ -1,6 +1,7 @@
 """Scripted role/1 development probes. All teacher exchanges are local."""
 
 from collections import Counter
+from contextlib import closing
 from dataclasses import replace
 import json
 import os
@@ -12,6 +13,7 @@ from unittest.mock import patch
 from behavior_proto.reverse_ast import elaborate_reverse
 
 from data_factory.common.storage import Store
+from data_factory import or_selection
 from data_factory.core02a_smoke import ScriptedTeacher
 from data_factory.l0_recovery import L0RecoveryError
 from data_factory.l1_decomposer import CRITERIA
@@ -159,6 +161,147 @@ class RecursiveRuntimeTests(unittest.TestCase):
             self.assertEqual(runtime.run(entry), "VERIFIED")
             self.assertEqual(len(runtime.queue.graphs.load(entry).nodes), 1)
             self.record(runtime, entry)
+
+
+    def test_or_base_runtime_shares_gate_for_unique_multi_and_authorized_choices(self):
+        def run_or(task, *, mode, decision=None, profiles=None):
+            duty = f"or-duty-{task}"
+            root_goal = f"OR root {task}"
+            left_goal = f"OR left {task}"
+            right_goal = f"OR right {task}"
+            self.prepare_proofs(root_goal)
+            self.expected[root_goal] = 7
+            self.expected[left_goal] = 7
+            self.expected[right_goal] = 7
+            node = Node(
+                "root", root_goal, Scope(("project",), ()), ("check",), GLOBAL,
+                outputs=(Port("amount", "integer"),),
+                obligations=(Obligation(
+                    duty, "Choose one verified alternative.", mode="OR",
+                    checks=("check",), allocation="pending",
+                ),),
+            )
+
+            def script(role, visible):
+                if "requirements" in visible:
+                    return {"split": {
+                        "left": part(left_goal, duty),
+                        "right": part(right_goal, duty),
+                    }}
+                if role == "L0" or "requested_fact" in visible:
+                    return {"clarify": "Unselected branch stays waiting."}
+                goal = (visible.get("goal") or {}).get("contract")
+                if mode == "unique" and goal == right_goal:
+                    return {"ask": {"question": "The unselected branch needs a fact."}}
+                return {"bind": {"amount": 7}}
+
+            runtime = self.runtime(
+                script, or_selection_decision=decision,
+                or_resource_profiles=profiles,
+            )
+            runtime.start(task, node, requirements=f"Public OR requirements for {task}.",
+                          entry="L1")
+            status = runtime.run(task)
+            return runtime, status, root_goal, left_goal, right_goal, duty
+
+        runtime, status, root_goal, left_goal, right_goal, duty = run_or(
+            "or-base-unique", mode="unique",
+        )
+        self.assertEqual(status, "VERIFIED", runtime.events("or-base-unique")[-8:])
+        graph = runtime.queue.graphs.load("or-base-unique")
+        root = next(node for node in graph.nodes if node.node_id == graph.root_id)
+        by_goal = {node.contract: node for node in graph.nodes}
+        events = runtime.events("or-base-unique")
+        selection_events = [e for e in events if e["event"] == "OR_SELECTION"]
+        self.assertEqual(len(selection_events), 1)
+        credential = self.store.read(selection_events[0]["credential_ref"])
+        self.assertEqual(credential["policy"], "runtime.unique_legal_candidate")
+        self.assertEqual(credential["selected_node_id"], by_goal[left_goal].node_id)
+        or_selection.validate_selection_credential(
+            graph, root, root.obligations[0], credential, run_id=runtime.run_id,
+        )
+        receipt = self.store.read(next(
+            e["receipt_ref"] for e in events if e["event"] == "ROOT_VERIFIED"
+        ))
+        self.assertEqual(receipt["root_obligations"][0]["selected_child"],
+                         by_goal[left_goal].node_id)
+        self.assertEqual(graph.composition_contributors(
+            graph.root_id, selections={graph.root_id: {duty: by_goal[left_goal].node_id}},
+        ), [by_goal[left_goal].node_id])
+
+        runtime, status, root_goal, left_goal, right_goal, duty = run_or(
+            "or-base-multi", mode="multi",
+        )
+        self.assertEqual(status, "STRATEGY_UNCOVERED")
+        events = runtime.events("or-base-multi")
+        self.assertTrue(any(e["event"] == "OR_SELECTION_STRATEGY_UNCOVERED"
+                            for e in events))
+        self.assertFalse(any(e["event"] in ("OR_SELECTION", "ROOT_VERIFIED", "REJECTED")
+                             for e in events))
+        graph = runtime.queue.graphs.load("or-base-multi")
+        self.assertIsNone(graph.evidence_for(graph.root_id))
+        states = {item["node_id"]: item["status"]
+                  for item in runtime.queue.nodes("or-base-multi")}
+        self.assertEqual(sum(value == "VERIFIED" for value in states.values()), 2)
+        self.assertNotIn("FAILED_TERMINAL", states.values())
+        with closing(self.store.connect()) as db:
+            count = db.execute(
+                "SELECT COUNT(*) FROM recursive_or_selections WHERE run_id=? AND task_id=?",
+                (runtime.run_id, "or-base-multi"),
+            ).fetchone()[0]
+        self.assertEqual(count, 0)
+
+        for owner in ("L2", "L1"):
+            task = f"or-base-{owner.lower()}"
+            def decide(request, owner=owner):
+                ranked = sorted(item["node_id"] for item in request["candidates"])
+                return {"decided_by": owner,
+                        "selected_node_id": ranked[-1] if owner == "L1" else ranked[0],
+                        "basis": f"{owner} reviewed the verified OR alternatives."}
+            runtime, status, root_goal, left_goal, right_goal, duty = run_or(
+                task, mode="multi", decision=decide,
+            )
+            self.assertEqual(status, "VERIFIED", runtime.events(task)[-8:])
+            graph = runtime.queue.graphs.load(task)
+            root = next(node for node in graph.nodes if node.node_id == graph.root_id)
+            events = runtime.events(task)
+            credential = self.store.read(next(
+                e["credential_ref"] for e in events if e["event"] == "OR_SELECTION"
+            ))
+            self.assertEqual((credential["decided_by"], credential["decision_owner"],
+                              credential["policy"]),
+                             (owner, owner, or_selection.DECIDED_POLICY[owner]))
+            or_selection.validate_selection_credential(
+                graph, root, root.obligations[0], credential, run_id=runtime.run_id,
+            )
+            receipt = self.store.read(next(
+                e["receipt_ref"] for e in events if e["event"] == "ROOT_VERIFIED"
+            ))
+            self.assertEqual(receipt["root_obligations"][0]["selected_child"],
+                             credential["selected_node_id"])
+
+        def profiles(request):
+            ranked = sorted(item["node_id"] for item in request["candidates"])
+            return {ranked[0]: {"cost": 2, "latency": 2},
+                    ranked[1]: {"cost": 1, "latency": 5}}
+        runtime, status, root_goal, left_goal, right_goal, duty = run_or(
+            "or-base-resource", mode="multi", profiles=profiles,
+        )
+        self.assertEqual(status, "VERIFIED", runtime.events("or-base-resource")[-8:])
+        graph = runtime.queue.graphs.load("or-base-resource")
+        root = next(node for node in graph.nodes if node.node_id == graph.root_id)
+        credential = self.store.read(next(
+            e["credential_ref"] for e in runtime.events("or-base-resource")
+            if e["event"] == "OR_SELECTION"
+        ))
+        self.assertEqual((credential["policy"], credential["decided_by"],
+                          credential["selected_node_id"]),
+                         ("runtime.resource_policy", "runtime",
+                          sorted(node.node_id for node in graph.nodes
+                                 if node.parent_id == graph.root_id)[1]))
+        or_selection.validate_selection_credential(
+            graph, root, root.obligations[0], credential, run_id=runtime.run_id,
+        )
 
     def test_t1_interaction(self):
         runtime = self.runtime(lambda role, visible: {"clarify": "Which amount is needed?"})

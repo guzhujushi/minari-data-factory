@@ -12,12 +12,18 @@ from behavior_proto.validator import validate as validate_behavior
 
 from .common.schema import canonical, digest
 from . import recursive_primitives
-from .l0_recovery import L0Recovery
-from .l1_decomposer import L1Decomposer
+from .l0_recovery import L0Recovery, l2_gap_requested_fact
+from .l1_decomposer import CRITERIA, L1Decomposer
 from .l2_reasoner import L2Reasoner
-from .l3_composition import L3Composition
-from .node_graph import NodeEvidence
+from .l3_composition import L3Composition, L3CompositionError, implementation_binding
+from . import or_selection
+from .node_graph import (
+    NodeEvidence, atomicity_credential_errors, validate_atomicity_assessment,
+)
+from .or_selection import SelectionRejected, SelectionUncovered
 from .node_rounds import RoundBudget, RoundBudgetExceeded
+from .root_verification import verify_root
+from .failure_attribution import attribute_failure
 from .role_schema import (
     VERSION, decomposition_proposal, l0_answer, l0_input, l1_input, l1_proposal,
     l2_input, l2_output, l3_candidate, l3_input, validate_output,
@@ -36,6 +42,13 @@ CREATE TABLE IF NOT EXISTS recursive_events (
     event TEXT NOT NULL, payload TEXT NOT NULL, at REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS recursive_events_task ON recursive_events(run_id, task_id, id);
+CREATE TABLE IF NOT EXISTS recursive_or_selections (
+    id INTEGER PRIMARY KEY, run_id TEXT NOT NULL, task_id TEXT NOT NULL,
+    graph_revision INTEGER NOT NULL, node_id TEXT NOT NULL,
+    node_version INTEGER NOT NULL, obligation_id TEXT NOT NULL,
+    candidate_set_digest TEXT NOT NULL, credential_ref TEXT NOT NULL,
+    recorded_at REAL NOT NULL
+);
 """
 
 
@@ -103,6 +116,12 @@ class TeacherUnavailable(ValueError):
         self.category = category
 
 
+class RoleResponseSchemaError(ValueError):
+    """A model response violated its closed role wire schema."""
+
+    category = "PROTOCOL_SCHEMA"
+
+
 class RecursiveRuntime:
     """Drive one durable dispatch at a time with a local teacher adapter.
 
@@ -117,8 +136,15 @@ class RecursiveRuntime:
     def __init__(self, store, *, run_id, teacher, checker, limits=None,
                  assess_parts=None, project_artifacts=None, tools=None,
                  implementation_order=None, implementation_check=None, primitive_allowlist=None,
-                 primitive_projector=None):
+                 primitive_projector=None, or_selection_decision=None,
+                 or_resource_profiles=None):
+        for name, hook in (("or_selection_decision", or_selection_decision),
+                           ("or_resource_profiles", or_resource_profiles)):
+            if hook is not None and not callable(hook):
+                raise ValueError(name + " must be callable")
         self.store = store
+        self.or_selection_decision = or_selection_decision
+        self.or_resource_profiles = or_resource_profiles
         self.run_id = run_id
         self.teacher = teacher
         self.limits = limits or Limits()
@@ -147,7 +173,8 @@ class RecursiveRuntime:
             return results
 
         self.l2 = L2Reasoner(self.l1.rounds, checker=check_local, recursive=True,
-                             primitive_allowlist=primitive_allowlist)
+                             primitive_allowlist=primitive_allowlist,
+                             scoped_composition=self.guarded_entry)
         self.l3 = L3Composition(store, run_id=run_id, rounds=self.l1.rounds, queue=self.queue,
                                 max_claims=self.limits.max_node_rounds)
         with closing(store.connect()) as db, db:
@@ -251,6 +278,21 @@ class RecursiveRuntime:
                 purpose=None, candidate_batch=None):
         return self.teacher.decide(role, visible, max_tokens=max_bytes, timeout=seconds)
 
+    def _call_metering(self, invocation, visible, response, *, input_bytes, byte_proxy):
+        """Return optional token accounting; base role/1 runs retain byte proxy."""
+        return None
+
+    @staticmethod
+    def _failure_category(error):
+        category = getattr(error, "category", None)
+        if isinstance(category, str) and category:
+            return category
+        if isinstance(error, ValidationError):
+            return "PROTOCOL_SCHEMA"
+        if isinstance(error, L3CompositionError):
+            return "BUSINESS_VALIDATION"
+        return "RUNTIME_REJECTION"
+
     def _validate_route(self, task_id, task):
         if bool(task["route_ref"]) != self.guarded_entry:
             raise ValueError("task must use its original guarded or offline entry")
@@ -294,8 +336,15 @@ class RecursiveRuntime:
                                 seconds=task["deadline"] - time(),
                                 **({"purpose": purpose, "candidate_batch": candidate_batch}
                                    if purpose is not None else {}))
-        tokens = input_tokens + len(canonical(response).encode())
-        byte_total = {"byte_proxy": tokens} if self.guarded_entry else {"tokens": tokens}
+        byte_tokens = input_tokens + len(canonical(response).encode())
+        metering = None
+        if self.guarded_entry:
+            metering = self._call_metering(
+                invocation, visible, response,
+                input_bytes=input_tokens, byte_proxy=byte_tokens,
+            )
+        accounted_tokens = (metering["budget_tokens"] if metering is not None else byte_tokens)
+        byte_total = {"byte_proxy": byte_tokens} if self.guarded_entry else {"tokens": accounted_tokens}
         raw_ref = self.store.artifact({
             "schema": self.wire_version, "role": role, "task_id": task_id, "node_id": node_id,
             "invocation_id": invocation, "candidate_id": candidate, "request": visible,
@@ -303,31 +352,41 @@ class RecursiveRuntime:
         })
         with closing(self.store.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            self.l1.rounds.settle_invocation(db, invocation, tokens=tokens)
+            self.l1.rounds.settle_invocation(
+                db, invocation, tokens=accounted_tokens, metering=metering,
+            )
             self._insert_event(db, task_id, node_id, "RETURNED", {
                 "role": role, "invoked": sequence, "raw_ref": raw_ref,
                 "invocation_id": invocation, **byte_total,
+                **({"metering": metering} if metering is not None else {}),
             })
-        if tokens - input_tokens > output_budget or time() >= task["deadline"]:
+        if (byte_tokens - input_tokens > output_budget
+                or accounted_tokens > input_tokens + output_budget
+                or time() >= task["deadline"]):
             raise Stopped("teacher exceeded token or time budget")
         try:
-            if purpose not in ("quality", "alignment"):
-                validate_output(role, response, version=self.wire_version)
+            if purpose not in ("quality", "alignment", "primitive_review"):
+                revision = role == "L1" and visible.get("revision")
+                validate_output(role, response, version=self.wire_version,
+                                entry="revision" if revision else "initial",
+                                trigger=revision["trigger"] if revision else None)
         except ValidationError as error:
-            raise ValueError(f"{role} response violates role Schema ({error.validator})") from error
-        if role in ("L1", "L2") and purpose not in ("quality", "alignment"):
+            raise RoleResponseSchemaError(
+                f"{role} response violates role Schema ({error.validator})"
+            ) from error
+        if role in ("L1", "L2") and purpose not in ("quality", "alignment", "primitive_review"):
             recursive_primitives.nomination_input(response, visible)
         adapted = adapt(response)
         metadata = {"uses", "scope", "primitives", "notes", "primitive_nomination"}
         if role == "L2":
             metadata.add("implement")
-        action = purpose if purpose in ("quality", "alignment") else next(
+        action = purpose if purpose in ("quality", "alignment", "primitive_review") else next(
             key for key in response if key not in metadata
         )
         self._event(task_id, node_id, "DECISION", role=role, action=action,
                     invocation_id=invocation, candidate_id=candidate, raw_ref=raw_ref,
                     adapted_ref=self.store.artifact(adapted), **envelope)
-        return response, adapted, invocation, candidate, tokens
+        return response, adapted, invocation, candidate, accounted_tokens
 
     def _reconcile_legacy_usage(self, task_id, events):
         calls = [event for event in events if event["event"] == "INVOKED" and "input_tokens" not in event]
@@ -353,6 +412,10 @@ class RecursiveRuntime:
             task = self._task(task_id)
             self._validate_route(task_id, task)
             if task["status"] != "ACTIVE":
+                if task["status"] == "VERIFIED" and self._current_root_receipt(
+                    self.queue.graphs.load(task_id),
+                ) is None:
+                    return "UNKNOWN"
                 return task["status"]
             if task["limits"] != canonical(asdict(self.limits)):
                 raise ValueError("resume requires the original budget limits")
@@ -363,15 +426,12 @@ class RecursiveRuntime:
             started = {item["id"]: item for item in events if item["event"] == "DISPATCH"}
             settled = {item["dispatch"] for item in events if item["event"] == "SETTLED"}
             for dispatch in sorted(started.keys() - settled):
-                if self.guarded_entry:
-                    item = started[dispatch]
-                    self._interrupt_claim(task_id, item["node_id"], "dispatch interrupted")
-                    self._event(task_id, item["node_id"], "SETTLED", dispatch=dispatch,
-                                outcome="INTERRUPTED", node_version=item["node_version"])
-                    return self._finish(task_id, item["node_id"], "INTERRUPTED", "dispatch interrupted")
                 self._settle_interruption(task_id, started[dispatch])
             events = self.events(task_id)
             if time() >= task["deadline"]:
+                if self.guarded_entry:
+                    for request in self.l0.pending_requests(task_id):
+                        self.l0.abandon(request["request_id"], reason="clarification expired", retry=False)
                 return self._finish(task_id, graph.root_id, "STOPPED_BUDGET", "time budget exhausted")
             self.queue.sync(task_id)
             for request in self.l0.pending_requests(task_id):
@@ -380,6 +440,12 @@ class RecursiveRuntime:
                                     retry=True)
             queue_nodes = self.queue.nodes(task_id)
             if graph.evidence_for(graph.root_id) is not None:
+                receipt = self._current_root_receipt(graph)
+                if receipt is None:
+                    return self._finish(task_id, graph.root_id, "UNKNOWN",
+                                        "current root verification receipt is unavailable")
+                self._event(task_id, graph.root_id, "ROOT_VERIFIED", receipt_ref=receipt,
+                            graph_revision=graph.revision)
                 return self._finish(task_id, graph.root_id, "VERIFIED", "root check evidence recorded")
             states = {item["node_id"]: item for item in queue_nodes}
             root_status = states[graph.root_id]["status"]
@@ -426,6 +492,18 @@ class RecursiveRuntime:
                     work = (self.queue.get(item["active_work_item_id"]) if item["status"] == "CLAIMED"
                             else self.queue.claim(worker="recursive", task_id=task_id, node_id=node.node_id))
                     self._advance(task, graph, node, work, events)
+            except SelectionUncovered as error:
+                # Strategy-uncovered is a safe settlement, not a business
+                # failure or an infrastructure interruption.  Keep the claimed
+                # work unrejected and let the terminal event carry the status.
+                outcome = self._finish(task_id, node.node_id,
+                                       or_selection.STRATEGY_UNCOVERED_STATUS, str(error))
+            except SelectionRejected as error:
+                self._event(task_id, node.node_id, "OR_SELECTION_REJECTED", reason=str(error))
+                self._event(task_id, node.node_id, "REJECTED", reason=str(error),
+                            category="RUNTIME_REJECTION")
+                outcome = self._finish(task_id, node.node_id, "UNKNOWN",
+                                       "or selection rejected: " + str(error))
             except (Stopped, RoundBudgetExceeded) as error:
                 if not self.guarded_entry:
                     self._fail_claim(work, str(error))
@@ -439,7 +517,25 @@ class RecursiveRuntime:
                         self.l3.cancel_implementation(item["work_item_id"], reason="local dispatch rejected")
                 if request and self.l0.get_request(request["request_id"])["status"] == "WAITING":
                     self.l0.abandon(request["request_id"], reason="L0 response rejected", retry=False)
-                self._event(task_id, node.node_id, "REJECTED", reason=str(error))
+                rejection = {}
+                if isinstance(error, L3CompositionError) and error.event_id is not None:
+                    rejection = {"l3_event_id": error.event_id, "graph_revision": graph.revision,
+                                 "node_version": graph.node_version(node.node_id)}
+                self._event(task_id, node.node_id, "REJECTED", reason=str(error),
+                            category=self._failure_category(error), **rejection)
+                attributed = attribute_failure(
+                    self._evidence, graph=graph,
+                    source_kind=("composition_conflict" if isinstance(error, L3CompositionError)
+                                 else "runtime_infrastructure"),
+                    responsible_node_id=(
+                        getattr(error, "responsible_node_id", None)
+                        if isinstance(error, L3CompositionError) else None
+                    ),
+                    evidence_refs=(),
+                )
+                self._event(task_id, node.node_id, "FAILURE_ATTRIBUTION",
+                            attribution_ref=self.store.artifact(attributed),
+                            status=attributed["status"], attributed_role=attributed["role"])
                 outcome = "PROGRESSED"
             else:
                 outcome = "PROGRESSED"
@@ -466,6 +562,14 @@ class RecursiveRuntime:
 
     def _advance(self, task, graph, node, work, events):
         task_id, node_id = graph.task_id, node.node_id
+        if node.atomicity.is_atomic and not any(
+            item["event"] == "ATOMICITY_CREDENTIAL" and item["node_id"] == node_id
+            and item["node_version"] == graph.node_version(node_id) for item in events
+        ):
+            ref = self._atomicity_credential(graph, node)
+            self._event(task_id, node_id, "ATOMICITY_CREDENTIAL", evidence_ref=ref,
+                        graph_revision=graph.revision, node_version=graph.node_version(node_id))
+        self._resolve_or_selections(task_id, graph, node)
         previous = self.l1.rounds.rounds(task_id, node_id)
         entry = task["entry"] if node_id == graph.root_id else "L2"
         if not previous and not graph.children_of(node_id) and entry == "L1" and not any(
@@ -505,19 +609,17 @@ class RecursiveRuntime:
     def _settle_interruption(self, task_id, dispatch):
         node_id = dispatch["node_id"]
         reason = "dispatch interrupted before settlement"
+        # A dispatch that created a hold may have stopped before it wrote
+        # its own settlement. Abandon only holds belonging to that dispatch's
+        # node version, including an explicit recovery dispatch's request.
         request_id = dispatch.get("request_id")
-        if request_id:
-            request = self.l0.get_request(request_id)
-            if request["status"] == "WAITING":
-                self.l0.abandon(request_id, reason=reason, retry=False)
-        else:
-            state = self.queue.get_node(task_id, node_id)
-            if (state["node_version"] == dispatch["node_version"]
-                    and state["active_work_item_id"]):
-                self._fail_claim(self.queue.get(state["active_work_item_id"]), reason)
-        for work in self.l3.works(task_id, node_id):
-            if work["status"] == "CLAIMED" and work["node_version"] == dispatch["node_version"]:
-                self.l3.cancel_implementation(work["work_item_id"], reason=reason)
+        for request in self.l0.pending_requests(task_id):
+            if (request["node_id"] == node_id and request["node_version"] == dispatch["node_version"]
+                    and (request_id is None or request["request_id"] == request_id)):
+                self.l0.abandon(request["request_id"], reason=reason, retry=False)
+        state = self.queue.get_node(task_id, node_id)
+        if state is not None and state["node_version"] == dispatch["node_version"]:
+            self._interrupt_claim(task_id, node_id, reason)
         self._event(task_id, node_id, "SETTLED", dispatch=dispatch["id"], outcome="INTERRUPTED",
                     node_version=dispatch.get("node_version"))
 
@@ -581,6 +683,10 @@ class RecursiveRuntime:
             return {}
         return self.assess_parts(graph, node, specs)
 
+    def _assess_direct(self, graph, node, raw):
+        """Optional independent atomicity assessment for a direct proposal."""
+        return None
+
     def _initial_split(self, task, graph, node, work):
         task_id, node_id = graph.task_id, node.node_id
 
@@ -592,16 +698,126 @@ class RecursiveRuntime:
             task_id, node_id, "L1", self.store.read(task["input_ref"]), work=work, adapt=adapt,
         )
         if "direct" in raw:
-            if not node.atomicity.is_atomic:
+            direct_assessment = self._assess_direct(graph, node, raw)
+            assessment_ref = None
+            if direct_assessment is not None:
+                if (not isinstance(direct_assessment, dict)
+                        or set(direct_assessment) != set(CRITERIA)):
+                    raise ValueError("direct atomicity assessment must cover every criterion")
+                missing = [key for key in CRITERIA
+                           if direct_assessment[key] is None
+                           or direct_assessment[key] == "UNKNOWN"]
+                if missing:
+                    self._event(task_id, node_id, "ATOMICITY_EVIDENCE_MISSING",
+                                invocation_id=invocation, criteria=CRITERIA,
+                                missing=missing, status="UNKNOWN")
+                    self._finish(task_id, node_id, "UNKNOWN",
+                                 "atomicity evidence is unavailable for a direct proposal")
+                    return
+                if any(direct_assessment[key] is not True for key in CRITERIA):
+                    self._event(task_id, node_id, "ATOMICITY_NOT_ESTABLISHED",
+                                invocation_id=invocation, criteria=CRITERIA,
+                                assessment={key: bool(direct_assessment[key]) for key in CRITERIA})
+                    self._finish(task_id, node_id, "UNKNOWN",
+                                 "independent atomicity assessment did not establish a direct node")
+                    return
+                assessment_ref = self.store.artifact({
+                    "kind": "direct_atomicity_assessment", "run_id": self.run_id,
+                    "task_id": task_id,
+                    "node_id": node_id, "graph_revision": graph.revision,
+                    "node_version": graph.node_version(node_id),
+                    "criteria": {key: True for key in CRITERIA},
+                    "independent": True, **BOUNDARY, "formal_export": False,
+                })
+                self._event(task_id, node_id, "ATOMICITY_ASSESSED",
+                            invocation_id=invocation, evidence_ref=assessment_ref,
+                            node_version=graph.node_version(node_id))
+            if not node.atomicity.is_atomic and assessment_ref is None:
                 raise ValueError("L1 direct has no trusted atomicity evidence")
-            evidence_ref = self.store.artifact({
-                "kind": "trusted_atomicity", "task_id": task_id, "node_id": node_id,
-                "node_version": graph.node_version(node_id), "atomicity": asdict(node.atomicity),
-            })
+            evidence_ref = self._atomicity_credential(
+                graph, node, assessment_ref=assessment_ref, invocation=invocation,
+            )
+            if assessment_ref is not None:
+                self._event(task_id, node_id, "ATOMICITY_CREDENTIAL",
+                            evidence_ref=evidence_ref, graph_revision=graph.revision,
+                            node_version=graph.node_version(node_id))
             self._event(task_id, node_id, "DIRECT", invocation_id=invocation, evidence_ref=evidence_ref)
         else:
             self._admit_split(graph, node, proposal, invocation, candidate=candidate)
         recursive_primitives.stage_nomination(self, task_id, node_id, invocation, raw)
+
+    def _atomicity_credential(self, graph, node, *, assessment_ref=None, invocation=None):
+        if node.atomicity.is_atomic:
+            atomicity = asdict(node.atomicity)
+        elif assessment_ref is not None:
+            try:
+                assessment = self.store.read(assessment_ref)
+            except (OSError, ValueError) as error:
+                raise ValueError("direct atomicity assessment is unavailable") from error
+            if (
+                not isinstance(assessment, dict)
+                or assessment.get("kind") != "direct_atomicity_assessment"
+                or assessment.get("run_id") != self.run_id
+                or assessment.get("task_id") != graph.task_id
+                or assessment.get("node_id") != node.node_id
+                or assessment.get("graph_revision") != graph.revision
+                or assessment.get("node_version") != graph.node_version(node.node_id)
+                or assessment.get("independent") is not True
+                or assessment.get("criteria") != {key: True for key in CRITERIA}
+            ):
+                raise ValueError("direct atomicity assessment is stale or incomplete")
+            atomicity = {
+                **{key: True for key in CRITERIA},
+                "rationale": "independent direct atomicity assessment",
+            }
+        else:
+            raise ValueError("atomicity requires trusted evidence for every criterion")
+        payload = {
+            "kind": "trusted_atomicity", "run_id": self.run_id, "task_id": graph.task_id,
+            "node_id": node.node_id, "graph_revision": graph.revision,
+            "node_version": graph.node_version(node.node_id),
+            "contract_digest": digest(asdict(node)), "atomicity": atomicity,
+            **BOUNDARY, "formal_export": False,
+        }
+        if assessment_ref is not None:
+            payload.update(assessment_ref=assessment_ref, proposal_invocation_id=invocation)
+        return self.store.artifact(payload)
+
+    def _current_atomicity_credential_ref(self, graph, node):
+        version = graph.node_version(node.node_id)
+        for event in reversed(self.events(graph.task_id)):
+            if (event["event"] == "ATOMICITY_CREDENTIAL"
+                    and event["node_id"] == node.node_id
+                    and event.get("node_version") == version):
+                return event.get("evidence_ref")
+        return None
+
+    def _current_atomicity_credential(self, graph, node):
+        ref = self._current_atomicity_credential_ref(graph, node)
+        if ref is None:
+            return None, None
+        try:
+            credential = self.store.read(ref)
+        except (OSError, ValueError):
+            return None, None
+        require_assessment = not node.atomicity.is_atomic
+        if atomicity_credential_errors(
+            credential, run_id=self.run_id, task_id=graph.task_id, node=node,
+            node_version=graph.node_version(node.node_id), graph_revision=graph.revision,
+            require_assessment=require_assessment,
+        ):
+            return None, None
+        if require_assessment:
+            try:
+                validate_atomicity_assessment(
+                    self.store.read, credential, run_id=self.run_id,
+                    task_id=graph.task_id, node_id=node.node_id,
+                    node_version=graph.node_version(node.node_id),
+                    graph_revision=graph.revision,
+                )
+            except ValueError:
+                return None, None
+        return ref, credential
 
     def _admit_split(self, graph, node, proposal, invocation, *, candidate=None, feedback_ref=None):
         task_id, node_id = graph.task_id, node.node_id
@@ -653,11 +869,154 @@ class RecursiveRuntime:
     def _local_candidate(self, graph, node, role, work, visible, *, adapt, check, before=None):
         return self._call(graph.task_id, node.node_id, role, visible, work=work, adapt=adapt, before=before)
 
+    def _initial_facts(self, graph, node):
+        """Hook for version-bound, authorized first-round L2 facts."""
+        return {}
+
+    @staticmethod
+    def _selection_hook(hook, request):
+        if hook is None:
+            return None
+        if callable(hook):
+            return hook(request)
+        return hook
+
+    def _resolve_or_selections(self, task_id, graph, node):
+        """Resolve current verified OR alternatives into bound selection credentials."""
+        if graph.evidence_for(node.node_id) is not None:
+            return {}
+        or_duties = [item for item in node.obligations
+                     if item.mode == "OR" and item.children]
+        if not or_duties:
+            return {}
+        with closing(self.store.connect()) as db:
+            try:
+                existing = or_selection.node_selections(
+                    db, self.store, run_id=self.run_id, graph=graph, node_id=node.node_id,
+                )
+            except SelectionRejected:
+                raise
+            except (ValueError, OSError):
+                existing = {}
+        current_selection = existing.get(node.node_id, {})
+        selections = {node.node_id: {}}
+        for obligation in or_duties:
+            candidates = or_selection.legal_candidates(
+                graph, obligation, read=self.store.read,
+            )
+            if not candidates:
+                continue
+            if obligation.obligation_id in current_selection:
+                selections[node.node_id][obligation.obligation_id] = (
+                    current_selection[obligation.obligation_id])
+                continue
+            request = or_selection.selection_request(
+                graph, node, obligation, run_id=self.run_id, read=self.store.read,
+            )
+            decision = None
+            profiles = None
+            if len(candidates) > 1:
+                try:
+                    decision = self._selection_hook(self.or_selection_decision, request)
+                    profiles = self._selection_hook(self.or_resource_profiles, request)
+                except SelectionRejected:
+                    raise
+                except (OSError, ValueError, TypeError) as error:
+                    raise SelectionRejected("or selection hook evidence is invalid") from error
+            outcome = or_selection.resolve_selection(
+                graph, node, obligation, run_id=self.run_id,
+                decision=decision, resource_profiles=profiles,
+                read=self.store.read,
+            )
+            if outcome["status"] == "NO_CANDIDATE":
+                continue
+            if outcome["status"] != "SELECTED":
+                self._event(
+                    task_id, node.node_id, "OR_SELECTION_STRATEGY_UNCOVERED",
+                    obligation_id=obligation.obligation_id,
+                    graph_revision=graph.revision,
+                    node_version=graph.node_version(node.node_id),
+                    candidate_set_digest=request["candidate_set_digest"],
+                    candidates=[item["node_id"] for item in request["candidates"]],
+                    policy_version=or_selection.SELECTION_POLICY_VERSION,
+                    status=or_selection.STRATEGY_UNCOVERED_STATUS,
+                    reason=outcome.get("reason"),
+                    uncovered_tiers=outcome.get("uncovered_tiers", []),
+                )
+                raise SelectionUncovered(
+                    outcome.get("reason") or "OR selection strategy uncovered"
+                )
+            credential = outcome["credential"]
+            reference = or_selection.store_selection(
+                self.store, run_id=self.run_id, graph=graph, node=node,
+                obligation=obligation, credential=credential,
+            )
+            self._event(
+                task_id, node.node_id, "OR_SELECTION",
+                credential_ref=reference, obligation_id=obligation.obligation_id,
+                graph_revision=graph.revision,
+                node_version=graph.node_version(node.node_id),
+                candidate_set_digest=credential["candidate_set_digest"],
+                selected_node_id=credential["selected_node_id"],
+                unselected_node_ids=credential["unselected_node_ids"],
+                decided_by=credential["decided_by"],
+                decision_owner=credential["decision_owner"],
+                decision_evidence_kind=credential["decision_evidence_kind"],
+                policy=credential["policy"],
+                policy_version=credential["policy_version"],
+                role_supervision_row=False, training_supervision=False,
+            )
+            selections[node.node_id][obligation.obligation_id] = credential["selected_node_id"]
+        return selections if selections[node.node_id] else {}
+
+    def _composition_inputs(self, graph, node):
+        if not (graph.children_of(node.node_id) or node.dependencies):
+            return None
+        l3_versions = {(item["node_id"], item["node_version"]) for item in self.l3.works(graph.task_id)}
+        if not l3_versions:
+            return None
+        with closing(self.store.connect()) as db:
+            selections = or_selection.graph_selections(
+                db, self.store, run_id=self.run_id, graph=graph, strict=True,
+            )
+        contributor_ids = graph.composition_contributors(node.node_id, selections=selections)
+        if not any((child, graph.node_version(child)) in l3_versions for child in contributor_ids):
+            return None
+        artifacts = [
+            {"node_id": child, "port": port, "artifact_ref": ref,
+             "port_version": graph.node_version(child), "graph_revision": graph.revision}
+            for child in contributor_ids
+            for port, ref in sorted(graph.evidence_for(child).outputs)
+        ]
+        return {
+            "task_id": graph.task_id, "consumer_id": node.node_id, "graph_revision": graph.revision,
+            "artifacts": artifacts,
+            "invocation_id": "recursive-composition:" + digest([
+                self.run_id, graph.task_id, node.node_id, graph.revision, artifacts,
+            ]),
+        }
+
+    def _composition_order(self, graph, node, *, existing_only=False):
+        inputs = self._composition_inputs(graph, node)
+        if inputs is None:
+            return None
+        if existing_only and self.l3.get_order_by_invocation(inputs["invocation_id"]) is None:
+            raise ValueError("current composition order is unavailable")
+        order = self.l3.create_composition_order(**inputs)
+        if not order.get("wiring_verified"):
+            raise ValueError("composition wiring was not verified")
+        return order["order_id"]
+
     def _reason(self, graph, node, work, previous):
         task_id, node_id = graph.task_id, node.node_id
         budget = self.l1.rounds.budget(task_id, node_id)
         if budget and (not budget["remaining_rounds"] or budget["status"] != "ACTIVE"):
             raise Stopped("node round budget exhausted")
+        order_id = self._composition_order(graph, node)
+        if order_id is not None:
+            self._event(task_id, node_id, "COMPOSITION_CONSUMED", order_id=order_id,
+                        work_item_id=work["work_item_id"], graph_revision=graph.revision,
+                        node_version=work["node_version"])
         allowed = self.l2.primitive_allowlist.get((task_id, node_id, work["node_version"]), ())
         cause = self._cause(graph, node, previous)
         retrieval = {}
@@ -668,7 +1027,11 @@ class RecursiveRuntime:
             work = {**work, "retrieval_evidence_ref": ref}
             self._event(task_id, node_id, "PRIMITIVE_RETRIEVED", retrieval_evidence_ref=ref,
                         work_item_id=work["work_item_id"], node_version=work["node_version"])
-        projected = self.l2.project(task_id, node_id, primitive_refs=tuple(allowed), **cause)
+        initial_facts = self._initial_facts(graph, node)
+        projected = self.l2.project(
+            task_id, node_id, primitive_refs=tuple(allowed), **cause,
+            **({"initial_facts": initial_facts} if initial_facts else {}),
+        )
         projection = projected["input"]
         visible = self._l2_visible(projection, change_kind=cause.get("change_kind"))
         raw, output, invocation, candidate, tokens = self._local_candidate(
@@ -683,11 +1046,12 @@ class RecursiveRuntime:
                 selected=raw["primitives"] if "primitives" in raw else None,
                 invocation=invocation,
             )
+        credential_ref, _credential = self._current_atomicity_credential(graph, node)
         receipt = self.l2.submit(
             task_id, node_id, projection_ref=projected["projection_ref"],
             invocation_id=invocation, candidate_id=candidate, output=output,
             close=("bind" in raw or ("behavior" in raw and "implement" not in raw)),
-            tokens_used=tokens,
+            tokens_used=tokens, atomicity_credential_ref=credential_ref,
         )
         nomination_ref = recursive_primitives.stage_nomination(self, task_id, node_id, invocation, raw)
         round_item = receipt["round"]
@@ -710,12 +1074,43 @@ class RecursiveRuntime:
             self._event(task_id, node_id, "STOPPED_NO_PROGRESS", invocation_id=invocation,
                         node_version=work["node_version"])
             return
-        if receipt["request"]:
+        if receipt["business_status"] == "FAIL" and not budget["remaining_rounds"]:
+            self._fail_claim(work, "node round budget exhausted after independent failure")
+            return
+        if receipt.get("gap_not_needed"):
+            detail = receipt["gap_not_needed"]
+            already_recorded = any(
+                event["event"] == "GAP_NOT_NEEDED"
+                and event.get("invocation_id") == invocation
+                for event in self.events(task_id)
+            )
+            if not already_recorded:
+                self._event(
+                    task_id, node_id, "GAP_NOT_NEEDED",
+                    invocation_id=invocation,
+                    round_work_item_id=detail.get("round_work_item_id"),
+                    work_item_id=work["work_item_id"],
+                    graph_revision=graph.revision,
+                    node_version=work["node_version"],
+                    projection_ref=detail.get("projection_ref"),
+                    fact_key=detail.get("fact_key"),
+                    fact_value_digest=detail.get("fact_value_digest"),
+                    source_refs=list(detail.get("source_refs", ())),
+                    binding_ref=detail.get("binding_ref"),
+                    status="GAP_NOT_NEEDED",
+                    reason=detail.get("reason"),
+                    request_created=False,
+                    l0_invoked=False,
+                    **BOUNDARY,
+                    formal_export=False,
+                )
+        elif receipt["request"]:
             gap = receipt["request"]
             request = self.l0.request_gap(
                 task_id=task_id, node_id=node_id, work_item_id=work["work_item_id"],
                 graph_revision=gap["revision"], gap_key=gap["request_id"], description=gap["question"],
-                invocation_id=invocation + ":gap", requested_fact=gap.get("input_port", "local_context"),
+                invocation_id=invocation + ":gap",
+                requested_fact=l2_gap_requested_fact(gap),
             )
             self._event(task_id, node_id, "UPSTREAM_L0", request_id=request["request_id"],
                         work_item_id=work["work_item_id"], graph_revision=gap["revision"])
@@ -734,8 +1129,12 @@ class RecursiveRuntime:
             outputs = {port: self.store.artifact({**binding, "producer_work": work["work_item_id"],
                                                    "port": port}) for port, binding in
                        output["payload"].get("outputs", {}).items()}
-            result_ref = self.store.artifact(raw["behavior"]) if semantic_ref else round_item["output_refs"][0]
-            self._complete(graph, node, work, outputs, proof, result_ref)
+            result_ref = (self.store.artifact(raw["behavior"]) if semantic_ref else
+                          self.store.artifact(output) if node_id == graph.root_id else
+                          round_item["output_refs"][0])
+            credential_ref, credential = self._current_atomicity_credential(graph, node)
+            self._complete(graph, node, work, outputs, proof, result_ref,
+                           atomicity_credential=credential)
         elif raw.get("implement"):
             validator_ref = round_item["validator_refs"][0]
             proof = self.l2.read_artifact(validator_ref)["checks"]
@@ -829,17 +1228,102 @@ class RecursiveRuntime:
                 raise ValueError("completion requires independent passing checks")
             self._evidence(check["evidence_ref"])
 
-    def _complete(self, graph, node, work, outputs, checks, result_ref):
+    def _independent_root_check(self, graph, node, artifact_ref, checks):
+        """Optional guarded root-level independent check hook; base open runtime has none."""
+        return None
+
+    def _root_verification_basis(self, graph, evidence, *, atomicity_credential=None):
+        original = self.queue.graphs.load(graph.task_id, revision=1)
+        with closing(self.store.connect()) as db:
+            selections = or_selection.graph_selection_credentials(
+                db, self.store, run_id=self.run_id, graph=graph, strict=True,
+            )
+        basis = verify_root(graph, original, evidence, read=self._evidence,
+                            atomicity_credential=atomicity_credential, selections=selections)
+        failed = [item["obligation_id"] for item in basis["root_obligations"]
+                  if item["status"] != "PASS"]
+        if failed:
+            raise ValueError("original root obligations are not PASS: " + ",".join(failed))
+        if basis.get("status") != "VERIFIED":
+            raise ValueError("root verification did not establish the current graph")
+        rounds = self.l1.rounds.rounds(graph.task_id, graph.root_id)
+        if not rounds:
+            raise ValueError("root verification requires a recorded independent check round")
+        checked = rounds[-1]
+        if (checked["graph_revision"], checked["node_version"]) != (
+            graph.revision, graph.node_version(graph.root_id),
+        ):
+            raise ValueError("independent root check round is stale")
+        refs = checked["validator_refs"]
+        if checked["role"] == "L2" and len(refs) == 1:
+            validator = self.l2.read_artifact(refs[0])
+            proof = {key: check["evidence_ref"] for key, check in validator["checks"].items()
+                     if check["verdict"] == "PASS"}
+            if (validator["output_ref"] not in checked["output_refs"]
+                    or proof != dict(evidence.passed_checks)):
+                raise ValueError("root proof differs from the current independent check results")
+        elif checked["role"] == "L3":
+            current = next((work for work in self.l3.works(graph.task_id, graph.root_id)
+                            if work["round_work_item_id"] == checked["work_item_id"]), None)
+            if (current is None or current["local_verification"] != "PASS"
+                    or set(refs) != set(dict(evidence.passed_checks).values())):
+                raise ValueError("root implementation lacks current independent PASS evidence")
+        else:
+            raise ValueError("root verification requires independent L2 or L3 evidence")
+        root = next(node for node in graph.nodes if node.node_id == graph.root_id)
+        order_id = self._composition_order(graph, root, existing_only=True)
+        return {**basis, "check_round_id": checked["work_item_id"], "validator_refs": refs,
+                **({"composition_order_id": order_id} if order_id else {})}
+
+    def _current_root_receipt(self, graph):
+        evidence = graph.evidence_for(graph.root_id)
+        if evidence is None:
+            return None
+        try:
+            root_node = next(node for node in graph.nodes if node.node_id == graph.root_id)
+            _ref, credential = self._current_atomicity_credential(graph, root_node)
+            basis = self._root_verification_basis(graph, evidence, atomicity_credential=credential)
+            for work in self.queue.work_items(graph.task_id, graph.root_id):
+                if (work["status"] != "DONE" or work["graph_revision"] != graph.revision
+                        or work["node_version"] != graph.node_version(graph.root_id)):
+                    continue
+                ref = work["result_ref"]
+                receipt = self._evidence(ref)
+                result_ref = receipt.get("result_ref") if isinstance(receipt, dict) else None
+                self._evidence(result_ref)
+                if canonical(receipt) == canonical({
+                    **basis, **BOUNDARY, "formal_export": False, "run_id": self.run_id,
+                    "work_item_id": work["work_item_id"], "result_ref": result_ref,
+                }):
+                    return ref
+        except (KeyError, ValueError, OSError):
+            return None
+        return None
+
+    def _complete(self, graph, node, work, outputs, checks, result_ref, *,
+                  atomicity_credential=None):
         self._verify_checks(checks)
         evidence = NodeEvidence(
             graph.task_id, node.node_id, graph.revision, tuple(outputs.items()),
             tuple((key, value["evidence_ref"]) for key, value in checks.items()),
             self.l2.closure_choices(graph, node),
         )
-        self.queue.complete(work["work_item_id"], result_ref=result_ref, evidence=evidence)
+        receipt_ref = None
+        if node.node_id == graph.root_id:
+            self._evidence(result_ref)
+            receipt_ref = self.store.artifact({
+                **self._root_verification_basis(
+                    graph, evidence, atomicity_credential=atomicity_credential,
+                ),
+                **BOUNDARY, "formal_export": False, "run_id": self.run_id,
+                "work_item_id": work["work_item_id"], "result_ref": result_ref,
+            })
+        self.queue.complete(work["work_item_id"], result_ref=receipt_ref or result_ref,
+                            evidence=evidence, atomicity_credential=atomicity_credential)
         self._event(graph.task_id, node.node_id, "EVIDENCE_PUBLISHED",
                     work_item_id=work["work_item_id"], outputs=outputs,
-                    checks=dict(evidence.passed_checks), graph_revision=graph.revision)
+                    checks=dict(evidence.passed_checks), graph_revision=graph.revision,
+                    **({"root_receipt_ref": receipt_ref} if receipt_ref else {}))
 
     def _recovery_decision(self, task_id, node_id, request, work, *, observed, refs,
                            available, lookup_status):
@@ -872,8 +1356,12 @@ class RecursiveRuntime:
         else:
             latest = steps[-1]
             payload = latest["payload"]
-            observed = payload.get("facts", payload.get("result") or {})
-            refs = latest["source_refs"] if observed else ()
+            usable = (
+                (latest["stage"] == "PROJECT_ARTIFACT" and latest["outcome"] == "found")
+                or (latest["stage"] == "AUTHORIZED_TOOL" and latest["outcome"] == "completed")
+            )
+            observed = payload.get("facts", payload.get("result") or {}) if usable else {}
+            refs = latest["source_refs"] if usable and observed else ()
             available = authorized_tools if latest["stage"] == "PROJECT_ARTIFACT" and not refs else []
             call_stage = "observe"
             lookup_status = latest["outcome"]
@@ -939,28 +1427,33 @@ class RecursiveRuntime:
         elif action == "clarify":
             if available or observed or (not steps and project_authorized):
                 raise ValueError("clarification requires exhausted authorized lookup")
-            latest_stage = latest["stage"] if steps else None
-            if latest_stage is None:
-                empty_ref = self.store.artifact(
-                    {"lookup": "project_artifact", "fact": fact, "found": False,
-                     "reason": "scope", **BOUNDARY}
-                )
-                self.l0.record_project_artifact_lookup(
-                    request_id, invocation_id=invocation + ":project", outcome="not_found",
-                    source_refs=(empty_ref,), artifact_refs=(),
-                    payload={"facts": {}, "reason": "absent"},
-                )
-                latest_stage = "PROJECT_ARTIFACT"
-            if latest_stage == "PROJECT_ARTIFACT":
-                policy = self.store.artifact({"kind": "tool_registry_scope_check", "eligible_tools": []})
-                self.l0.record_authorized_tool_result(
-                    request_id, invocation_id=invocation + ":policy", tool_ref="local-tool-registry",
-                    authorization_ref=policy, source_refs=(policy,), outcome="unavailable",
-                )
-            self.l0.ask_user(request_id, invocation_id=invocation, question=answer["question"])
+            self._ask_user(request, invocation, answer["question"])
         else:
             self.l0.abandon(request_id, reason=answer["reason"], retry=False)
             self._event(task_id, node_id, "L0_STOPPED", request_id=request_id, reason=answer["reason"])
+
+    def _ask_user(self, request, invocation, question):
+        request_id, fact = request["request_id"], request["requested_fact"]
+        steps = self.l0.steps(request_id)
+        latest_stage = steps[-1]["stage"] if steps else None
+        if latest_stage is None:
+            empty_ref = self.store.artifact(
+                {"lookup": "project_artifact", "fact": fact, "found": False,
+                 "reason": "scope", **BOUNDARY}
+            )
+            self.l0.record_project_artifact_lookup(
+                request_id, invocation_id=invocation + ":project", outcome="not_found",
+                source_refs=(empty_ref,), artifact_refs=(),
+                payload={"facts": {}, "reason": "absent"},
+            )
+            latest_stage = "PROJECT_ARTIFACT"
+        if latest_stage == "PROJECT_ARTIFACT":
+            policy = self.store.artifact({"kind": "tool_registry_scope_check", "eligible_tools": []})
+            self.l0.record_authorized_tool_result(
+                request_id, invocation_id=invocation + ":policy", tool_ref="local-tool-registry",
+                authorization_ref=policy, source_refs=(policy,), outcome="unavailable",
+            )
+        self.l0.ask_user(request_id, invocation_id=invocation, question=question)
 
     def _lookup_project(self, task_id, scope, fact):
         return self.project_artifacts.lookup(task_id, scope, fact)
@@ -1082,6 +1575,11 @@ class RecursiveRuntime:
         passed = set(checks) == needed and all(value["verdict"] == "PASS" for value in checks.values())
         for check in checks.values():
             self._evidence(check["evidence_ref"])
+        root_check = None
+        if passed and node.node_id == graph.root_id:
+            root_check = self._independent_root_check(graph, node, artifact_ref, checks)
+            if root_check is not None and root_check.get("status") != "PASS":
+                raise ValueError("root-level independent check did not pass")
         args = {
             "writes": checked["writes"], "patch_refs": (artifact_ref,),
             "local_checks": {key: value["evidence_ref"] for key, value in checks.items()},
@@ -1098,7 +1596,8 @@ class RecursiveRuntime:
                         responsible_node_id=node_id, reason="independent local implementation check failed")
         else:
             outputs = checked["outputs"]
-            if any(ref != artifact_ref for ref in outputs.values()):
+            if (set(outputs) != {port.name for port in node.outputs}
+                    or any(ref != artifact_ref for ref in outputs.values())):
                 self._event(task_id, node_id, "OUTPUT_BINDING_REJECTED", invocation_id=invocation,
                             node_version=work["node_version"], artifact_ref=artifact_ref,
                             outputs=outputs, local_verification="PASS",
@@ -1108,6 +1607,9 @@ class RecursiveRuntime:
                     reason="output binding rejected: implementation output is not the verified artifact",
                 )
                 raise ValueError("implementation output is not the verified artifact")
+            grant = self.l3._authorization(authorization)
+            if not set(checked.get("reads", ())) <= (set(node.scope.reads) & set(grant.reads)):
+                raise ValueError("implementation read outside its authorized scope")
         cause = ({"change_kind": "feedback", "change_ref": validator_ref, "feedback_ref": validator_ref}
                  if validator_ref else {})
         result = self.l3.submit_implementation(l3_work["work_item_id"], args, **cause)
@@ -1118,6 +1620,9 @@ class RecursiveRuntime:
         if passed:
             recursive_primitives.implementation_feedback(
                 self, graph, node, invocation, order, artifact_ref, checks, nomination_ref,
-                verified_writes=checked["writes"],
+                verified_writes=checked["writes"], root_check=root_check,
             )
-            self._complete(graph, node, work, checked["outputs"], checks, artifact_ref)
+            bindings = {port.name: self.store.artifact(
+                implementation_binding(port, artifact, artifact_ref, l3_work["work_item_id"]),
+            ) for port in node.outputs}
+            self._complete(graph, node, work, bindings, checks, artifact_ref)

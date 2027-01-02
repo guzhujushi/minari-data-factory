@@ -4082,6 +4082,8 @@ def run_trial(
 
 
 def main(argv: list[str] | None = None) -> int:
+    from .legacy_entries import ensure_not_production
+    ensure_not_production("expansion_trial", argv)
     parser = argparse.ArgumentParser(
         description=(
             "EXP-10 five-language expansion trial "

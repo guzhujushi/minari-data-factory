@@ -19,6 +19,8 @@ from __future__ import annotations
 import argparse
 from contextlib import closing
 from collections import Counter
+from copy import deepcopy
+from dataclasses import dataclass
 import hashlib
 import os
 import re
@@ -31,7 +33,13 @@ from typing import Any, Iterable, Mapping, Sequence
 
 from .common.schema import ROOT, canonical, digest, parse
 from .l3_composition import contains_private_failure_value, public_failure_observation
+from . import or_selection
 from .role_schema import VERSION as ROLE_SCHEMA_VERSION
+from .lineage_registry import (
+    GROUP_BASIS_VERSION, LineageConflictError, LineageRegistry, LineageRegistryError,
+    SPLITS as LINEAGE_SPLITS, group_id_from_basis, group_id_for as _lineage_group_id_for,
+    validate_group_basis,
+)
 
 SCHEMA_VERSION = "rd10-node-view-0.1"
 EXPORT_SCHEMA_VERSION = "rd10-node-export-0.1"
@@ -58,6 +66,100 @@ BOUNDARY = {
     "training_eligible": False,
     "production_enabled": False,
     "formal_export": False,
+}
+ISOLATED_PREVIEW = "isolated_preview"
+FORMAL_TRAINING = "formal_training"
+DIAGNOSTIC_RECEIPT_SCHEMA = "minari.recursive-diagnostic/1"
+GUARDED_ROW_SCHEMA = "minari.recursive-audit-row/1"
+GUARDED_ROLE_VIEW_SCHEMA = "minari.guarded-role-supervision-row/1"
+GUARDED_ROLE_EXPORT_SCHEMA = "minari.guarded-role-export/1"
+_ROW_KINDS = {
+    "L0": ("l0_upward_ask_recovery", "interaction_recovery"),
+    "L1": ("decomposition_root", "decomposition_recursive", "decomposition_revision",
+           "decomposition_decision"),
+    "L2": ("initial_judgment", "revision", "feedback_revision", "l0_feedback_revision",
+           "independent_failure_revision", "local_decision"),
+    "L3": ("local_implementation",),
+}
+_ORIGINS = ("autonomous_model", "deterministic_runtime", "fixed_template_control",
+            "scripted_or_mock", "human_filled", "unknown")
+_NON_AUTONOMOUS_SOURCES = {
+    "offline_scripted": "scripted_or_mock",
+    "offline_http_fixture": "scripted_or_mock",
+    "fixed_template_control": "fixed_template_control",
+}
+_SUPERVISION_CHECKS = {
+    "L0": "l0_recovery_trace",
+    "L1": "l1_decomposition_admission",
+    "L2": "l2_independent_checks",
+    "L3": "l3_independent_local_checks",
+}
+
+# ---------------------------------------------------------------------------
+# P1-00 / NE:D-14 shared interface registration
+# ---------------------------------------------------------------------------
+#
+# These constants and registration helpers freeze the executable names, version
+# literals, bundle file set and deterministic ID encodings used by the P1-00
+# contract vectors.  They deliberately do not migrate the existing guarded
+# producer/consumer or wire A6 into Runtime/Store/Lineage: P5-01 owns the A6
+# build/verify/consume implementation, and legacy record readers keep their
+# original version semantics.
+
+A6_ROLE_ROW_SCHEMA = "minari.a6-role-row/1"
+A6_EXCLUSION_SCHEMA = "minari.a6-exclusion/1"
+A6_BUNDLE_SCHEMA = "minari.a6-bundle/1"
+A6_BUNDLE_FILES = ("rows.jsonl", "exclusions.jsonl", "manifest.json")
+A6_FILE_DIGEST_KEYS = ("rows.jsonl", "exclusions.jsonl")
+A6_GROUP_DOMAIN = "minari.a6-group/1"
+A6_SOURCE_REGISTRY_VERSION = "minari.source-registry/1"
+A6_ROLE_ACTIONS = {
+    "L0": ("l0_lookup", "l0_observation_ref", "l0_clarify", "l0_stop"),
+    "L1": ("l1_split", "l1_direct", "l1_revision"),
+    "L2": ("l2_ask", "l2_propose", "l2_plan", "l2_behavior", "l2_bind",
+           "l2_stop", "l2_typed_hole"),
+    "L3": ("l3_implement", "l3_stop"),
+}
+A6_CHANGE_KINDS = (
+    "independent_failure", "feedback", "gap", "gap_expired",
+    "decomposition_change",
+)
+A6_CHANGE_KINDS_REQUIRING_FEEDBACK = ("independent_failure", "feedback")
+A6_OUTCOME_LABELS = (
+    "quarantine", "negative_local_failure", "negative_task_failure",
+    "positive_candidate", "stopped_budget", "stopped_no_progress", "stopped",
+    "interrupted", "diagnostic_gap", "unverified", "unknown",
+)
+A6_EXCLUSION_REASONS = (
+    "no_role_model_output", "not_role_supervision_target", "unbound_invocation",
+    "missing_source_artifact", "corrupt_artifact", "unsupported_source_version",
+    "mixed_source_version", "invalid_row_schema", "duplicate_action_identity",
+    "quarantined_not_representable", "unsupported_action",
+)
+A6_MASKED_SEGMENTS = (
+    "system", "visible", "tools", "output_schema", "audit", "validator",
+    "template_wrapper", "special_tokens",
+)
+A6_SPLIT_POLICY_VERSION = "minari-split-v1"
+A6_SPLIT_SEED = "minari-split-v1"
+A6_SPLIT_RATIOS = {"train": 80, "validation": 10, "test": 10}
+A6_MIN_GROUPS_PER_EVAL = 1
+
+# B.1-B.6 version literals, frozen together so downstream packages can import
+# one registry instead of duplicating strings in tests or adapters.
+SHARED_INTERFACE_VERSIONS = {
+    "evidence": "minari.evidence/1",
+    "failure_event": "minari.failure-event/1",
+    "failure_pair": "minari.failure-pair/1",
+    "session": "minari.session/1",
+    "session_turn": "minari.session-turn/1",
+    "semantic_cache_event": "minari.semantic-cache-event/1",
+    "a6_role_row": A6_ROLE_ROW_SCHEMA,
+    "a6_exclusion": A6_EXCLUSION_SCHEMA,
+    "a6_bundle": A6_BUNDLE_SCHEMA,
+    "independent_verification": "minari.independent-verification/1",
+    "measurement": "minari.measurement/1",
+    "l1_target_eligibility": "minari.l1-target-eligibility/1",
 }
 _HEX_REF = re.compile(r"[a-f0-9]{64}")
 _L2_REF = re.compile(r"l2:[a-f0-9]{64}")
@@ -105,9 +207,25 @@ def _json_list(value: Any) -> list:
     return []
 
 
-def group_id_for(root_task_id: str) -> str:
-    """Same root task (across runs) shares one opaque group for split isolation."""
-    return "rd10-group:" + digest(["rd10-root-group-0.1", root_task_id])
+def group_id_for(root_task_id: str, source_ref: str | None = None,
+                 family_ref: str | None = None, component_ref: str | None = None,
+                 language: str | None = None, *,
+                 source: str | None = None, family: str | None = None,
+                 component: str | None = None,
+                 anchors: Sequence[Mapping[str, Any]] | None = None,
+                 lineage_edges: Sequence[Mapping[str, Any]] | None = None) -> str:
+    """Same root task (across runs) shares one opaque group for split isolation.
+
+    Supplying source/family/component lineage removes root_task_id and language
+    from the derivation, so same-lineage rows across runs, languages and root
+    task ids share one group.  Legacy callers with no lineage keep the old id.
+    """
+    return _lineage_group_id_for(
+        root_task_id, source_ref=source_ref, family_ref=family_ref,
+        component_ref=component_ref, language=language,
+        source=source, family=family, component=component,
+        anchors=anchors, lineage_edges=lineage_edges,
+    )
 
 
 def split_for_group(group_id: str) -> str:
@@ -117,6 +235,345 @@ def split_for_group(group_id: str) -> str:
     if selector == 1:
         return "validation"
     return "train"
+
+
+def _a6_contract_digest_material() -> dict:
+    """Versioned public descriptors covered by the A6 target schema digest."""
+    return {
+        "row_schema": A6_ROLE_ROW_SCHEMA,
+        "exclusion_schema": A6_EXCLUSION_SCHEMA,
+        "bundle_schema": A6_BUNDLE_SCHEMA,
+        "bundle_files": list(A6_BUNDLE_FILES),
+        "file_digest_keys": list(A6_FILE_DIGEST_KEYS),
+        "group_domain": A6_GROUP_DOMAIN,
+        "role_actions": {role: list(actions)
+                         for role, actions in A6_ROLE_ACTIONS.items()},
+        "change_kinds": list(A6_CHANGE_KINDS),
+        "outcome_labels": list(A6_OUTCOME_LABELS),
+        "exclusion_reasons": list(A6_EXCLUSION_REASONS),
+        "masked_segments": list(A6_MASKED_SEGMENTS),
+        "split_policy_version": A6_SPLIT_POLICY_VERSION,
+        "split_seed": A6_SPLIT_SEED,
+        "split_ratios": dict(A6_SPLIT_RATIOS),
+        "min_groups_per_eval": A6_MIN_GROUPS_PER_EVAL,
+    }
+
+
+def a6_version_registry() -> tuple[dict[str, Any], ...]:
+    """Return the frozen NE:D-09/NE:D-14 source-version registry.
+
+    Each entry is the closed responsibility-table object
+    ``{registry_entry, source_entry, source_version, schema_digest?, parser,
+    adapter, output_row_schema, status}``.  Fingerprints for the unversioned
+    RD-09/EXP-10 schema constants are computed from the actual constants rather
+    than copied literals.  The registry is descriptive: resolving a known
+    source never executes a parser or grants reading/publishing authority.
+    """
+    from . import rd09_trial, role_schema
+
+    rd09_digest = digest({
+        "L1": rd09_trial.L1_SCHEMA,
+        "L2": rd09_trial.L2_RESPONSE_SCHEMA,
+        "L3": rd09_trial.L3_RESPONSE_SCHEMA,
+    })
+    role_v1_digest = digest({role: role_schema.OUTPUT_SCHEMAS[role]
+                             for role in sorted(role_schema.OUTPUT_SCHEMAS)})
+    role_v2_digest = digest({role: role_schema.OUTPUT_SCHEMAS_V2[role]
+                             for role in sorted(role_schema.OUTPUT_SCHEMAS_V2)})
+    rd10_digest = digest([SCHEMA_VERSION, EXPORT_SCHEMA_VERSION])
+    a6_digest = digest(_a6_contract_digest_material())
+    return (
+        {
+            "registry_entry": "rd09-role-calls",
+            "source_entry": "data_factory.rd09_trial.L1_SCHEMA,L2_RESPONSE_SCHEMA,L3_RESPONSE_SCHEMA",
+            "source_version": rd09_digest,
+            "schema_digest": rd09_digest,
+            "parser": "rd09_trial.historical_role_parser",
+            "adapter": "registered-rd09-to-a6:P5-01",
+            "output_row_schema": A6_ROLE_ROW_SCHEMA,
+            "status": "legacy_read_only",
+        },
+        {
+            "registry_entry": "exp10-role-calls",
+            "source_entry": "data_factory.expansion_trial.L1_SCHEMA,L2_RESPONSE_SCHEMA,L3_RESPONSE_SCHEMA",
+            "source_version": rd09_digest,
+            "schema_digest": rd09_digest,
+            "parser": "expansion_trial.historical_entry_parser",
+            "adapter": "registered-exp10-to-a6:P5-01",
+            "output_row_schema": A6_ROLE_ROW_SCHEMA,
+            "status": "legacy_read_only",
+        },
+        {
+            "registry_entry": "minari-role-v1",
+            "source_entry": "data_factory.role_schema.OUTPUT_SCHEMAS",
+            "source_version": role_schema.VERSION,
+            "schema_digest": role_v1_digest,
+            "parser": "role_schema.validate_output(v1)",
+            "adapter": "registered-role-v1-to-a6:P5-01",
+            "output_row_schema": A6_ROLE_ROW_SCHEMA,
+            "status": "active",
+        },
+        {
+            "registry_entry": "minari-role-v2",
+            "source_entry": "data_factory.role_schema.OUTPUT_SCHEMAS_V2",
+            "source_version": role_schema.VERSION_V2,
+            "schema_digest": role_v2_digest,
+            "parser": "role_schema.validate_output_v2",
+            "adapter": "registered-role-v2-to-a6:P5-01",
+            "output_row_schema": A6_ROLE_ROW_SCHEMA,
+            "status": "active",
+        },
+        {
+            "registry_entry": "rd10-export-v0.1",
+            "source_entry": "data_factory.node_export.SCHEMA_VERSION,EXPORT_SCHEMA_VERSION",
+            "source_version": SCHEMA_VERSION,
+            "schema_digest": rd10_digest,
+            "parser": "node_export.legacy_guarded_reader",
+            "adapter": "legacy-version-native",
+            "output_row_schema": SCHEMA_VERSION,
+            "status": "legacy_read_only",
+        },
+        {
+            "registry_entry": "a6-node-export",
+            "source_entry": "data_factory.node_export.A6_ROLE_ROW_SCHEMA,A6_EXCLUSION_SCHEMA,A6_BUNDLE_SCHEMA",
+            "source_version": A6_ROLE_ROW_SCHEMA,
+            "schema_digest": a6_digest,
+            "parser": "P5-01:a6.reference_verifier",
+            "adapter": "P5-01:a6.native_rows",
+            "output_row_schema": A6_ROLE_ROW_SCHEMA,
+            "status": "active",
+        },
+    )
+
+
+def a6_version_registry_digest() -> str:
+    """Stable digest of the complete frozen source-version registry."""
+    return digest(list(a6_version_registry()))
+
+
+def a6_registry_snapshot() -> dict[str, Any]:
+    """Manifest-facing immutable view of the NE:D-09/NE:D-14 registry."""
+    entries = [deepcopy(entry) for entry in a6_version_registry()]
+    return {
+        "registry_version": A6_SOURCE_REGISTRY_VERSION,
+        "registry_digest": digest(entries),
+        "entries": entries,
+    }
+
+
+def resolve_a6_source(*, registry_entry: str | None = None,
+                      source_entry: str | None = None,
+                      source_version: str | None = None,
+                      schema_digest: str | None = None) -> dict[str, Any]:
+    """Resolve one explicit source version without shape guessing.
+
+    Matching is by registry key, or by the explicit ``(source_entry,
+    source_version, schema_digest)`` tuple.  Unknown/rejected entries raise
+    ``unsupported_source_version``; non-unique matches raise
+    ``ambiguous_source_version``.  A successful resolution is descriptive only
+    and does not establish source permissions, snapshot integrity or authority.
+    """
+    entries = a6_version_registry()
+    if registry_entry is not None:
+        matches = [entry for entry in entries
+                   if entry["registry_entry"] == registry_entry]
+    else:
+        if source_entry is None and source_version is None and schema_digest is None:
+            raise ValueError("unsupported_source_version")
+        matches = [entry for entry in entries
+                   if (source_entry is None or entry["source_entry"] == source_entry)
+                   and (source_version is None or entry["source_version"] == source_version)
+                   and (schema_digest is None or entry.get("schema_digest") == schema_digest)]
+    if not matches:
+        raise ValueError("unsupported_source_version")
+    if len(matches) != 1:
+        raise ValueError("ambiguous_source_version")
+    entry = matches[0]
+    if registry_entry is not None and (
+            (source_entry is not None and entry["source_entry"] != source_entry)
+            or (source_version is not None and entry["source_version"] != source_version)
+            or (schema_digest is not None
+                and entry.get("schema_digest") != schema_digest)):
+        raise ValueError("unsupported_source_version")
+    if entry.get("status") == "rejected":
+        raise ValueError("unsupported_source_version")
+    return deepcopy(entry)
+
+
+def _a6_sorted_unique_refs(value: Any) -> list[str] | None:
+    if not isinstance(value, (list, tuple)):
+        return None
+    if not all(isinstance(item, str) and item for item in value):
+        return None
+    return sorted(set(value))
+
+
+def a6_group_id(group_basis: Mapping[str, Any]) -> str:
+    """Deterministically derive an A6 group ID from trusted anchors/edges."""
+    if not isinstance(group_basis, Mapping):
+        raise ValueError("group_basis_not_object")
+    if group_basis.get("basis_version") != GROUP_BASIS_VERSION:
+        raise ValueError("unsupported_group_basis_version")
+    anchors = []
+    for item in group_basis.get("anchors") or []:
+        if not isinstance(item, Mapping):
+            raise ValueError("invalid_group_anchor")
+        kind, ref, evidence = item.get("kind"), item.get("ref"), item.get("evidence_ref")
+        if not all(isinstance(value, str) and value for value in (kind, ref, evidence)):
+            raise ValueError("invalid_group_anchor")
+        snapshot = item.get("snapshot_ref")
+        if snapshot is not None and (not isinstance(snapshot, str) or not snapshot):
+            raise ValueError("invalid_group_anchor")
+        anchors.append([kind, ref, snapshot, evidence])
+    edges = []
+    for item in group_basis.get("lineage_edges") or []:
+        if not isinstance(item, Mapping):
+            raise ValueError("invalid_group_edge")
+        kind, source, target, evidence = (
+            item.get("kind"), item.get("from_ref"), item.get("to_ref"),
+            item.get("evidence_ref"),
+        )
+        if not all(isinstance(value, str) and value
+                   for value in (kind, source, target, evidence)):
+            raise ValueError("invalid_group_edge")
+        edges.append([kind, source, target, evidence])
+    anchors = sorted({tuple(item) for item in anchors})
+    edges = sorted({tuple(item) for item in edges})
+    if not anchors and not edges:
+        raise ValueError("group_basis_unverifiable")
+    material = {
+        "anchors": [list(item) for item in anchors],
+        "edges": [list(item) for item in edges],
+    }
+    return "a6group:" + digest({
+        "domain": A6_GROUP_DOMAIN,
+        "basis_version": GROUP_BASIS_VERSION,
+        "material": material,
+    })
+
+
+def a6_action_key(record: Mapping[str, Any]) -> tuple:
+    """Stable business key used to enforce one main record per action."""
+    if not isinstance(record, Mapping):
+        raise ValueError("record_not_object")
+    action_ref = record.get("action_ref")
+    if not isinstance(action_ref, str) or not action_ref:
+        raise ValueError("missing_action_ref")
+    return (
+        record.get("source_store_id"), record.get("run_id"),
+        record.get("root_task_id"), record.get("role"), action_ref,
+    )
+
+
+def a6_export_id(record: Mapping[str, Any]) -> str:
+    """Stable, domain-separated A6 role-row ID (NE:D-08/NE:D-14)."""
+    if not isinstance(record, Mapping):
+        raise ValueError("record_not_object")
+    required = ("source_store_id", "run_id", "root_task_id", "node_id", "role",
+                "action_ref")
+    if any(not isinstance(record.get(key), str) or not record.get(key)
+           for key in required):
+        raise ValueError("missing_export_identity")
+    material = {
+        "domain": A6_ROLE_ROW_SCHEMA,
+        "schema_version": A6_ROLE_ROW_SCHEMA,
+        "source_store_id": record["source_store_id"],
+        "run_id": record["run_id"],
+        "root_task_id": record["root_task_id"],
+        "node_id": record["node_id"],
+        "work_item_id": record.get("work_item_id"),
+        "invocation_id": record.get("invocation_id"),
+        "candidate_id": record.get("candidate_id"),
+        "role": record["role"],
+        "round": record.get("round"),
+        "attempt": record.get("attempt"),
+        "action_ref": record["action_ref"],
+    }
+    return "a6row:" + digest(material)
+
+
+def a6_exclusion_id(record: Mapping[str, Any]) -> str:
+    """Stable exclusion ID in a domain disjoint from role-row IDs."""
+    if not isinstance(record, Mapping):
+        raise ValueError("record_not_object")
+    if not all(isinstance(record.get(key), str) and record.get(key)
+               for key in ("source_store_id", "run_id", "action_ref", "reason_code")):
+        raise ValueError("missing_exclusion_identity")
+    material = {
+        "domain": A6_EXCLUSION_SCHEMA,
+        "schema_version": A6_EXCLUSION_SCHEMA,
+        "source_store_id": record["source_store_id"],
+        "run_id": record["run_id"],
+        "root_task_id": record.get("root_task_id"),
+        "node_id": record.get("node_id"),
+        "work_item_id": record.get("work_item_id"),
+        "invocation_id": record.get("invocation_id"),
+        "call_id": record.get("call_id"),
+        "role": record.get("role"),
+        "action_ref": record["action_ref"],
+        "reason_code": record["reason_code"],
+    }
+    return "a6excl:" + digest(material)
+
+
+def a6_record_content_digest(record: Mapping[str, Any]) -> str:
+    """Content digest for A6 records with the circular bundle_id excluded."""
+    if not isinstance(record, Mapping):
+        raise ValueError("record_not_object")
+    return digest({key: deepcopy(value) for key, value in record.items()
+                   if key != "bundle_id"})
+
+
+def a6_bundle_id(manifest: Mapping[str, Any],
+                 rows: Sequence[Mapping[str, Any]] = (),
+                 exclusions: Sequence[Mapping[str, Any]] = ()) -> str:
+    """Stable A6 manifest ID derived without a circular file/bundle hash.
+
+    NE:D-08 binds the manifest Schema, sorted record IDs and content digests
+    (excluding each record's own ``bundle_id``), source snapshot digests and
+    effective policy/seed/registry versions.  File hashes are verified
+    separately after ``bundle_id`` is materialized into every record.
+    """
+    if not isinstance(manifest, Mapping):
+        raise ValueError("manifest_not_object")
+    if manifest.get("schema_version") != A6_BUNDLE_SCHEMA:
+        raise ValueError("a6_bundle_schema_version")
+    records = []
+    for record in rows:
+        records.append({"record_kind": "row", "id": record.get("export_id"),
+                        "content_digest": a6_record_content_digest(record)})
+    for record in exclusions:
+        records.append({"record_kind": "exclusion", "id": record.get("exclusion_id"),
+                        "content_digest": a6_record_content_digest(record)})
+    if not all(isinstance(item["id"], str) and item["id"] for item in records):
+        raise ValueError("missing_bundle_record_identity")
+    records.sort(key=lambda item: (item["id"], item["record_kind"]))
+    source_stores = manifest.get("source_stores")
+    if not isinstance(source_stores, (list, tuple)):
+        raise ValueError("missing_source_stores")
+    snapshots = sorted({item.get("snapshot_digest") for item in source_stores
+                        if isinstance(item, Mapping) and isinstance(
+                            item.get("snapshot_digest"), str)})
+    policy = manifest.get("split_policy")
+    registry = manifest.get("registry_snapshot")
+    if not isinstance(policy, Mapping) or not isinstance(registry, Mapping):
+        raise ValueError("missing_bundle_policy_or_registry")
+    return "a6bundle:" + digest({
+        "domain": A6_BUNDLE_SCHEMA,
+        "manifest_schema": manifest.get("schema_version"),
+        "records": records,
+        "source_snapshot_digests": snapshots,
+        "policy_version": policy.get("policy_version"),
+        "seed": policy.get("seed"),
+        "registry_version": registry.get("registry_version"),
+        "registry_digest": registry.get("registry_digest"),
+    })
+
+
+def a6_bundle_paths(destination: Path | str) -> dict[str, Path]:
+    """Return the three registered files of an A6 package."""
+    directory = Path(destination)
+    return {name: directory / name for name in A6_BUNDLE_FILES}
 
 
 def export_id_for(*, run_id: str, layer: str, root_task_id: str, node_id: str,
@@ -933,7 +1390,67 @@ def _l0_rows(reader: _StoreReader) -> list[dict]:
     return rows
 
 
+def _origin_for_source(source_kind: Any) -> str:
+    if not isinstance(source_kind, str):
+        return "unknown"
+    if source_kind == "autonomous_model":
+        return "autonomous_model"
+    return _NON_AUTONOMOUS_SOURCES.get(source_kind, "unknown")
+
+
+def _recorded_origin(row: Mapping[str, Any]) -> str:
+    source_kind = row["provenance"].get("source_kind")
+    if row.get("row_kind") == "l0_upward_ask_recovery" and not source_kind:
+        return "deterministic_runtime"
+    if not source_kind:
+        # Legacy RD-10 views carry no source marker; they are fixed-template
+        # controls by construction and must never become positive supervision.
+        return "fixed_template_control"
+    return _origin_for_source(source_kind)
+
+
+def _preview_loss_policy() -> dict:
+    return {
+        "policy_version": "rd10-isolated-loss-1",
+        "system_masked": True,
+        "special_tokens_masked": True,
+        "masked_segments": ["system", "visible", "tools", "output_schema", "audit",
+                            "validator", "template_wrapper", "special_tokens"],
+        "supervised_segments": [],
+        "loss_applicable": False,
+    }
+
+
+def _role_row_digest(row: Mapping[str, Any]) -> str:
+    """Digest of a role supervision row excluding its own row_digest field."""
+    return digest({key: value for key, value in row.items() if key != "row_digest"})
+
+
 def _finalize_row(row: dict) -> dict:
+    provenance = row.setdefault("provenance", {})
+    if not provenance.get("source_kind"):
+        provenance["source_kind"] = "fixed_template_control"
+    origin = _recorded_origin(row)
+    row.update(export_scope=ISOLATED_PREVIEW, review_only=True,
+               origin_class=origin,
+               source_inheritance={"status": "unverified", "formal_training_allowed": False,
+                                   "positive_supervision_allowed": False,
+                                   "training_prohibited": True},
+               supervision={"eligible": False}, loss_policy=_preview_loss_policy())
+    outcome = row["outcome"]
+    source_origin = _origin_for_source(provenance.get("source_kind"))
+    if source_origin not in ("unknown", "autonomous_model"):
+        reasons = set(outcome.get("quarantine_reasons") or ())
+        reasons.add(source_origin)
+        outcome["quarantine_reasons"] = sorted(reasons)
+    verdict = row["validator"].get("verdict")
+    label = _outcome_label(row, outcome, verdict)
+    outcome.update(label=label, positive_candidate=label == "positive_candidate",
+                   validator_verdict=verdict)
+    return row
+
+
+def _outcome_label(row: Mapping[str, Any], outcome: Mapping[str, Any], verdict: str) -> str:
     """Derive the closed label from this row's scope, evidence and settlement.
 
     Priority (NE:D-02): quarantine > local independent FAIL > complete role PASS
@@ -941,33 +1458,24 @@ def _finalize_row(row: dict) -> dict:
     task-level ``outcome.task_outcome`` is an audit snapshot only and never drives
     the label; root failure does not propagate into local role rows.
     """
-    outcome = row["outcome"]
-    reasons = list(outcome.get("quarantine_reasons") or [])
-    verdict = row["validator"].get("verdict")
     is_gap = row.get("row_kind") == "diagnostic_gap" or row.get("output_kind") == "gap"
     settlement = outcome.get("settlement_status")
-    if reasons:
-        label, positive = "quarantine", False
-    elif verdict == "FAIL":
-        label, positive = "negative_local_failure", False
-    elif verdict == "PASS":
-        label, positive = "positive_candidate", True
-    elif settlement in ("STOPPED_BUDGET", "STOPPED_NO_PROGRESS", "STOPPED", "CANCELLED",
-                        "ABANDONED", "INTERRUPTED"):
-        label = {"STOPPED_BUDGET": "stopped_budget",
-                 "STOPPED_NO_PROGRESS": "stopped_no_progress",
-                 "INTERRUPTED": "interrupted"}.get(settlement, "stopped")
-        positive = False
-    elif is_gap:
-        label, positive = "diagnostic_gap", False
-    elif verdict == "UNKNOWN":
-        label, positive = "unknown", False
-    else:
-        label, positive = "unverified", False
-    outcome["label"] = label
-    outcome["positive_candidate"] = positive is True
-    outcome["validator_verdict"] = verdict
-    return row
+    source_kind = row["provenance"].get("source_kind")
+    if outcome.get("quarantine_reasons") or _origin_for_source(source_kind) not in (
+            "unknown", "autonomous_model"):
+        return "quarantine"
+    if verdict == "FAIL":
+        return "negative_local_failure"
+    if verdict == "PASS" and not is_gap:
+        return "positive_candidate"
+    if settlement in ("STOPPED_BUDGET", "STOPPED_NO_PROGRESS", "STOPPED", "CANCELLED",
+                      "ABANDONED", "INTERRUPTED"):
+        return {"STOPPED_BUDGET": "stopped_budget",
+                "STOPPED_NO_PROGRESS": "stopped_no_progress",
+                "INTERRUPTED": "interrupted"}.get(settlement, "stopped")
+    if is_gap:
+        return "diagnostic_gap"
+    return "unknown" if verdict == "UNKNOWN" else "unverified"
 
 
 def build_rows(store_roots: Sequence[Path | str]) -> list[dict]:
@@ -994,21 +1502,30 @@ def group_plan(rows: Sequence[Mapping[str, Any]]) -> dict:
     for row in rows:
         gid = row["group_id"]
         root = row["root_task_id"]
+        basis = row.get("group_basis")
+        lineage_grouped = (isinstance(basis, Mapping) and basis.get("basis_complete") is True
+                           and row.get("group_id") == group_id_from_basis(basis))
         if root in root_to_group and root_to_group[root] != gid:
             raise ValueError("same root task has conflicting group ids")
         root_to_group[root] = gid
         entry = groups.setdefault(gid, {
             "group_id": gid,
             "root_task_id": root,
+            "root_task_ids": set(),
             "split": row["group_split"],
             "run_ids": set(),
             "row_ids": [],
             "layers": {},
             "labels": {},
             "task_outcomes": set(),
+            "lineage_grouped": lineage_grouped,
         })
-        if entry["root_task_id"] != root or entry["split"] != row["group_split"]:
+        if entry["split"] != row["group_split"]:
             raise ValueError("same group has conflicting root or split")
+        if root != entry["root_task_id"]:
+            if not (lineage_grouped and entry.get("lineage_grouped") is True):
+                raise ValueError("same group has conflicting root or split")
+        entry["root_task_ids"].add(root)
         entry["run_ids"].add(row["run_id"])
         entry["row_ids"].append(row["export_id"])
         layer = row["layer"]
@@ -1022,6 +1539,8 @@ def group_plan(rows: Sequence[Mapping[str, Any]]) -> dict:
         entry["run_ids"] = sorted(entry["run_ids"])
         entry["row_ids"] = sorted(entry["row_ids"])
         entry["task_outcomes"] = sorted(entry["task_outcomes"])
+        entry["root_task_ids"] = sorted(entry["root_task_ids"])
+        entry["root_task_id"] = entry["root_task_ids"][0]
         result[gid] = entry
     return result
 
@@ -1229,11 +1748,22 @@ def reconcile_with_store(store_roots: Sequence[Path | str],
         )
     ids = Counter(str(row.get("export_id")) for row in rows)
     duplicate_action_identities = sorted(eid for eid, count in ids.items() if count > 1)
+    def _identity_mismatch(row: Mapping[str, Any]) -> bool:
+        if row.get("layer") != row.get("role"):
+            return True
+        basis = row.get("group_basis")
+        if isinstance(basis, Mapping):
+            if row.get("group_id") != group_id_from_basis(basis):
+                return True
+            declared = basis.get("split")
+            if declared is not None:
+                return row.get("group_split") != declared
+        elif row.get("group_id") != group_id_for(str(row.get("root_task_id"))):
+            return True
+        return row.get("group_split") != split_for_group(str(row.get("group_id")))
+
     identity_mismatches = sorted(
-        str(row.get("export_id")) for row in rows
-        if row.get("layer") != row.get("role")
-        or row.get("group_id") != group_id_for(str(row.get("root_task_id")))
-        or row.get("group_split") != split_for_group(str(row.get("group_id")))
+        str(row.get("export_id")) for row in rows if _identity_mismatch(row)
     )
     unbacked_export_records = sorted(
         str(row.get("export_id")) for row in rows if row.get("run_id") in extra_run_ids
@@ -1444,13 +1974,68 @@ _REQUIRED_ROW_FIELDS = (
     "feedback_ref", "input_refs", "output_refs", "validator_refs",
     "request_ref", "response_ref", "input", "output", "validator",
     "provenance", "outcome", "training_eligible", "production_enabled",
-    "formal_export",
+    "formal_export", "export_scope", "review_only", "origin_class",
+    "source_inheritance", "supervision", "loss_policy",
 )
+
+
+def _supervision_errors(row: Mapping[str, Any]) -> list[str]:
+    errors = []
+    origin = row.get("origin_class")
+    if origin not in _ORIGINS:
+        errors.append("invalid_origin_class")
+    source_origin = _recorded_origin(row)
+    if source_origin != "unknown" and origin != source_origin:
+        errors.append("source_origin_mismatch")
+    source = row.get("source_inheritance")
+    if (not isinstance(source, dict) or source.get("status") not in ("verified", "unverified")
+            or source.get("formal_training_allowed") is not False
+            or not isinstance(source.get("positive_supervision_allowed"), bool)
+            or not isinstance(source.get("training_prohibited"), bool)
+            or (source["status"] == "unverified" and source["positive_supervision_allowed"])):
+        errors.append("invalid_source_inheritance")
+        source = {}
+    supervision = row.get("supervision")
+    if supervision != {"eligible": False} and supervision != {
+            "eligible": True, "target": "output.raw"}:
+        errors.append("invalid_supervision")
+    elif not isinstance(supervision["eligible"], bool):
+        errors.append("invalid_supervision")
+    elif supervision["eligible"]:
+        outcome, output, validator = row["outcome"], row.get("output"), row.get("validator")
+        layer = row.get("layer")
+        kinds = _ROW_KINDS[layer] if layer in LAYERS else ()
+        if (origin != "autonomous_model" or source_origin not in ("unknown", "autonomous_model")
+                or source.get("status") != "verified"
+                or source.get("positive_supervision_allowed") is not True
+                or source.get("training_prohibited") is not False):
+            errors.append("ineligible_supervision_origin")
+        if (outcome.get("label") != "positive_candidate"
+                or outcome.get("positive_candidate") is not True or outcome.get("quarantine_reasons")
+                or row.get("row_kind") not in kinds):
+            errors.append("ineligible_role_target")
+        if (not isinstance(output, dict) or not output.get("raw")
+                or not set(output) <= {"raw", "adapted"}
+                or not all(isinstance(row.get(key), str) and _HEX_REF.fullmatch(row[key])
+                           for key in ("request_ref", "response_ref"))
+                or not row.get("validator_refs") or not isinstance(validator, dict)
+                or validator.get("verdict") != "PASS"
+                or not kinds or validator.get("kind") != _SUPERVISION_CHECKS[layer]):
+            errors.append("missing_supervision_evidence")
+    policy = row.get("loss_policy")
+    if (policy != _preview_loss_policy() or policy["loss_applicable"] is not False
+            or policy["system_masked"] is not True or policy["special_tokens_masked"] is not True):
+        errors.append("invalid_loss_policy")
+    return errors
 
 
 def validate_node_row(row: Mapping[str, Any]) -> list[str]:
     if not isinstance(row, Mapping):
         return ["row_not_object"]
+    if row.get("schema") == DIAGNOSTIC_RECEIPT_SCHEMA:
+        return ["diagnostic_receipt_not_training_row"]
+    if row.get("schema") == GUARDED_ROW_SCHEMA:
+        return ["guarded_audit_not_training_row"]
     errors: list[str] = []
     missing = [key for key in _REQUIRED_ROW_FIELDS if key not in row]
     if missing:
@@ -1460,20 +2045,46 @@ def validate_node_row(row: Mapping[str, Any]) -> list[str]:
     layer = row.get("layer")
     if layer not in LAYERS:
         errors.append("invalid_layer")
+    elif (row.get("row_kind") not in (*_ROW_KINDS[layer], "diagnostic_gap")
+            or (row.get("row_kind") == "diagnostic_gap" and layer == "L3")):
+        errors.append("invalid_role_row_kind")
     if row.get("role") != layer:
         errors.append("role_layer_mismatch")
     if (row.get("training_eligible") is not False
             or row.get("production_enabled") is not False
             or row.get("formal_export") is not False):
         errors.append("boundary_violation")
+    if row.get("export_scope") != ISOLATED_PREVIEW or row.get("review_only") is not True:
+        errors.append("invalid_review_scope")
     for key in ("export_id", "run_id", "source_store", "root_task_id",
                 "group_id", "node_id", "work_item_id", "invocation_id"):
         if not isinstance(row.get(key), str) or not row.get(key):
             errors.append(f"invalid_{key}")
-    if isinstance(row.get("root_task_id"), str):
+    group_basis = row.get("group_basis")
+    if isinstance(group_basis, dict):
+        errors.extend(validate_group_basis(group_basis))
+        if group_basis.get("basis_complete") is False and isinstance(row.get("outcome"), dict) and (
+                row["outcome"].get("positive_candidate") is True
+                or row["outcome"].get("label") == "positive_candidate"):
+            errors.append("incomplete_group_basis_positive")
+        if row.get("group_id") != group_id_from_basis(group_basis):
+            errors.append("group_id_mismatch")
+        declared_split = group_basis.get("split")
+        if declared_split is not None:
+            if row.get("group_split") != declared_split:
+                errors.append("group_split_mismatch")
+        elif isinstance(row.get("group_id"), str):
+            if row.get("group_split") != split_for_group(row["group_id"]):
+                errors.append("group_split_mismatch")
+    elif row.get("schema") == GUARDED_ROLE_VIEW_SCHEMA:
+        errors.append("missing_group_basis")
+    elif isinstance(row.get("root_task_id"), str):
         if row.get("group_id") != group_id_for(row["root_task_id"]):
             errors.append("group_id_mismatch")
-    if isinstance(row.get("group_id"), str):
+        if isinstance(row.get("group_id"), str):
+            if row.get("group_split") != split_for_group(row["group_id"]):
+                errors.append("group_split_mismatch")
+    elif isinstance(row.get("group_id"), str):
         if row.get("group_split") != split_for_group(row["group_id"]):
             errors.append("group_split_mismatch")
     if not isinstance(row.get("input"), dict) or not row.get("input"):
@@ -1548,8 +2159,26 @@ def validate_node_row(row: Mapping[str, Any]) -> list[str]:
                 errors.append("negative_label_without_fail")
             if outcome.get("positive_candidate") is not False:
                 errors.append("positive_flag_mismatch")
+            if row.get("row_kind") == "diagnostic_gap" or not row.get("validator_refs"):
+                errors.append("negative_without_role_evidence")
         if outcome.get("label") == "quarantine" and not reasons:
             errors.append("quarantine_without_reason")
+        if isinstance(validator, dict) and isinstance(row.get("provenance"), dict):
+            if (outcome.get("label") != _outcome_label(row, outcome, validator.get("verdict"))
+                    or outcome.get("validator_verdict") != validator.get("verdict")):
+                errors.append("outcome_evidence_mismatch")
+            errors.extend(_supervision_errors(row))
+    if not isinstance(row.get("provenance"), dict):
+        errors.append("invalid_provenance")
+    if row.get("schema") == GUARDED_ROLE_VIEW_SCHEMA:
+        if not isinstance(row.get("row_digest"), str) or row.get("row_digest") != _role_row_digest(row):
+            errors.append("row_digest_mismatch")
+        lineage_refs = row.get("lineage_refs")
+        if not isinstance(lineage_refs, list) or not all(
+                isinstance(item, str) and item for item in lineage_refs):
+            errors.append("invalid_lineage_refs")
+        if not isinstance(group_basis, dict):
+            errors.append("missing_group_basis")
     try:
         expected_id = export_id_for(
             run_id=row["run_id"], layer=layer, root_task_id=row["root_task_id"],
@@ -1563,119 +2192,180 @@ def validate_node_row(row: Mapping[str, Any]) -> list[str]:
     return sorted(set(errors))
 
 
-def consume_rows(rows: Sequence[Mapping[str, Any]]) -> dict:
-    rows = list(rows)
-    id_counts = Counter(str(row.get("export_id")) for row in rows)
-    if any(count > 1 for count in id_counts.values()):
-        excluded = []
+@dataclass(frozen=True)
+class LineageIndex:
+    """Verified lineage components and their known usage history.
+
+    Component IDs join sources and task families across languages and runs.
+    Missing or empty history is unknown and is rejected. Optional registry
+    fields bind rows back to the guarded production registry readback.
+    """
+
+    component_by_task: Mapping[str, str]
+    splits_by_component: Mapping[str, frozenset[str]]
+    group_id_by_task: Mapping[str, str] | None = None
+    group_basis_by_task: Mapping[str, Mapping[str, Any]] | None = None
+    registry_digest: str | None = None
+
+    def row_errors(self, rows: Sequence[Mapping[str, Any]]) -> dict[str, str]:
+        batch: dict[str, set[str]] = {}
+        components: dict[str, str | None] = {}
         for row in rows:
-            errors = validate_node_row(row)
-            reasons = sorted(set(errors) | {"duplicate_export_id"})
-            outcome = row.get("outcome") if isinstance(row.get("outcome"), dict) else {}
-            excluded.append({
-                "export_id": row.get("export_id"),
-                "layer": row.get("layer"),
-                "label": outcome.get("label"),
-                "reasons": reasons,
-            })
-        reason_counts: dict[str, int] = {}
-        for item in excluded:
-            for reason in item["reasons"]:
-                reason_counts[reason] = reason_counts.get(reason, 0) + 1
-        return {
-            "positive_rows": [],
-            "positive_count": 0,
-            "positive_by_layer": {layer: 0 for layer in LAYERS},
-            "excluded": excluded,
-            "excluded_count": len(excluded),
-            "excluded_reason_counts": reason_counts,
-        }
-    by_l2_round: dict[tuple, Mapping[str, Any]] = {}
-    by_l2_node: dict[tuple, list[Mapping[str, Any]]] = {}
-    for row in rows:
-        if row.get("layer") == "L2" and isinstance(row.get("round"), int):
-            key = (row.get("run_id"), row.get("root_task_id"), row.get("node_id"))
-            by_l2_round[(key, row["round"])] = row
+            component = self.component_by_task.get(row.get("root_task_id"))
+            components[str(row.get("export_id"))] = component
+            if component:
+                batch.setdefault(component, set()).add(row.get("group_split"))
+        errors = {}
+        for row in rows:
+            export_id = str(row.get("export_id"))
+            component = components.get(export_id)
+            history = self.splits_by_component.get(component) if component else None
+            if (not component or history is None or not history
+                    or not history <= set(LINEAGE_SPLITS)):
+                errors[export_id] = "lineage_history_unverified"
+            elif len(batch.get(component, set()) | history) > 1:
+                errors[export_id] = "lineage_split_conflict"
+            elif self.group_id_by_task is not None:
+                root = row.get("root_task_id")
+                if root in self.group_id_by_task and row.get("group_id") != self.group_id_by_task[root]:
+                    errors[export_id] = "lineage_group_mismatch"
+                basis = row.get("group_basis")
+                if isinstance(basis, Mapping) and group_id_from_basis(basis) != row.get("group_id"):
+                    errors[export_id] = "lineage_group_mismatch"
+                expected_basis = (self.group_basis_by_task or {}).get(root)
+                if isinstance(basis, Mapping) and isinstance(expected_basis, Mapping):
+                    if (group_id_from_basis(basis) != group_id_from_basis(expected_basis)):
+                        errors[export_id] = "lineage_group_mismatch"
+        return errors
+
+
+def _feedback_errors(row, by_l2_round, by_l2_node, by_node=None) -> list[str]:
+    key = (row["run_id"], row["root_task_id"], row["node_id"])
+    by_node = by_node or {}
+    row_round = row.get("round")
+    if row["layer"] == "L2" and isinstance(row_round, int) and row_round > 1:
+        prior = [
+            item for item in by_node.get(key, [])
+            if isinstance(item.get("round"), int) and item["round"] < row_round
+        ]
+        if not prior:
+            return ["invalid_feedback_link"]
+        latest_round = max(item["round"] for item in prior)
+        latest = [item for item in prior if item["round"] == latest_round]
+        if len(latest) != 1 or row.get("feedback_ref") not in (latest[0].get("validator_refs") or []):
+            return ["invalid_feedback_link"]
+    if row["layer"] == "L3" and row.get("feedback_ref"):
+        prior = [
+            item for item in by_l2_node.get(key, [])
+            if isinstance(item.get("round"), int) and isinstance(row_round, int)
+            and item["round"] < row_round
+        ]
+        if not prior:
+            return ["invalid_l3_feedback_ref"]
+        latest_round = max(item["round"] for item in prior)
+        latest = [item for item in prior if item["round"] == latest_round]
+        if len(latest) != 1 or row.get("feedback_ref") not in (latest[0].get("validator_refs") or []):
+            return ["invalid_l3_feedback_ref"]
+    return []
+
+
+def consume_rows(rows: Sequence[Mapping[str, Any]], *, scope: str = ISOLATED_PREVIEW,
+                 reviewed_digests: Iterable[str] = (),
+                 lineage: LineageIndex | None = None) -> dict:
+    """Read rows without mutating them. Review grants come from the trusted caller.
+
+    Each grant pins one exact row already cleared by a reviewer for source,
+    evidence and disclosure. Exported manifests and rows never issue grants.
+    """
+    if scope not in (ISOLATED_PREVIEW, FORMAL_TRAINING):
+        raise ValueError("unknown consumer scope")
+    grants = frozenset(reviewed_digests)
+    checked = [(row if isinstance(row, Mapping) else {}, digest(row), validate_node_row(row))
+               for row in rows]
+    ids = [row.get("export_id") for row, _, _ in checked if isinstance(row.get("export_id"), str)]
+    duplicates = len(set(ids)) != len(ids)
+    valid = [row for row, _, errors in checked if not errors]
+    if isinstance(lineage, LineageRegistry):
+        lineage = lineage.trusted_index()
+    lineage_errors = lineage.row_errors(valid) if lineage is not None else {
+        row["export_id"]: "lineage_history_unverified" for row in valid
+    }
+    by_l2_round = {}
+    by_l2_node = {}
+    by_node = {}
+    for row in valid:
+        key = (row["run_id"], row["root_task_id"], row["node_id"])
+        by_node.setdefault(key, []).append(row)
+        if row["layer"] == "L2":
+            by_l2_round.setdefault((key, row["round"]), []).append(row)
             by_l2_node.setdefault(key, []).append(row)
-    positive = []
-    excluded = []
-    for row in rows:
-        errors = validate_node_row(row)
+    review_rows, candidates, excluded, receipts = [], [], [], []
+    for row, row_digest, errors in checked:
         reasons = list(errors)
-        outcome = row.get("outcome") if isinstance(row.get("outcome"), dict) else {}
-        label = outcome.get("label")
+        export_id = row.get("export_id")
+        outcome = row.get("outcome")
+        label = outcome.get("label") if isinstance(outcome, dict) else None
+        disposition = "rejected"
+        if duplicates:
+            reasons.append("duplicate_export_id")
         if not errors:
-            if outcome.get("quarantine_reasons"):
-                reasons.append("quarantined")
-            elif label != "positive_candidate" or outcome.get("positive_candidate") is not True:
-                reasons.append("label:" + str(label))
-            elif not isinstance(row.get("validator"), dict) or row["validator"].get("verdict") != "PASS":
-                reasons.append("validator_not_pass")
-            elif not row.get("input") or not row.get("output"):
-                reasons.append("missing_evidence")
-            elif row.get("layer") == "L0":
-                if not (row.get("l0") or {}).get("step_refs"):
-                    reasons.append("missing_evidence")
-            elif not row.get("validator_refs"):
-                reasons.append("missing_evidence")
-            else:
-                if (row.get("layer") == "L2"
-                        and isinstance(row.get("round"), int) and row["round"] > 1):
-                    key = (row["run_id"], row["root_task_id"], row["node_id"])
-                    previous = by_l2_round.get((key, row["round"] - 1))
-                    previous_validators = (previous or {}).get("validator_refs") or []
-                    if not row.get("feedback_ref") or row["feedback_ref"] not in previous_validators:
-                        reasons.append("invalid_feedback_link")
-                if row.get("layer") == "L3" and row.get("feedback_ref"):
-                    key = (row["run_id"], row["root_task_id"], row["node_id"])
-                    prior = by_l2_node.get(key, [])
-                    latest = (max(prior, key=lambda item: item.get("round") or 0)
-                              if prior else None)
-                    l2_validators = (latest or {}).get("validator_refs") or []
-                    if row["feedback_ref"] not in l2_validators:
-                        reasons.append("invalid_l3_feedback_ref")
-        if reasons:
-            excluded.append({
-                "export_id": row.get("export_id"),
-                "layer": row.get("layer"),
-                "label": label,
-                "reasons": sorted(set(reasons)),
-            })
-            continue
-        positive.append({
-            "export_id": row["export_id"],
-            "layer": row["layer"],
-            "role": row["role"],
-            "run_id": row["run_id"],
-            "root_task_id": row["root_task_id"],
-            "group_id": row["group_id"],
-            "group_split": row["group_split"],
-            "node_id": row["node_id"],
-            "work_item_id": row["work_item_id"],
-            "round": row.get("round"),
-            "attempt": row.get("attempt"),
-            "feedback_ref": row.get("feedback_ref"),
-            "validator_refs": list(row["validator_refs"]),
-            "input": row["input"],
-            "output": row["output"],
-            "task_outcome": outcome.get("task_outcome"),
-            "business_status": outcome.get("business_status"),
-            "node_closed": outcome.get("node_closed"),
-        })
-    layer_counts = {layer: sum(1 for item in positive if item["layer"] == layer)
-                    for layer in LAYERS}
-    excluded_counts: dict[str, int] = {}
-    for item in excluded:
-        for reason in item["reasons"]:
-            excluded_counts[reason] = excluded_counts.get(reason, 0) + 1
+            if export_id in lineage_errors:
+                reasons.append(lineage_errors[export_id])
+            if scope == FORMAL_TRAINING:
+                reasons.extend(_formal_denials(row))
+            elif row_digest not in grants:
+                reasons.append("preview_review_not_authorized")
+            reasons.extend(_feedback_errors(row, by_l2_round, by_l2_node, by_node))
+            if not reasons:
+                retained = deepcopy(row)
+                review_rows.append(retained)
+                if row["supervision"]["eligible"]:
+                    candidates.append(retained)
+                    disposition = "preview_positive_candidate"
+                else:
+                    disposition = "review_only"
+            if disposition != "preview_positive_candidate":
+                if label == "quarantine":
+                    reasons.append("quarantined")
+                elif label != "positive_candidate":
+                    reasons.append("label:" + str(label))
+                elif not row["supervision"]["eligible"]:
+                    reasons.append("supervision_ineligible")
+        receipt = {
+            "export_id": export_id, "layer": row.get("layer"), "label": label,
+            "row_digest": row_digest, "disposition": disposition,
+            "group_id": row.get("group_id"), "group_split": row.get("group_split"),
+            "reasons": sorted(set(reasons)),
+        }
+        receipts.append(receipt)
+        if disposition != "preview_positive_candidate":
+            excluded.append(receipt)
     return {
-        "positive_rows": positive,
-        "positive_count": len(positive),
-        "positive_by_layer": layer_counts,
+        "scope": scope,
+        "review_rows": review_rows,
+        "positive_rows": candidates,
+        "positive_count": len(candidates),
+        "positive_by_layer": {layer: sum(row["layer"] == layer for row in candidates)
+                              for layer in LAYERS},
+        "training_positive_count": 0,
+        "training_negative_count": 0,
         "excluded": excluded,
         "excluded_count": len(excluded),
-        "excluded_reason_counts": excluded_counts,
+        "excluded_reason_counts": dict(Counter(
+            reason for item in excluded for reason in item["reasons"])),
+        "row_receipts": receipts,
     }
+
+
+def _formal_denials(row: Mapping[str, Any]) -> list[str]:
+    reasons = ["FORMAL_TRAINING_NOT_ADMITTED"]
+    if row.get("review_only") is True:
+        reasons.append("review_only_forbidden")
+    if row["training_eligible"] is not True:
+        reasons.append("training_ineligible")
+    if row["source_inheritance"]["training_prohibited"]:
+        reasons.append("source_training_prohibited")
+    return reasons
 
 
 def export_recursive_retriever(
@@ -1769,7 +2459,7 @@ def export_recursive_scoring(
             label_status = ("EVIDENCE_BACKED" if score["status"] == "SCORED" and
                             candidate["verification"] == "PASS" and "selected" in candidate and
                             (not candidate["selected"] or committed == "PASS") else incompleteness.UNKNOWN)
-            if view == "alignment" and origin["level"] == "R3" and score["status"] == "SCORED":
+            if origin["level"] == "R3" and score["status"] == "SCORED":
                 label_status = "AUXILIARY"
             verification_refs = []
             if outcome is not None:
@@ -1786,6 +2476,7 @@ def export_recursive_scoring(
                 "node_version": candidate["node_version"], "graph_revision": candidate["graph_revision"],
                 "work_item_id": candidate["work_item_id"], "state": candidate["state"],
                 "selected": candidate.get("selected"), "negative_sample": False,
+                "decision_eligible": origin["level"] != "R3",
                 "parent_id": candidate["parent_id"], "feedback_ref": candidate.get("feedback_ref"),
                 "verification": candidate["proof"], "committed_verification_refs": verification_refs,
                 "committed_verification": committed,
@@ -1840,11 +2531,139 @@ def export_recursive_scoring(
             "sha256": hashlib.sha256(rendered.encode()).hexdigest(), **DIAGNOSTIC}
 
 
+def _guarded_snapshot(db, root: Path, task: sqlite3.Row, records: list[dict]) -> dict:
+    from .recursive_production import diagnostic_receipt
+
+    return diagnostic_receipt(
+        db, lambda ref: _read_artifact(root, ref),
+        run_id=task["run_id"], task_id=task["task_id"], task=task, events=records,
+    )
+
+
+def _guarded_records(db, run_id: str, task_id: str) -> list[dict]:
+    return [{"id": row["id"], "node_id": row["node_id"], "event": row["event"],
+             "at": row["at"], **parse(row["payload"])} for row in db.execute(
+        "SELECT id,node_id,event,payload,at FROM recursive_events "
+        "WHERE run_id=? AND task_id=? ORDER BY id", (run_id, task_id),
+    )]
+
+
+def _guarded_audit_rows(receipt: Mapping[str, Any]) -> list[dict]:
+    run_id, task_id = receipt["run_id"], receipt["task_id"]
+    group = group_id_for(task_id)
+    rows = []
+    for call in receipt["calls"]:
+        rows.append({
+            "schema": GUARDED_ROW_SCHEMA,
+            "export_id": "guarded-audit:" + digest([run_id, task_id, call["invocation_id"]]),
+            "run_id": run_id, "root_task_id": task_id,
+            "group_id": group, "group_split": split_for_group(group),
+            **{key: call[key] for key in (
+                "invocation_id", "role", "node_id", "graph_revision", "node_version",
+                "work_item_id", "request_ref", "raw_ref", "adapted_ref", "permission_ref",
+                "candidate_id", "decision", "http_attempts",
+            )},
+            "source_kind": receipt["source_kind"],
+            "origin_class": _origin_for_source(receipt["source_kind"]),
+            "disposition": call["candidate_disposition"],
+            "exclusion_reason": ("guarded_diagnostic_only" if call["decision"] is not None
+                                 else "no_accepted_decision"),
+            "export_scope": ISOLATED_PREVIEW, "review_only": True, "training_prohibited": True,
+            "supervision": {"eligible": False}, "loss_policy": _preview_loss_policy(),
+            **BOUNDARY,
+        })
+    return rows
+
+
+def read_guarded_export(store_root: Path | str, receipt_path: Path | str, *,
+                        run_id: str, task_id: str, reviewed_receipt_digest: str,
+                        rows_path: Path | str | None = None) -> dict:
+    """Authorized, read-only reconciliation of a persisted guarded export.
+
+    The trusted caller scopes review to a receipt digest. The reader verifies it
+    against the Store and accounts for every invocation independently of JSONL.
+    """
+    source = Path(store_root).resolve()
+    receipt_path = Path(receipt_path)
+    rows_path = Path(rows_path) if rows_path is not None else _guarded_rows_path(receipt_path)
+    receipt = parse(receipt_path.read_text(encoding="utf-8"))
+    if digest(receipt) != reviewed_receipt_digest:
+        raise PermissionError("guarded_preview_review_not_authorized")
+    if (receipt.get("schema"), receipt.get("run_id"), receipt.get("task_id")) != (
+            DIAGNOSTIC_RECEIPT_SCHEMA, run_id, task_id):
+        raise ValueError("guarded export receipt identity mismatch")
+    rows = [parse(line) for line in rows_path.read_text(encoding="utf-8").split("\n") if line]
+    with closing(_connect_readonly(source)) as db:
+        db.execute("BEGIN")
+        task = db.execute(
+            "SELECT * FROM recursive_tasks WHERE run_id=? AND task_id=?", (run_id, task_id),
+        ).fetchone()
+        if task is None:
+            raise ValueError("unknown guarded diagnostic task")
+        events = _guarded_records(db, run_id, task_id)
+        reconstructed = _guarded_snapshot(db, source, task, events)
+        if digest(reconstructed) != reviewed_receipt_digest:
+            raise ValueError("guarded export receipt differs from read-only Store")
+        expected = {row["export_id"]: digest(row) for row in _guarded_audit_rows(reconstructed)}
+        work = {row["work_item_id"]: tuple(row)[1:] for row in db.execute(
+            "SELECT work_item_id,node_id,graph_revision,node_version FROM node_queue_work "
+            "WHERE run_id=? AND task_id=?", (run_id, task_id),
+        )}
+    seen = set()
+    checks = []
+    for row in rows:
+        eid = row.get("export_id") if isinstance(row, dict) else None
+        if not isinstance(eid, str) or eid in seen or expected.get(eid) != digest(row):
+            raise ValueError("guarded export row is duplicate, unexpected or changed")
+        seen.add(eid)
+        binding = (row["node_id"], row["graph_revision"], row["node_version"])
+        if work.get(row["work_item_id"]) != binding:
+            raise ValueError("guarded export row work binding differs from Store")
+        checks.append({
+            "export_id": eid, "row_digest": expected[eid], "role": row["role"],
+            "invocation_id": row["invocation_id"], "work_item_id": row["work_item_id"],
+            "group_id": row["group_id"], "group_split": row["group_split"],
+            "disposition": "review_only", "reason": row["exclusion_reason"],
+        })
+    if seen != expected.keys():
+        raise ValueError("guarded export missing invocation rows")
+    return {
+        "schema": "minari.recursive-audit-readback/1",
+        "run_id": run_id, "task_id": task_id, "export_scope": ISOLATED_PREVIEW,
+        "receipt_digest": reviewed_receipt_digest, "row_count": len(checks),
+        "rows": checks, "training_positive_count": 0, "training_negative_count": 0,
+        **BOUNDARY,
+    }
+
+
+def _guarded_rows_path(receipt_path: Path) -> Path:
+    return receipt_path.with_name(receipt_path.name + ".rows.jsonl")
+
+
+def _publish_guarded_export(receipt_path: Path, receipt: str, rows: str) -> None:
+    """Publish the two read-only artifacts without replacing any destination."""
+    sidecar = _guarded_rows_path(receipt_path)
+    if receipt_path.exists() or receipt_path.is_symlink():
+        raise FileExistsError(receipt_path)
+    with tempfile.TemporaryDirectory(prefix=".guarded-export-", dir=receipt_path.parent) as tmp:
+        staged_receipt, staged_rows = Path(tmp) / "receipt", Path(tmp) / "rows"
+        for path, value in ((staged_receipt, receipt), (staged_rows, rows)):
+            with path.open("x", encoding="utf-8") as handle:
+                handle.write(value)
+            path.chmod(0o600)
+        os.link(staged_rows, sidecar)
+        try:
+            os.link(staged_receipt, receipt_path)
+        except BaseException:
+            sidecar.unlink()
+            raise
+
+
 def export_recursive_diagnostics(
     store_root: Path | str, destination: Path | str, *, run_id: str, task_id: str,
     forbidden_tokens: Mapping[str, Iterable[str]] | None = None,
 ) -> dict:
-    """Export one offline role/1 dispatch trace as quarantined audit rows."""
+    """Export quarantined role/1 rows or a guarded receipt with separate audit rows."""
     root = Path(store_root).resolve()
     with closing(_connect_readonly(root)) as db:
         db.execute("BEGIN")
@@ -1863,27 +2682,24 @@ def export_recursive_diagnostics(
             task = db.execute(
                 "SELECT * FROM recursive_tasks WHERE run_id=? AND task_id=?", (run_id, task_id),
             ).fetchone()
-            records = [{"id": row["id"], "node_id": row["node_id"], "event": row["event"],
-                        "at": row["at"], **parse(row["payload"])} for row in db.execute(
-                "SELECT id,node_id,event,payload,at FROM recursive_events "
-                "WHERE run_id=? AND task_id=? ORDER BY id", (run_id, task_id),
-            )]
+            records = _guarded_records(db, run_id, task_id)
             guarded = task["route_ref"] or any("route_ref" in record for record in records)
             if guarded:
-                from .recursive_production import DIAGNOSTIC, diagnostic_receipt
-                receipt = diagnostic_receipt(
-                    db, lambda ref: _read_artifact(root, ref), run_id=run_id, task_id=task_id,
-                    task=task, events=records,
-                )
-                leak = (leak_scan([{**receipt, "root_task_id": task_id}], forbidden_tokens, skip_output_layers=())
+                from .recursive_production import DIAGNOSTIC
+
+                receipt = _guarded_snapshot(db, root, task, records)
+                rows = _guarded_audit_rows(receipt)
+                leak = (leak_scan([{**receipt, "root_task_id": task_id}, *rows],
+                                  forbidden_tokens, skip_output_layers=())
                         if forbidden_tokens is not None else {"status": "NOT_RUN"})
                 if leak["status"] == "FAIL":
                     raise ValueError("guarded diagnostic export failed the leak scan")
                 rendered = canonical(receipt) + "\n"
-                with Path(destination).open("x", encoding="utf-8") as handle:
-                    handle.write(rendered)
-                return {"row_count": 1, "calls": len(receipt["calls"]),
+                rows_text = "".join(canonical(row) + "\n" for row in rows)
+                _publish_guarded_export(Path(destination), rendered, rows_text)
+                return {"receipt_count": 1, "row_count": len(rows), "calls": len(receipt["calls"]),
                         "sha256": hashlib.sha256(rendered.encode()).hexdigest(),
+                        "rows_sha256": hashlib.sha256(rows_text.encode()).hexdigest(),
                         "leak_check": leak, **DIAGNOSTIC}
 
         rounds = {
@@ -2029,7 +2845,7 @@ def export_recursive_diagnostics(
             "output_refs": output_refs,
             "validator_refs": validators,
             "input": request, "output": raw["response"],
-            "validator": {"verdict": status},
+            "validator": {"kind": _SUPERVISION_CHECKS[layer], "verdict": status},
             "provenance": {"adapter": raw["schema"], "candidate_id": raw["candidate_id"],
                            "decision": decision["action"], "source_kind": "offline_scripted",
                            "round_work_item_id": round_item["work_item_id"] if round_item else None},
@@ -2059,8 +2875,1120 @@ def export_recursive_diagnostics(
             "leak_check": leak, **BOUNDARY}
 
 
+def _guarded_group_context(lineage, *, run_id: str, task_id: str,
+                           source_ref: str | None, family_ref: str | None,
+                           component_ref: str | None, language: str | None) -> dict:
+    if isinstance(lineage, LineageRegistry):
+        resolved = lineage.resolve_group(
+            run_id=run_id, root_task_id=task_id, source_ref=source_ref,
+            family_ref=family_ref, component_ref=component_ref, language=language,
+        )
+        resolved = dict(resolved)
+        if isinstance(resolved.get("group_basis"), Mapping):
+            resolved["group_basis"] = deepcopy(dict(resolved["group_basis"]))
+        return resolved
+    if isinstance(lineage, LineageIndex):
+        basis = (lineage.group_basis_by_task or {}).get(task_id)
+        if isinstance(basis, Mapping):
+            basis = deepcopy(dict(basis))
+            return {
+                "registered": True,
+                "component_id": basis.get("component_id") or lineage.component_by_task.get(task_id),
+                "group_id": basis.get("group_id") or group_id_from_basis(basis),
+                "group_basis": basis,
+                "basis_complete": bool(basis.get("basis_complete")),
+                "split": basis.get("split"),
+                "history": sorted(lineage.splits_by_component.get(
+                    lineage.component_by_task.get(task_id), frozenset())),
+                "lineage_refs": [f"lineage-registry:{lineage.registry_digest}"]
+                if lineage.registry_digest else [],
+            }
+    anchors = []
+    if source_ref is not None:
+        anchors.append({"kind": "source_item", "ref": str(source_ref), "evidence_ref": "unregistered"})
+    if family_ref is not None:
+        anchors.append({"kind": "family", "ref": str(family_ref), "evidence_ref": "unregistered"})
+    if not anchors:
+        anchors.append({"kind": "same_root", "ref": task_id, "evidence_ref": "unregistered"})
+    basis = {
+        "basis_version": GROUP_BASIS_VERSION,
+        "component_id": component_ref,
+        "anchors": anchors,
+        "lineage_edges": [],
+        "basis_complete": False,
+        "reason_codes": ["lineage_history_unverified"],
+        "languages": [language] if isinstance(language, str) and language else [],
+    }
+    basis["group_id"] = group_id_from_basis(basis)
+    return {
+        "registered": False,
+        "component_id": component_ref,
+        "group_id": basis["group_id"],
+        "group_basis": basis,
+        "basis_complete": False,
+        "split": None,
+        "history": [],
+        "lineage_refs": [],
+    }
+
+
+def _guarded_source_inheritance(root: Path, route: Mapping[str, Any],
+                                sources_doc: Mapping[str, Any]) -> dict:
+    items = [item for item in (sources_doc.get("sources") or []) if isinstance(item, Mapping)]
+    reasons = set()
+    verified = bool(items)
+    source_refs, snapshot_refs, permission_refs = set(), set(), set()
+    for item in items:
+        if item.get("source_ref"):
+            source_refs.add(str(item["source_ref"]))
+        if item.get("source_snapshot_ref"):
+            snapshot_refs.add(str(item["source_snapshot_ref"]))
+        if item.get("permission_ref"):
+            permission_refs.add(str(item["permission_ref"]))
+        if (item.get("license_status") != "recorded"
+                or item.get("license_decision") != "allowed"):
+            verified = False
+            reasons.add("source_license_unverified")
+        if (item.get("permission_status") != "recorded"
+                or not item.get("permission_ref")
+                or item.get("permissions") != "teacher_context"):
+            verified = False
+            reasons.add("source_permission_unverified")
+        if item.get("contamination_status") != "clear":
+            verified = False
+            reasons.add("source_contamination_unverified")
+        if item.get("training_prohibited") is not False:
+            reasons.add("source_training_prohibited")
+    if not items:
+        reasons.add("missing_source_inheritance")
+    training_prohibited = bool(
+        not verified
+        or not items
+        or any(item.get("training_prohibited") is not False for item in items)
+        or any(item.get("permissions") != "teacher_context" for item in items)
+    )
+    if training_prohibited:
+        reasons.add("source_training_prohibited")
+    return {
+        "status": "verified" if verified else "unverified",
+        "inheritance_ref": route.get("source_inheritance_ref"),
+        "source_refs": sorted(source_refs),
+        "source_snapshot_refs": sorted(snapshot_refs),
+        "permission_refs": sorted(permission_refs),
+        "formal_training_allowed": False,
+        "positive_supervision_allowed": False,
+        "training_prohibited": training_prohibited,
+        "reason_codes": sorted(reasons),
+    }
+
+
+def _guarded_exclusion(run_id: str, task_id: str, *, role: str | None,
+                       node_id: str | None, work_item_id: str | None,
+                       invocation_id: str | None, reason_code: str,
+                       detail: str = "", kind: str = "call",
+                       node_status: str | None = None) -> dict:
+    identity = invocation_id or node_id or "unknown"
+    return {
+        "exclusion_id": "guarded-role-exclusion:" + digest([
+            run_id, task_id, kind, identity, reason_code,
+        ]),
+        "run_id": run_id, "root_task_id": task_id,
+        "kind": kind, "role": role, "node_id": node_id,
+        "work_item_id": work_item_id, "invocation_id": invocation_id,
+        "reason_code": reason_code, "detail": detail,
+        "export_scope": ISOLATED_PREVIEW, "review_only": True,
+        "positive_supervision_allowed": False,
+        "node_status": node_status,
+        **BOUNDARY,
+    }
+
+
+def _guarded_role_finalize(row: dict, *, source_inheritance: dict,
+                           group_context: dict) -> dict:
+    group_basis = group_id = group_context.get("group_id")
+    group_basis = deepcopy(dict(group_context.get("group_basis") or {}))
+    if group_basis:
+        group_basis["group_id"] = group_id
+        if group_context.get("split") in LINEAGE_SPLITS:
+            group_basis["split"] = group_context["split"]
+        else:
+            group_basis.pop("split", None)
+    row["schema"] = GUARDED_ROLE_VIEW_SCHEMA
+    row["group_id"] = group_id
+    row["group_split"] = (group_context.get("split")
+                          if group_context.get("split") in LINEAGE_SPLITS
+                          else split_for_group(group_id))
+    row["group_basis"] = group_basis
+    row["lineage_refs"] = sorted(set(group_context.get("lineage_refs") or []))
+    row["export_scope"] = ISOLATED_PREVIEW
+    row["review_only"] = True
+    _finalize_row(row)
+    row["source_inheritance"] = deepcopy(source_inheritance)
+    row["supervision"] = {"eligible": False}
+    verdict = row["validator"]["verdict"]
+    label = _outcome_label(row, row["outcome"], verdict)
+    if label == "positive_candidate":
+        eligible = (
+            row.get("origin_class") == "autonomous_model"
+            and source_inheritance.get("status") == "verified"
+            and source_inheritance.get("positive_supervision_allowed") is True
+            and source_inheritance.get("training_prohibited") is False
+            and verdict == "PASS"
+            and row.get("row_kind") != "diagnostic_gap"
+            and group_basis.get("basis_complete") is True
+        )
+        if eligible:
+            row["supervision"] = {"eligible": True, "target": "output.raw"}
+        else:
+            reasons = set(row["outcome"].get("quarantine_reasons") or ())
+            reasons.add("supervision_ineligible")
+            row["outcome"]["quarantine_reasons"] = sorted(reasons)
+            label = _outcome_label(row, row["outcome"], verdict)
+    row["outcome"]["label"] = label
+    row["outcome"]["positive_candidate"] = label == "positive_candidate"
+    row["outcome"]["validator_verdict"] = verdict
+    row["row_digest"] = _role_row_digest(row)
+    return row
+
+
+def build_guarded_role_view(store_root: Path | str, *, run_id: str, task_id: str,
+                            lineage: LineageRegistry | LineageIndex | None = None,
+                            source_ref: str | None = None, family_ref: str | None = None,
+                            component_ref: str | None = None,
+                            language: str | None = None) -> dict:
+    """Build role-supervision view rows from one guarded Store (read-only)."""
+    root = Path(store_root).resolve()
+    with closing(_connect_readonly(root)) as db:
+        db.execute("BEGIN")
+        task = db.execute(
+            "SELECT * FROM recursive_tasks WHERE run_id=? AND task_id=?", (run_id, task_id),
+        ).fetchone()
+        if task is None:
+            raise ValueError("unknown recursive diagnostic task")
+        if "route_ref" not in task.keys() or not task["route_ref"]:
+            raise ValueError("task is not a guarded production task")
+        records = _guarded_records(db, run_id, task_id)
+        receipt = _guarded_snapshot(db, root, task, records)
+        audit_rows = _guarded_audit_rows(receipt)
+        route = _read_artifact(root, task["route_ref"])
+        policy = _read_artifact(root, route["teacher_policy_ref"])
+        sources_doc = _read_artifact(root, route["source_inheritance_ref"])
+        policy_source = policy.get("source_kind")
+
+        def table_rows(sql: str, params: tuple = ()) -> list[dict]:
+            try:
+                db.row_factory = sqlite3.Row
+                return [dict(row) for row in db.execute(sql, params)]
+            except sqlite3.OperationalError:
+                return []
+
+        round_items = {}
+        for row in table_rows(
+                "SELECT * FROM node_round_items WHERE run_id=? AND task_id=?", (run_id, task_id)):
+            round_items.setdefault(str(row.get("invocation_id")), row)
+        l1_events = {}
+        for row in table_rows("SELECT rowid,* FROM l1_decomp_events WHERE run_id=? AND task_id=?",
+                              (run_id, task_id)):
+            payload = parse(row["payload"])
+            l1_events[str(payload.get("invocation_id") or row.get("invocation_id"))] = (row, payload)
+        l1_rejections = table_rows(
+            "SELECT rowid,* FROM l1_decomp_rejections WHERE run_id=? AND task_id=?",
+            (run_id, task_id),
+        )
+        l2_submissions = {}
+        for row in table_rows("SELECT rowid,* FROM l2_reason_submissions WHERE run_id=? AND task_id=?",
+                              (run_id, task_id)):
+            receipt_payload = parse(row["receipt"])
+            l2_submissions[str(row["invocation_id"])] = (row, receipt_payload)
+        l2_artifacts = {}
+        for row in table_rows("SELECT ref,kind,payload FROM l2_reason_artifacts WHERE run_id=?", (run_id,)):
+            l2_artifacts[str(row["ref"])] = (str(row["kind"]), parse(row["payload"]))
+        l3_works = table_rows("SELECT rowid,* FROM l3_comp_work WHERE run_id=? AND task_id=?",
+                              (run_id, task_id))
+        l3_by_invocation = {}
+        l3_by_work = {}
+        for item in l3_works:
+            l3_by_invocation.setdefault(str(item.get("invocation_id")), item)
+            l3_by_work[str(item.get("work_item_id"))] = item
+        l0_requests = {}
+        for row in table_rows("SELECT rowid,* FROM l0_rec_requests WHERE run_id=? AND task_id=?",
+                              (run_id, task_id)):
+            l0_requests[str(row["request_id"])] = row
+        l0_steps = table_rows("SELECT rowid,* FROM l0_rec_steps WHERE run_id=? AND task_id=? ORDER BY step_id",
+                              (run_id, task_id))
+        l0_responses = {}
+        for row in table_rows("SELECT rowid,* FROM l0_rec_responses WHERE run_id=? AND task_id=?",
+                              (run_id, task_id)):
+            l0_responses[str(row["request_id"])] = row
+        node_states = {}
+        for row in table_rows("SELECT node_id,status,reason FROM node_queue_nodes WHERE run_id=? AND task_id=?",
+                              (run_id, task_id)):
+            node_states[str(row["node_id"])] = row
+        graph_rows = table_rows(
+            "SELECT revision,snapshot FROM node_graph_revisions WHERE run_id=? AND task_id=? "
+            "ORDER BY revision DESC LIMIT 1", (run_id, task_id))
+        graph_nodes = parse(graph_rows[0]["snapshot"]).get("nodes", []) if graph_rows else []
+        selection_decision_evidence = or_selection.decision_evidence(
+            db, lambda ref: _read_artifact(root, ref), run_id=run_id, task_id=task_id,
+        )
+
+    invoked_by_invocation = {}
+    returned_by_invocation = {}
+    decision_by_invocation = {}
+    checks_by_invocation: dict[str, dict[str, dict]] = {}
+    for event in records:
+        payload = event
+        kind = event.get("event")
+        if kind == "INVOKED":
+            invocation = "recursive:" + digest([run_id, task_id, event["id"]])
+            invoked_by_invocation[invocation] = event
+        elif kind == "RETURNED":
+            returned_by_invocation[str(payload.get("invocation_id"))] = payload
+        elif kind == "DECISION":
+            decision_by_invocation[str(payload.get("invocation_id"))] = payload
+        elif kind in ("LOCAL_CHECKED", "IMPLEMENTATION_CHECKED", "TOOL_LOOKUP",
+                      "INTERACTION_RECORDED", "DIRECT", "GRAPH_REVISED", "DOWNSTREAM_L2",
+                      "UPSTREAM_L0", "STOPPED"):
+            inv = payload.get("invocation_id")
+            if isinstance(inv, str):
+                checks_by_invocation.setdefault(inv, {})[kind] = payload
+        elif kind == "TASK_TERMINAL":
+            pass
+    terminal_events = [event for event in records if event.get("event") == "TASK_TERMINAL"]
+    terminal_status = terminal_events[-1].get("status") if terminal_events else task["status"]
+    task_outcome = {"VERIFIED": "PASS", "FAIL": "FAIL"}.get(task["status"], "UNKNOWN")
+    settlement = terminal_status if terminal_status in (
+        "STOPPED_BUDGET", "STOPPED_NO_PROGRESS", "STOPPED", "CANCELLED",
+        "INTERRUPTED", "ABANDONED") else None
+    source_inheritance = _guarded_source_inheritance(root, route, sources_doc)
+    group_context = _guarded_group_context(
+        lineage, run_id=run_id, task_id=task_id, source_ref=source_ref,
+        family_ref=family_ref, component_ref=component_ref, language=language,
+    )
+    origin = _origin_for_source(policy_source)
+    origin_reason = (origin if origin in ("scripted_or_mock", "fixed_template_control")
+                     else "non_autonomous_origin")
+    root_id = graph_nodes[0]["node_id"] if graph_nodes else None
+    l0_invocation_order: dict[str, int] = {}
+    l0_seq_by_request: dict[str, int] = {}
+    l0_invocations = [call for call in receipt["calls"] if call.get("role") == "L0"]
+    for call in l0_invocations:
+        inv = call["invocation_id"]
+        matching = [
+            step for step in l0_steps
+            if step.get("invocation_id") == inv
+            or str(step.get("invocation_id") or "").startswith(inv + ":")
+        ]
+        request_id = matching[0]["request_id"] if matching else None
+        if request_id is None:
+            candidates = [
+                rid for rid, req in l0_requests.items()
+                if req.get("node_id") == call.get("node_id")
+                and req.get("work_item_id") == call.get("work_item_id")
+            ]
+            if len(candidates) == 1:
+                request_id = candidates[0]
+        if request_id is not None:
+            seq = l0_seq_by_request.get(request_id, 0) + 1
+            l0_seq_by_request[request_id] = seq
+            l0_invocation_order[inv] = seq
+
+    def _valid_ref_list(*values) -> list[str]:
+        result = []
+        for value in values:
+            if isinstance(value, (list, tuple)):
+                items = list(value)
+            elif isinstance(value, str) and value.strip().startswith("["):
+                try:
+                    items = _json_list(value)
+                except ValueError:
+                    items = [value]
+            elif value is None:
+                items = []
+            else:
+                items = [value]
+            for item in items:
+                if isinstance(item, str) and item and item not in result:
+                    result.append(item)
+        return result
+
+    def _read_request_response(call: Mapping[str, Any]):
+        try:
+            request = _read_artifact(root, str(call.get("request_ref") or ""))
+        except (OSError, ValueError):
+            request = None
+        raw = None
+        try:
+            raw = _read_artifact(root, str(call.get("raw_ref") or ""))
+        except (OSError, ValueError):
+            raw = None
+        try:
+            adapted = _read_artifact(root, str(call.get("adapted_ref") or ""))
+        except (OSError, ValueError):
+            adapted = None
+        return request, raw, adapted
+
+    rows: list[dict] = []
+    exclusions: list[dict] = []
+    call_exclusions: list[dict] = []
+    for call_index, call in enumerate(receipt["calls"], start=1):
+        layer = call.get("role")
+        invocation_id = call.get("invocation_id")
+        node_id = call.get("node_id")
+        work_item_id = call.get("work_item_id")
+        request, raw, adapted = _read_request_response(call)
+        decision = decision_by_invocation.get(invocation_id)
+        raw_response = raw.get("response") if isinstance(raw, Mapping) else None
+        if layer not in LAYERS:
+            reason = "unsupported_role"
+        elif call.get("raw_ref") is None or raw is None or raw_response is None:
+            reason = "missing_return"
+        elif decision is None or call.get("decision") is None:
+            reason = "missing_decision"
+        elif not isinstance(request, Mapping) or not request:
+            reason = "missing_request"
+        else:
+            reason = None
+        round_item = None
+        if layer in ("L1", "L2", "L3"):
+            round_item = (round_items.get(str(invocation_id))
+                          or round_items.get("l3-round:" + str(invocation_id)))
+            if reason is None and round_item is None:
+                reason = "missing_role_round"
+        if reason is not None:
+            exclusions.append(_guarded_exclusion(
+                run_id, task_id, role=layer, node_id=node_id, work_item_id=work_item_id,
+                invocation_id=invocation_id, reason_code=reason,
+                detail=f"guarded call could not be converted to a role row ({reason})",
+            ))
+            call_exclusions.append(exclusions[-1])
+            continue
+
+        input_refs = []
+        output_refs = []
+        validator_refs = []
+        validator: dict[str, Any]
+        row_kind = "interaction_recovery"
+        business_status = "UNKNOWN"
+        node_closed = False
+        feedback_ref = None
+        change_kind = None
+        change_ref = None
+        feedback_evidence = None
+        extra_provenance: dict[str, Any] = {}
+        l0_block = None
+        if layer == "L1":
+            event_row, event_payload = l1_events.get(str(invocation_id), (None, {}))
+            status = event_payload.get("status")
+            if status is None:
+                accepted = any(key in checks_by_invocation.get(str(invocation_id), {})
+                               for key in ("GRAPH_REVISED", "DIRECT"))
+                status = "ACCEPTED" if accepted else "REJECTED"
+            verdict = ("PASS" if status == "ACCEPTED" else
+                       "FAIL" if status == "REJECTED" else "UNKNOWN")
+            validator_refs = _valid_ref_list(
+                event_payload.get("validator_artifact_ref"),
+                event_payload.get("artifact_ref"),
+                event_payload.get("input_artifact_ref"),
+                (round_item or {}).get("validator_refs"),
+            )
+            if not validator_refs:
+                exclusions.append(_guarded_exclusion(
+                    run_id, task_id, role=layer, node_id=node_id, work_item_id=work_item_id,
+                    invocation_id=invocation_id, reason_code="missing_decomposition_receipt",
+                    detail="L1 call lacks decomposition admission evidence",
+                ))
+                call_exclusions.append(exclusions[-1])
+                continue
+            input_refs = _valid_ref_list((round_item or {}).get("input_refs"),
+                                         call.get("request_ref"))
+            output_refs = _valid_ref_list((round_item or {}).get("output_refs"),
+                                          call.get("adapted_ref"), call.get("raw_ref"))
+            feedback_ref = (round_item or {}).get("feedback_ref") or event_payload.get("feedback_ref")
+            change_kind = (round_item or {}).get("change_kind")
+            change_ref = (round_item or {}).get("change_ref")
+            if status != "ACCEPTED":
+                row_kind = "decomposition_decision"
+            elif feedback_ref:
+                row_kind = "decomposition_revision"
+            elif node_id == root_id and int((round_item or {}).get("round") or 0) == 1:
+                row_kind = "decomposition_root"
+            else:
+                row_kind = "decomposition_recursive"
+            validator = {
+                "kind": _SUPERVISION_CHECKS["L1"], "verdict": verdict,
+                "status": status, "evidence_refs": list(validator_refs),
+                "input_revision": event_payload.get("input_revision"),
+                "output_revision": event_payload.get("output_revision"),
+            }
+            business_status = status
+            node_closed = status == "ACCEPTED"
+            extra_provenance.update({
+                "l1_event_fingerprint": (event_row or {}).get("fingerprint"),
+                "l1_artifact_ref": event_payload.get("artifact_ref"),
+                "decomposition_intents": event_payload.get("decomposition_intents"),
+            })
+        elif layer == "L2":
+            submission_row, submission_receipt = l2_submissions.get(str(invocation_id), (None, {}))
+            receipt_round = submission_receipt.get("round") or {}
+            feedback_ref = (round_item or {}).get("feedback_ref") or receipt_round.get("feedback_ref")
+            change_kind = (round_item or {}).get("change_kind") or receipt_round.get("change_kind")
+            change_ref = (round_item or {}).get("change_ref") or receipt_round.get("change_ref")
+            validator_refs = _valid_ref_list((round_item or {}).get("validator_refs"))
+            if not validator_refs:
+                exclusions.append(_guarded_exclusion(
+                    run_id, task_id, role=layer, node_id=node_id, work_item_id=work_item_id,
+                    invocation_id=invocation_id, reason_code="missing_validator_ref",
+                    detail="L2 call lacks independent validator evidence",
+                ))
+                call_exclusions.append(exclusions[-1])
+                continue
+            validator_payload = l2_artifacts.get(validator_refs[0], (None, None))[1]
+            verdict, checks = _l2_verdict(validator_payload) if validator_payload else ("UNKNOWN", {})
+            output_refs_l2 = _valid_ref_list((round_item or {}).get("output_refs"))
+            output_payload = l2_artifacts.get(output_refs_l2[0], (None, None))[1] if output_refs_l2 else None
+            output_kind = output_payload.get("kind") if isinstance(output_payload, Mapping) else None
+            round_no = int((round_item or {}).get("round") or receipt_round.get("round") or 0)
+            if output_kind == "gap" or decision.get("action") == "ask":
+                row_kind = "diagnostic_gap"
+            elif round_no == 1:
+                row_kind = "initial_judgment"
+            elif change_kind == "feedback":
+                row_kind = "feedback_revision"
+            elif change_kind == "gap":
+                row_kind = "l0_feedback_revision"
+            elif change_kind == "independent_failure":
+                row_kind = "independent_failure_revision"
+            else:
+                row_kind = "revision"
+            business_status = submission_receipt.get("business_status") or (
+                "PASS" if verdict == "PASS" else "FAIL" if verdict == "FAIL" else "UNKNOWN")
+            node_closed = bool(submission_receipt.get("node_closed"))
+            input_refs = _valid_ref_list((round_item or {}).get("input_refs"),
+                                         call.get("request_ref"))
+            output_refs = _valid_ref_list((round_item or {}).get("output_refs"),
+                                          call.get("adapted_ref"), call.get("raw_ref"))
+            validator = {
+                "kind": _SUPERVISION_CHECKS["L2"], "verdict": verdict,
+                "checks": checks, "output_kind": output_kind,
+                "evidence_refs": list(validator_refs),
+            }
+            extra_provenance.update({
+                "l2_receipt": {
+                    "business_status": business_status,
+                    "node_closed": node_closed,
+                    "work_status": submission_receipt.get("work_status"),
+                },
+                "l2_output_ref": output_refs_l2[0] if output_refs_l2 else None,
+                "l2_output_kind": output_kind,
+            })
+        elif layer == "L3":
+            event = checks_by_invocation.get(str(invocation_id), {}).get("IMPLEMENTATION_CHECKED", {})
+            work = l3_by_invocation.get(str(invocation_id))
+            if work is None and round_item is not None:
+                work = l3_by_work.get(str(round_item.get("work_item_id")))
+            validator_refs = _valid_ref_list(
+                event.get("validator_refs"), (round_item or {}).get("validator_refs"),
+                (work or {}).get("validator_refs"),
+            )
+            if not validator_refs:
+                exclusions.append(_guarded_exclusion(
+                    run_id, task_id, role=layer, node_id=node_id, work_item_id=work_item_id,
+                    invocation_id=invocation_id, reason_code="missing_validator_ref",
+                    detail="L3 call lacks independent local-check evidence",
+                ))
+                call_exclusions.append(exclusions[-1])
+                continue
+            status = event.get("status") or (work or {}).get("local_verification")
+            if status not in ("PASS", "FAIL"):
+                status = ("PASS" if work and work.get("status") == "DONE" else "UNKNOWN")
+            verdict = status
+            feedback_ref = (round_item or {}).get("feedback_ref")
+            change_kind = (round_item or {}).get("change_kind")
+            change_ref = (round_item or {}).get("change_ref")
+            row_kind = "local_implementation"
+            business_status = status
+            node_closed = bool(work and work.get("status") == "DONE"
+                               and work.get("local_verification") == "PASS")
+            input_refs = _valid_ref_list((round_item or {}).get("input_refs"),
+                                         (work or {}).get("input_refs"),
+                                         call.get("request_ref"))
+            output_refs = _valid_ref_list((round_item or {}).get("output_refs"),
+                                          (work or {}).get("output_refs"),
+                                          call.get("adapted_ref"), call.get("raw_ref"))
+            validator = {
+                "kind": _SUPERVISION_CHECKS["L3"], "verdict": verdict,
+                "status": status, "evidence_refs": list(validator_refs),
+                "local_checks": parse((work or {}).get("local_checks"))
+                if (work or {}).get("local_checks") else {},
+            }
+            extra_provenance.update({
+                "l3_work_item_id": (work or {}).get("work_item_id"),
+                "flowback_id": event.get("flowback_id") or (work or {}).get("flowback_id"),
+                "failure_class": (work or {}).get("failure_class"),
+                "patch_refs": _json_list((work or {}).get("patch_refs")),
+                "authority_ref": (work or {}).get("authority_ref"),
+            })
+        else:
+            inv = str(invocation_id)
+            matching = [
+                step for step in l0_steps
+                if step.get("invocation_id") == inv
+                or str(step.get("invocation_id") or "").startswith(inv + ":")
+            ]
+            request_id = matching[0]["request_id"] if matching else None
+            if request_id is None:
+                candidates = [
+                    rid for rid, req in l0_requests.items()
+                    if req.get("node_id") == node_id
+                    and req.get("work_item_id") == work_item_id
+                ]
+                if len(candidates) == 1:
+                    request_id = candidates[0]
+            if request_id is None:
+                exclusions.append(_guarded_exclusion(
+                    run_id, task_id, role=layer, node_id=node_id, work_item_id=work_item_id,
+                    invocation_id=invocation_id, reason_code="missing_l0_request_binding",
+                    detail="L0 call cannot be bound to a durable recovery request",
+                ))
+                call_exclusions.append(exclusions[-1])
+                continue
+            request_row = l0_requests.get(request_id, {})
+            response_row = l0_responses.get(request_id)
+            step_refs = ["l0_rec_steps:" + str(step["step_id"]) for step in matching]
+            step_sources = sorted({
+                ref for step in matching for ref in _json_list(step.get("source_refs"))
+                if isinstance(ref, str) and ref
+            })
+            request_status = request_row.get("status")
+            verdict = ("PASS" if matching and decision is not None and request_status in (
+                "WAITING", "WOKEN", "ABANDONED") else "UNKNOWN")
+            row_kind = "l0_upward_ask_recovery"
+            business_status = request_status or decision.get("action") or "UNKNOWN"
+            node_closed = False
+            input_refs = _valid_ref_list(call.get("request_ref"))
+            output_refs = _valid_ref_list(call.get("adapted_ref"), call.get("raw_ref"))
+            validator_refs = []
+            l0_block = {
+                "request_id": request_id,
+                "request_invocation_id": request_row.get("request_invocation_id"),
+                "action_seq": l0_invocation_order.get(inv, 1),
+                "request_ref": call.get("request_ref"),
+                "step_refs": step_refs,
+                "response_id": (response_row or {}).get("response_id"),
+                "wake_ref": ("l0-response:" + str(response_row["response_id"])
+                             if response_row and response_row.get("response_id") else None),
+            }
+            validator = {
+                "kind": _SUPERVISION_CHECKS["L0"], "verdict": verdict,
+                "request_id": request_id, "step_refs": step_refs,
+                "response_present": response_row is not None,
+                "response_kind": (response_row or {}).get("response_kind"),
+                "status": request_status,
+            }
+            extra_provenance.update({
+                "l0_request_id": request_id,
+                "l0_response_id": (response_row or {}).get("response_id"),
+                "step_source_refs": step_sources,
+                "gap_key": request_row.get("gap_key"),
+            })
+
+        round_no = None if layer == "L0" else (round_item or {}).get("round")
+        attempt_no = None if layer == "L0" else (round_item or {}).get("attempt")
+        if layer != "L0" and (not isinstance(round_no, int) or not isinstance(attempt_no, int)):
+            exclusions.append(_guarded_exclusion(
+                run_id, task_id, role=layer, node_id=node_id, work_item_id=work_item_id,
+                invocation_id=invocation_id, reason_code="missing_role_round",
+                detail="role round item lacks numeric round/attempt",
+            ))
+            call_exclusions.append(exclusions[-1])
+            continue
+        issues: list[str] = []
+        if origin != "autonomous_model":
+            issues.append(origin_reason)
+        if source_inheritance["status"] != "verified":
+            issues.append("source_inheritance_unverified")
+        if source_inheritance["training_prohibited"]:
+            issues.append("source_training_prohibited")
+        if row_kind == "diagnostic_gap" and verdict == "FAIL":
+            issues.append("gap_evidence_failed")
+        row = {
+            "schema_version": SCHEMA_VERSION,
+            "export_id": export_id_for(
+                run_id=run_id, layer=layer, root_task_id=task_id, node_id=node_id,
+                invocation_key=invocation_id, round_no=round_no, attempt_no=attempt_no,
+            ),
+            "run_id": run_id, "source_store": _store_label(root),
+            "root_task_id": task_id, "layer": layer, "role": layer,
+            "row_kind": row_kind,
+            "node_id": node_id, "work_item_id": work_item_id,
+            "round": round_no, "attempt": attempt_no,
+            "invocation_id": invocation_id, "call_id": str(call_index),
+            "feedback_ref": feedback_ref, "change_kind": change_kind,
+            "change_ref": change_ref, "feedback_evidence": feedback_evidence,
+            "input_refs": input_refs, "output_refs": output_refs,
+            "validator_refs": validator_refs,
+            "request_ref": call.get("request_ref"), "response_ref": call.get("raw_ref"),
+            "input": dict(request), "output": {"raw": raw_response},
+            "validator": validator,
+            "provenance": {
+                "adapter": raw.get("schema") if isinstance(raw, Mapping) else None,
+                "candidate_id": (raw or {}).get("candidate_id") or call.get("candidate_id"),
+                "decision": decision.get("action") if isinstance(decision, Mapping) else call.get("decision"),
+                "source_kind": policy_source,
+                "view": "guarded_role_supervision",
+                "raw_ref": call.get("raw_ref"), "adapted_ref": call.get("adapted_ref"),
+                "permission_ref": call.get("permission_ref"),
+                "http_attempts": call.get("http_attempts") or [],
+                **extra_provenance,
+            },
+            "outcome": {
+                "task_outcome": task_outcome,
+                "label": "pending",
+                "positive_candidate": False,
+                "business_status": business_status,
+                "node_closed": node_closed,
+                "validator_verdict": verdict,
+                "quarantine_reasons": sorted(set(issues)),
+                **({"settlement_status": settlement} if settlement else {}),
+            },
+            **BOUNDARY,
+        }
+        if layer == "L0":
+            row["null_reasons"] = dict(_L0_NULL_REASONS)
+            row["l0"] = l0_block
+        row = _guarded_role_finalize(
+            row, source_inheritance=source_inheritance, group_context=group_context,
+        )
+        errors = validate_node_row(row)
+        if errors:
+            exclusions.append(_guarded_exclusion(
+                run_id, task_id, role=layer, node_id=node_id, work_item_id=work_item_id,
+                invocation_id=invocation_id, reason_code="invalid_role_row",
+                detail=",".join(errors),
+            ))
+            call_exclusions.append(exclusions[-1])
+            continue
+        rows.append(row)
+
+    invoked_nodes = {str(call.get("node_id")) for call in receipt["calls"]}
+    node_exclusions = []
+    for node in graph_nodes:
+        node_id = str(node.get("node_id"))
+        if node_id in invoked_nodes:
+            continue
+        state = node_states.get(node_id, {})
+        exclusion = _guarded_exclusion(
+            run_id, task_id, role=None, node_id=node_id,
+            work_item_id=None, invocation_id=None,
+            reason_code="no_role_model_output",
+            detail="node has no role model call (unselected/waiting branch or deterministic runtime record)",
+            kind="node", node_status=state.get("status"),
+        )
+        exclusions.append(exclusion)
+        node_exclusions.append(exclusion)
+
+    calls_by_role = Counter(str(call.get("role")) for call in receipt["calls"])
+    rows_by_role = Counter(row["layer"] for row in rows)
+    excl_calls_by_role = Counter(str(item.get("role")) for item in call_exclusions)
+    invoked_events_by_role = Counter(
+        event.get("role") for event in records if event.get("event") == "INVOKED")
+    checks = []
+    ok = True
+
+    def add_check(layer: str, exported: int, expected: int, source: str) -> None:
+        nonlocal ok
+        matched = exported == expected
+        if not matched:
+            ok = False
+        checks.append({"layer": layer, "exported": exported, "expected": expected,
+                       "source": source, "matched": matched})
+
+    for layer in LAYERS:
+        add_check(layer, rows_by_role.get(layer, 0) + excl_calls_by_role.get(layer, 0),
+                  calls_by_role.get(layer, 0), "receipt.calls")
+        add_check(layer, rows_by_role.get(layer, 0) + excl_calls_by_role.get(layer, 0),
+                  invoked_events_by_role.get(layer, 0), "recursive_events.INVOKED")
+    round_counts = Counter()
+    for item in round_items.values():
+        round_counts[str(item.get("role"))] += 1
+    round_exclusions = Counter()
+    for item in call_exclusions:
+        inv = str(item.get("invocation_id"))
+        if round_items.get(inv) or round_items.get("l3-round:" + inv):
+            round_exclusions[str(item.get("role"))] += 1
+    for layer in ("L1", "L2", "L3"):
+        add_check(layer,
+                  rows_by_role.get(layer, 0) + round_exclusions.get(layer, 0),
+                  round_counts.get(layer, 0), "node_round_items")
+    l1_expected = len(l1_events) + len(l1_rejections)
+    add_check("L1", rows_by_role.get("L1", 0), l1_expected,
+              "l1_decomp_events+l1_decomp_rejections")
+    add_check("L2", rows_by_role.get("L2", 0), len(l2_submissions), "l2_reason_submissions")
+    add_check("L3", rows_by_role.get("L3", 0) + excl_calls_by_role.get("L3", 0),
+              len(l3_works), "l3_comp_work")
+    stored_step_ids = {int(step["step_id"]) for step in l0_steps}
+    exported_step_ids = set()
+    for row in rows:
+        if row["layer"] == "L0":
+            for ref in (row.get("l0") or {}).get("step_refs") or []:
+                match = str(ref).rsplit(":", 1)[-1]
+                if match.isdigit():
+                    exported_step_ids.add(int(match))
+    add_check("L0", len(exported_step_ids), len(stored_step_ids), "l0_rec_steps")
+    if len(receipt["calls"]) != len(rows) + len(call_exclusions):
+        ok = False
+    return {
+        "run_id": run_id, "task_id": task_id, "source_store": _store_label(root),
+        "receipt": receipt, "receipt_digest": digest(receipt),
+        "audit_rows": audit_rows, "rows": rows, "exclusions": exclusions,
+        "call_exclusions": call_exclusions, "node_exclusions": node_exclusions,
+        "source_inheritance": source_inheritance,
+        "group_context": group_context,
+        "policy_source_kind": policy_source,
+        "decision_evidence": selection_decision_evidence,
+        "reconciliation": {
+            "ok": ok,
+            "call_count": len(receipt["calls"]),
+            "row_count": len(rows),
+            "call_exclusion_count": len(call_exclusions),
+            "node_exclusion_count": len(node_exclusions),
+            "layer_counts": {layer: rows_by_role.get(layer, 0) for layer in LAYERS},
+            "excluded_by_role": {layer: excl_calls_by_role.get(layer, 0) for layer in LAYERS},
+            "checks": checks,
+            "uninvoked_nodes": [item.get("node_id") for item in node_exclusions],
+            "unexplained_orphans": 0 if ok else sum(
+                0 if check["matched"] else abs(check["expected"] - check["exported"])
+                for check in checks
+            ),
+        },
+    }
+
+
+def export_guarded_role_supervision(
+    store_root: Path | str, destination: Path | str, *, run_id: str, task_id: str,
+    export_scope: str | None = None, scope: str | None = None,
+    lineage: LineageRegistry | LineageIndex | None = None,
+    source_ref: str | None = None, family_ref: str | None = None,
+    component_ref: str | None = None, language: str | None = None,
+    forbidden_tokens: Mapping[str, Iterable[str]] | None = None,
+) -> dict:
+    """Export guarded role-supervision view rows under an explicit scope.
+
+    ``formal_training`` is rejected while formal admission is closed.  The
+    published package keeps audit rows and role-supervision rows as separate
+    typed files and never overwrites an existing destination.
+    """
+    if export_scope is not None and scope is not None and export_scope != scope:
+        raise ValueError("conflicting export scope arguments")
+    if export_scope is None:
+        export_scope = scope if scope is not None else ISOLATED_PREVIEW
+    if export_scope not in (ISOLATED_PREVIEW, FORMAL_TRAINING):
+        raise ValueError("unknown export scope")
+    if export_scope == FORMAL_TRAINING:
+        raise PermissionError("FORMAL_TRAINING_NOT_ADMITTED")
+    built = build_guarded_role_view(
+        store_root, run_id=run_id, task_id=task_id, lineage=lineage,
+        source_ref=source_ref, family_ref=family_ref,
+        component_ref=component_ref, language=language,
+    )
+    rows = built["rows"]
+    if not built["reconciliation"]["ok"]:
+        raise ValueError("guarded role view reconciliation failed")
+    destination = Path(destination)
+    if destination.exists() or destination.is_symlink():
+        raise FileExistsError(f"export destination already exists: {destination}")
+    rows_text = "".join(canonical(row) + "\n" for row in rows)
+    exclusions_text = "".join(canonical(item) + "\n" for item in built["exclusions"])
+    receipt_text = canonical(built["receipt"]) + "\n"
+    audit_text = "".join(canonical(row) + "\n" for row in built["audit_rows"])
+    if forbidden_tokens is None:
+        leak = {"status": "NOT_RUN", "checked_rows": 0, "checked_tokens": 0,
+                "matches": [], "skip_output_layers": []}
+    else:
+        leak = leak_scan(rows, forbidden_tokens, skip_output_layers=())
+        if leak["status"] == "FAIL":
+            raise ValueError("guarded role view failed the leak scan")
+    layer_counts = {layer: 0 for layer in LAYERS}
+    label_counts: dict[str, int] = {}
+    for row in rows:
+        layer_counts[row["layer"]] += 1
+        label = row["outcome"]["label"]
+        label_counts[label] = label_counts.get(label, 0) + 1
+    files = {
+        "rows.jsonl": hashlib.sha256(rows_text.encode("utf-8")).hexdigest(),
+        "exclusions.jsonl": hashlib.sha256(exclusions_text.encode("utf-8")).hexdigest(),
+        "audit-receipt.jsonl": hashlib.sha256(receipt_text.encode("utf-8")).hexdigest(),
+        "audit-rows.jsonl": hashlib.sha256(audit_text.encode("utf-8")).hexdigest(),
+    }
+    manifest = {
+        "schema": GUARDED_ROLE_EXPORT_SCHEMA,
+        "schema_version": GUARDED_ROLE_EXPORT_SCHEMA,
+        "generated_by": "data_factory.node_export",
+        "offline_only": True,
+        "export_scope": ISOLATED_PREVIEW,
+        "formal_admission": {"status": "not_admitted"},
+        "formal_training_admitted": False,
+        "scope_separation": {"isolated_preview": True, "formal_training": False},
+        **BOUNDARY,
+        "run_id": run_id, "task_id": task_id, "source_store": built["source_store"],
+        "receipt_digest": built["receipt_digest"],
+        "role_row_schema": GUARDED_ROLE_VIEW_SCHEMA,
+        "role_row_schema_version": SCHEMA_VERSION,
+        "audit_row_schema": GUARDED_ROW_SCHEMA,
+        "row_count": len(rows),
+        "exclusion_count": len(built["exclusions"]),
+        "call_count": built["reconciliation"]["call_count"],
+        "layer_counts": layer_counts,
+        "label_counts": dict(sorted(label_counts.items())),
+        "groups": group_plan(rows),
+        "lineage": {
+            "component_id": built["group_context"].get("component_id"),
+            "group_id": built["group_context"].get("group_id"),
+            "basis_complete": bool(built["group_context"].get("basis_complete")),
+            "split": built["group_context"].get("split"),
+            "registered": bool(built["group_context"].get("registered")),
+            "lineage_refs": built["group_context"].get("lineage_refs") or [],
+        },
+        "reconciliation": built["reconciliation"],
+        "leak_check": leak,
+        "files": files,
+        "decision_evidence": built.get("decision_evidence") or [],
+        "decision_evidence_counts": {
+            owner: sum(1 for item in (built.get("decision_evidence") or [])
+                       if item.get("decision_owner") == owner)
+            for owner in ("runtime", "L1", "L2")
+        },
+        "audit_rows_are_not_training_rows": True,
+        "consumable": leak.get("status") == "PASS",
+        **({"non_consumable_reason": "leak_check_not_run"}
+           if leak.get("status") != "PASS" else {}),
+    }
+    manifest["bundle_id"] = digest(manifest)
+    directory = Path(destination)
+    directory.parent.mkdir(parents=True, exist_ok=True)
+    temp = Path(tempfile.mkdtemp(prefix=".guarded-role-export-", dir=directory.parent))
+    try:
+        (temp / "rows.jsonl").write_text(rows_text, encoding="utf-8")
+        (temp / "exclusions.jsonl").write_text(exclusions_text, encoding="utf-8")
+        (temp / "audit-receipt.jsonl").write_text(receipt_text, encoding="utf-8")
+        (temp / "audit-rows.jsonl").write_text(audit_text, encoding="utf-8")
+        (temp / "manifest.json").write_text(canonical(manifest) + "\n", encoding="utf-8")
+        if directory.exists() or directory.is_symlink():
+            raise FileExistsError(f"export destination already exists: {directory}")
+        os.rename(temp, directory)
+    except BaseException:
+        shutil.rmtree(temp, ignore_errors=True)
+        raise
+    return manifest
+
+
+def consume_guarded_role_supervision(
+    destination: Path | str, *, scope: str = ISOLATED_PREVIEW,
+    reviewed_digests: Iterable[str] = (),
+    lineage: LineageRegistry | LineageIndex | None = None,
+    store_root: Path | str | None = None,
+    forbidden_tokens: Mapping[str, Iterable[str]] | None = None,
+) -> dict:
+    """Read a guarded role-supervision package back without mutating it.
+
+    Package hashes, manifest cross-consistency and Store reconstruction are
+    verified before consumption; an audit row never becomes a role row because
+    only rows.jsonl is consumed and validate_node_row keeps audit rows
+    explicitly non-training.  Packages without a PASS leak check fail closed.
+    """
+    directory = Path(destination)
+    manifest = parse((directory / "manifest.json").read_text(encoding="utf-8"))
+    if (manifest.get("schema") != GUARDED_ROLE_EXPORT_SCHEMA
+            or manifest.get("schema_version") != GUARDED_ROLE_EXPORT_SCHEMA):
+        raise ValueError("guarded role export schema mismatch")
+    if (manifest.get("generated_by") != "data_factory.node_export"
+            or manifest.get("offline_only") is not True):
+        raise ValueError("guarded role export generator or offline flag mismatch")
+    if manifest.get("export_scope") != ISOLATED_PREVIEW:
+        raise ValueError("guarded role export is not isolated_preview")
+    if manifest.get("formal_admission") != {"status": "not_admitted"}:
+        raise ValueError("guarded role export formal admission is not closed")
+    if (manifest.get("formal_training_admitted") is not False
+            or manifest.get("scope_separation") != {
+                "isolated_preview": True, "formal_training": False}):
+        raise ValueError("guarded role export formal boundary mismatch")
+    for flag in ("training_eligible", "production_enabled", "formal_export"):
+        if manifest.get(flag) is not False:
+            raise ValueError(f"guarded role export boundary violation: {flag}")
+    if manifest.get("audit_rows_are_not_training_rows") is not True:
+        raise ValueError("guarded role export audit row marker mismatch")
+    if manifest.get("role_row_schema") != GUARDED_ROLE_VIEW_SCHEMA:
+        raise ValueError("guarded role export row schema mismatch")
+    if manifest.get("role_row_schema_version") != SCHEMA_VERSION:
+        raise ValueError("guarded role export row schema version mismatch")
+    if manifest.get("audit_row_schema") != GUARDED_ROW_SCHEMA:
+        raise ValueError("guarded role export audit row schema mismatch")
+    if manifest.get("consumable") is False:
+        raise ValueError("guarded role export is explicitly non-consumable")
+    if "consumable" in manifest and manifest.get("consumable") is not True:
+        raise ValueError("guarded role export consumable flag is invalid")
+    leak = manifest.get("leak_check")
+    if not isinstance(leak, dict) or leak.get("status") != "PASS":
+        raise ValueError("guarded role export leak_check is not PASS")
+    if leak.get("matches") != [] or leak.get("skip_output_layers") != []:
+        raise ValueError("guarded role export leak_check evidence mismatch")
+    if type(leak.get("checked_rows")) is not int or type(leak.get("checked_tokens")) is not int:
+        raise ValueError("guarded role export leak_check counters missing")
+    bundle_body = {key: value for key, value in manifest.items() if key != "bundle_id"}
+    if manifest.get("bundle_id") != digest(bundle_body):
+        raise ValueError("guarded role export bundle_id mismatch")
+    files = manifest.get("files")
+    expected_files = ("rows.jsonl", "exclusions.jsonl", "audit-receipt.jsonl", "audit-rows.jsonl")
+    if not isinstance(files, dict) or set(files) != set(expected_files):
+        raise ValueError("guarded role export file manifest mismatch")
+    file_texts = {}
+    for name in expected_files:
+        text = (directory / name).read_text(encoding="utf-8")
+        file_texts[name] = text
+        if hash_sha256(text) != files.get(name):
+            raise ValueError(f"guarded role export file digest mismatch: {name}")
+    rows = [parse(line) for line in file_texts["rows.jsonl"].splitlines() if line.strip()]
+    exclusions = [parse(line) for line in file_texts["exclusions.jsonl"].splitlines() if line.strip()]
+    audit_rows = [parse(line) for line in file_texts["audit-rows.jsonl"].splitlines() if line.strip()]
+    receipt = parse(file_texts["audit-receipt.jsonl"].strip())
+    if manifest.get("row_count") != len(rows) or manifest.get("exclusion_count") != len(exclusions):
+        raise ValueError("guarded role export row count mismatch")
+    if leak.get("checked_rows") != len(rows):
+        raise ValueError("guarded role export leak_check row count mismatch")
+    if digest(receipt) != manifest.get("receipt_digest"):
+        raise ValueError("guarded role export receipt digest mismatch")
+    if not all(validate_node_row(row) == ["guarded_audit_not_training_row"] for row in audit_rows):
+        raise ValueError("guarded audit rows changed type")
+    for index, row in enumerate(rows):
+        errors = validate_node_row(row)
+        if errors:
+            raise ValueError(f"guarded role row {index} invalid: {errors}")
+        if (row.get("run_id") != manifest.get("run_id")
+                or row.get("root_task_id") != manifest.get("task_id")):
+            raise ValueError("guarded role row identity differs from manifest")
+    if group_plan(rows) != manifest.get("groups"):
+        raise ValueError("guarded role export groups mismatch")
+    layer_counts = {layer: 0 for layer in LAYERS}
+    label_counts: dict[str, int] = {}
+    for row in rows:
+        layer_counts[row["layer"]] += 1
+        label = row["outcome"]["label"]
+        label_counts[label] = label_counts.get(label, 0) + 1
+    if manifest.get("layer_counts") != layer_counts:
+        raise ValueError("guarded role export layer counts mismatch")
+    if manifest.get("label_counts") != dict(sorted(label_counts.items())):
+        raise ValueError("guarded role export label counts mismatch")
+    calls = receipt.get("calls")
+    if not isinstance(calls, list):
+        raise ValueError("guarded role export receipt calls missing")
+    if manifest.get("call_count") != len(calls):
+        raise ValueError("guarded role export call count mismatch")
+    reconciliation = manifest.get("reconciliation")
+    if not isinstance(reconciliation, dict) or reconciliation.get("ok") is not True:
+        raise ValueError("guarded role export reconciliation is not ok")
+    if (reconciliation.get("call_count") != len(calls)
+            or reconciliation.get("row_count") != len(rows)
+            or reconciliation.get("layer_counts") != layer_counts
+            or reconciliation.get("unexplained_orphans") != 0):
+        raise ValueError("guarded role export reconciliation cross-check failed")
+    checks = reconciliation.get("checks")
+    if not isinstance(checks, list) or not checks or not all(
+            isinstance(item, dict) and item.get("matched") is True for item in checks):
+        raise ValueError("guarded role export reconciliation check failed")
+    lineage_block = manifest.get("lineage")
+    if not isinstance(lineage_block, dict):
+        raise ValueError("guarded role export lineage block missing")
+    expected_split = (lineage_block.get("split")
+                      if lineage_block.get("split") in LINEAGE_SPLITS
+                      else split_for_group(lineage_block.get("group_id")))
+    for row in rows:
+        if (row.get("group_id") != lineage_block.get("group_id")
+                or row.get("group_split") != expected_split
+                or sorted(row.get("lineage_refs") or []) != sorted(
+                    lineage_block.get("lineage_refs") or [])
+                or (row.get("group_basis") or {}).get("group_id") != lineage_block.get("group_id")):
+            raise ValueError("guarded role export lineage differs from manifest")
+        if lineage_block.get("split") in LINEAGE_SPLITS and (
+                row.get("group_basis") or {}).get("split") != lineage_block.get("split"):
+            raise ValueError("guarded role export group split differs from manifest")
+    decision_evidence = manifest.get("decision_evidence")
+    if decision_evidence is not None:
+        if not isinstance(decision_evidence, list):
+            raise ValueError("guarded role export decision evidence is invalid")
+        for entry in decision_evidence:
+            if not isinstance(entry, dict):
+                raise ValueError("guarded role export decision evidence entry invalid")
+            owner = entry.get("decision_owner")
+            if (owner not in ("runtime", "L1", "L2")
+                    or entry.get("decided_by") != owner
+                    or entry.get("role_supervision_row") is not False
+                    or entry.get("training_supervision") is not False
+                    or any(entry.get(flag) is not False for flag in BOUNDARY)
+                    or not isinstance(entry.get("credential_ref"), str)
+                    or not isinstance(entry.get("selected_node_id"), str)
+                    or entry.get("selected_node_id") in (entry.get("unselected_node_ids") or [])
+                    or entry.get("policy_version") != or_selection.SELECTION_POLICY_VERSION):
+                raise ValueError("guarded role export decision evidence attribution invalid")
+        expected_counts = {
+            owner: sum(1 for item in decision_evidence
+                       if item.get("decision_owner") == owner)
+            for owner in ("runtime", "L1", "L2")
+        }
+        if manifest.get("decision_evidence_counts") != expected_counts:
+            raise ValueError("guarded role export decision evidence counts mismatch")
+    replayed = None
+    if store_root is not None:
+        replayed = build_guarded_role_view(
+            store_root, run_id=manifest["run_id"], task_id=manifest["task_id"],
+            lineage=lineage,
+        )
+        if canonical(replayed["rows"]) != canonical(rows):
+            raise ValueError("guarded role export differs from read-only Store")
+        if canonical(replayed["exclusions"]) != canonical(exclusions):
+            raise ValueError("guarded role export exclusions differ from read-only Store")
+        if digest(replayed["receipt"]) != manifest.get("receipt_digest"):
+            raise ValueError("guarded role export receipt differs from Store")
+        if canonical(replayed["reconciliation"]) != canonical(reconciliation):
+            raise ValueError("guarded role export reconciliation differs from Store")
+        if decision_evidence is not None and canonical(
+                replayed.get("decision_evidence") or []) != canonical(decision_evidence):
+            raise ValueError("guarded role export decision evidence differs from Store")
+    if forbidden_tokens is not None:
+        leak = leak_scan(rows, forbidden_tokens, skip_output_layers=())
+        if leak["status"] != "PASS":
+            raise ValueError("guarded role export failed the leak scan")
+    consumption = consume_rows(
+        rows, scope=scope, reviewed_digests=reviewed_digests, lineage=lineage,
+    )
+    return {
+        "schema": "minari.guarded-role-readback/1",
+        "run_id": manifest.get("run_id"), "task_id": manifest.get("task_id"),
+        "export_scope": ISOLATED_PREVIEW, "requested_scope": scope,
+        "row_count": len(rows), "exclusion_count": len(exclusions),
+        "audit_row_count": len(audit_rows),
+        "audit_rows_rejected_as_training": True,
+        "receipt_digest": manifest.get("receipt_digest"),
+        "manifest_digest": digest(manifest),
+        "files_verified": True,
+        "leak_check": leak,
+        "store_replayed": replayed is not None,
+        "consumption": consumption,
+        "positive_count": consumption["positive_count"],
+        "training_positive_count": 0,
+        "training_negative_count": 0,
+        "review_only": True,
+        **BOUNDARY,
+    }
+
+
+def hash_sha256(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
 def export_node_views(store_roots: Sequence[Path | str], destination: Path | str,
-                      *, forbidden_tokens: Mapping[str, Iterable[str]] | None = None) -> dict:
+                      *, forbidden_tokens: Mapping[str, Iterable[str]] | None = None,
+                      lineage: LineageIndex | None = None) -> dict:
     if not store_roots:
         raise ValueError("at least one store root is required")
     rows = build_rows(store_roots)
@@ -2068,6 +3996,10 @@ def export_node_views(store_roots: Sequence[Path | str], destination: Path | str
         errors = validate_node_row(row)
         if errors:
             raise ValueError(f"node export row {index} failed validation: {errors}")
+    if lineage is not None:
+        lineage_errors = lineage.row_errors(rows)
+        if lineage_errors:
+            raise ValueError(f"node export failed lineage checks: {lineage_errors}")
     directory = Path(destination)
     if directory.exists() or directory.is_symlink():
         raise FileExistsError(f"export destination already exists: {directory}")
@@ -2099,6 +4031,9 @@ def export_node_views(store_roots: Sequence[Path | str], destination: Path | str
         "offline_only": True,
         "isolation": "rd10_per_node_isolated_export",
         "formal_admission": "not_performed",
+        "formal_training_admitted": False,
+        "scope_separation": {"isolated_preview": True, "formal_training": False},
+        "export_scope": ISOLATED_PREVIEW,
         "training_eligible": False,
         "production_enabled": False,
         "formal_export": False,
@@ -2145,26 +4080,29 @@ def export_node_views(store_roots: Sequence[Path | str], destination: Path | str
 
 
 class NodeTrainingConsumer:
-    """Reference offline training consumer for the RD-10 per-node JSONL export."""
+    """Reference reader for RD-10 packages under an explicit consumer scope."""
 
     def __init__(self, directory: Path | str, *,
                  forbidden_tokens: Mapping[str, Iterable[str]] | None = None,
-                 store_roots: Sequence[Path | str] | None = None):
+                 store_roots: Sequence[Path | str] | None = None,
+                 scope: str = ISOLATED_PREVIEW, reviewed_digests: Iterable[str] = (),
+                 lineage: LineageIndex | None = None):
         self.directory = Path(directory)
         self.manifest = parse((self.directory / "manifest.json").read_text(encoding="utf-8"))
-        self.raw_text = (self.directory / "nodes.jsonl").read_text(encoding="utf-8")
-        self.file_digest = hashlib.sha256(self.raw_text.encode("utf-8")).hexdigest()
-        self.rows = [parse(line) for line in self.raw_text.splitlines() if line.strip()]
-        self.evidence = verify_evidence(self.rows, store_roots) if store_roots else None
-        self.reconciliation = (
-            reconcile_with_store(store_roots, self.rows) if store_roots else None
-        )
-        self.leak = (
-            leak_scan(self.rows, forbidden_tokens) if forbidden_tokens is not None else None
-        )
-        self.groups = group_plan(self.rows)
-        self.consumption = consume_rows(self.rows)
+        raw_text = (self.directory / "nodes.jsonl").read_text(encoding="utf-8")
+        self.file_digest = hashlib.sha256(raw_text.encode("utf-8")).hexdigest()
+        self._rows = [parse(line) for line in raw_text.split("\n") if line.strip()]
+        try:
+            self.groups = group_plan(self._rows)
+        except (KeyError, TypeError, ValueError, AttributeError):
+            self.groups = None
         self.errors = self._validate()
+        self.evidence = self.reconciliation = self.leak = None
+        if not self.errors and store_roots:
+            self.evidence = verify_evidence(self._rows, store_roots)
+            self.reconciliation = reconcile_with_store(store_roots, self._rows)
+        if not self.errors and forbidden_tokens is not None:
+            self.leak = leak_scan(self._rows, forbidden_tokens)
         if self.evidence is not None and not self.evidence["ok"]:
             self.errors.append("evidence_verification_failed")
         if self.reconciliation is not None and not self.reconciliation["ok"]:
@@ -2172,25 +4110,31 @@ class NodeTrainingConsumer:
         if self.leak is not None and self.leak["status"] != "PASS":
             self.errors.append("leak_check_failed")
         self.errors = sorted(set(self.errors))
+        self._consumption = consume_rows(
+            self._rows, scope=scope, reviewed_digests=reviewed_digests if not self.errors else (),
+            lineage=lineage,
+        )
         self.validation = {
             "ok": not self.errors,
             "errors": self.errors,
-            "row_count": len(self.rows),
+            "row_count": len(self._rows),
             "layer_counts": self._layer_counts(),
             "duplicate_export_ids": self._duplicate_ids(),
         }
 
     def _layer_counts(self) -> dict:
         counts = {layer: 0 for layer in LAYERS}
-        for row in self.rows:
-            if row.get("layer") in counts:
+        for row in self._rows:
+            if isinstance(row, dict) and row.get("layer") in LAYERS:
                 counts[row["layer"]] += 1
         return counts
 
     def _duplicate_ids(self) -> list:
         seen, duplicates = set(), set()
-        for row in self.rows:
-            eid = row.get("export_id")
+        for row in self._rows:
+            eid = row.get("export_id") if isinstance(row, dict) else None
+            if not isinstance(eid, str):
+                continue
             if eid in seen:
                 duplicates.add(eid)
             seen.add(eid)
@@ -2200,6 +4144,13 @@ class NodeTrainingConsumer:
         errors: list[str] = []
         if self.manifest.get("schema_version") != EXPORT_SCHEMA_VERSION:
             errors.append("manifest_schema_version")
+        if (self.manifest.get("export_scope") != ISOLATED_PREVIEW
+                or self.manifest.get("formal_admission") != "not_performed"
+                or self.manifest.get("formal_training_admitted") is not False
+                or self.manifest.get("scope_separation") != {
+                    "isolated_preview": True, "formal_training": False,
+                }):
+            errors.append("manifest_scope")
         if self.manifest.get("offline_only") is not True:
             errors.append("manifest_not_offline_only")
         for flag in ("training_eligible", "production_enabled", "formal_export"):
@@ -2214,19 +4165,27 @@ class NodeTrainingConsumer:
         reconciliation = self.manifest.get("reconciliation")
         if not isinstance(reconciliation, dict) or reconciliation.get("ok") is not True:
             errors.append("reconciliation_failed")
-        if self.manifest.get("row_count") != len(self.rows):
+        if self.manifest.get("row_count") != len(self._rows):
             errors.append("row_count_mismatch")
         if self.manifest.get("layer_counts") != self._layer_counts():
             errors.append("layer_counts_mismatch")
-        if self.manifest.get("groups") != self.groups:
+        if self.groups is None or self.manifest.get("groups") != self.groups:
             errors.append("manifest_groups_mismatch")
         if self._duplicate_ids():
             errors.append("duplicate_export_id")
-        for index, row in enumerate(self.rows):
+        for index, row in enumerate(self._rows):
             row_errors = validate_node_row(row)
             if row_errors:
                 errors.append(f"row[{index}]:{','.join(row_errors)}")
         return errors
+
+    @property
+    def rows(self) -> list[dict]:
+        return deepcopy(self._consumption["review_rows"])
+
+    @property
+    def consumption(self) -> dict:
+        return deepcopy(self._consumption)
 
     def by_group(self) -> dict:
         result: dict[str, list[dict]] = {}
@@ -2242,22 +4201,25 @@ class NodeTrainingConsumer:
     def positive_examples(self, *, split: str | None = None) -> list[dict]:
         if not self.validation["ok"]:
             return []
-        rows = list(self.consumption["positive_rows"])
+        rows = deepcopy(self._consumption["positive_rows"])
         if split is not None:
             rows = [row for row in rows if row["group_split"] == split]
         return rows
 
     def report(self) -> dict:
         return {
-            "row_count": len(self.rows),
+            "row_count": len(self._rows),
             "layer_counts": self._layer_counts(),
             "schema_valid": not self.errors,
             "schema_errors": list(self.errors),
-            "positive_count": self.consumption["positive_count"],
-            "positive_by_layer": self.consumption["positive_by_layer"],
-            "excluded_count": self.consumption["excluded_count"],
-            "excluded_reason_counts": self.consumption["excluded_reason_counts"],
-            "group_count": len(self.groups),
+            "positive_count": self._consumption["positive_count"],
+            "positive_by_layer": dict(self._consumption["positive_by_layer"]),
+            "excluded_count": self._consumption["excluded_count"],
+            "excluded_reason_counts": dict(self._consumption["excluded_reason_counts"]),
+            "group_count": len(self.groups or {}),
+            "scope": self._consumption["scope"],
+            "training_positive_count": self._consumption["training_positive_count"],
+            "training_negative_count": self._consumption["training_negative_count"],
             "evidence_verification": self.evidence,
             "reconciliation_ok": (
                 None if self.reconciliation is None else self.reconciliation["ok"]

@@ -30,6 +30,7 @@ from typing import ClassVar, Mapping
 
 from .common.schema import canonical, digest
 from .common.storage import safe
+from .failure_attribution import attribute_failure
 from .node_graph import NodeGraphStore
 from .node_queue import NodeQueue
 from .node_rounds import NodeRounds
@@ -98,6 +99,14 @@ class CompositionConflict(L3CompositionError):
         self.conflict_type = conflict_type
         self.responsible_node_id = responsible_node_id
         self.responsible_nodes = tuple(responsible_nodes)
+
+
+def implementation_binding(port, artifact, artifact_ref, implementation_work):
+    """Bind a verified implementation without replacing its original artifact."""
+    return {
+        "kind": port.kind, "value": artifact["content"], "port": port.name,
+        "artifact_ref": artifact_ref, "implementation_work": implementation_work,
+    }
 
 
 def _identifier(name, value):
@@ -932,6 +941,9 @@ class L3Composition:
         task_id, node_id = work["task_id"], work["node_id"]
         error = None
         result = None
+        attribution = None
+        attribution_ref = None
+        flowback_id = None
 
         class _AbortRejection(Exception):
             pass
@@ -1218,8 +1230,15 @@ class L3Composition:
                         [self.run_id, task_id, node_id, work_item_id, failure_class]
                     )
                 now = _utc_now()
+                attribution_ref = None
                 if flowback_id is not None:
                     target_role = FAILURE_TARGETS[failure_class]
+                    attribution = attribute_failure(
+                        self.store.read, graph=graph, source_kind="local_check",
+                        failure_class=failure_class, responsible_node_id=responsible_node_id,
+                        evidence_refs=failure_evidence_refs,
+                    )
+                    attribution_ref = digest(attribution)
                     db.execute(
                         "INSERT INTO l3_comp_flows(flowback_id,run_id,task_id,node_id,"
                         "responsible_node_id,failure_class,target_role,evidence_refs,"
@@ -1261,13 +1280,22 @@ class L3Composition:
                                 "responsible_node_id": responsible_node_id,
                                 "failure_class": failure_class,
                                 "target_role": target_role,
+                                "attribution_ref": attribution_ref,
                                 "evidence_refs": list(failure_evidence_refs)},
+                    )
+                    self._log_event(
+                        db, task_id=task_id, node_id=node_id, event="FAILURE_ATTRIBUTED",
+                        detail={"flowback_id": flowback_id, "attribution_ref": attribution_ref,
+                                "attributed_role": attribution["role"],
+                                "status": attribution["status"]},
                     )
                 result = _work_dict(self._get_work_row(db, work_item_id))
             except _AbortRejection:
                 pass
         if error is not None:
             raise error
+        if flowback_id is not None and attribution_ref is not None:
+            self.store.artifact(attribution)
         return result
 
     def _latest_l3_work(self, db, task_id, node_id, graph_revision, node_version):
@@ -1293,10 +1321,15 @@ class L3Composition:
 
     def create_composition_order(self, *, task_id, invocation_id, artifacts,
                                  graph_revision=None, original_obligations=(),
-                                 global_verification=None, extra_inputs=None):
+                                 global_verification=None, extra_inputs=None,
+                                 consumer_id=None):
         """Explicitly wire terminal node artifacts into a deterministic order."""
         task_id = _identifier("task_id", task_id)
         invocation_id = _identifier("invocation_id", invocation_id)
+        if consumer_id is not None:
+            _identifier("consumer_id", consumer_id)
+            if graph_revision is None or original_obligations or global_verification or extra_inputs:
+                raise ValueError("scoped composition requires a current revision and wiring only")
         if isinstance(artifacts, str):
             raise ValueError("artifacts must be a collection")
         try:
@@ -1351,8 +1384,11 @@ class L3Composition:
             "global_verification": normalized_global,
             "extra_inputs": normalized_extra,
         }
+        if consumer_id is not None:
+            payload["consumer_id"] = consumer_id
         payload_text = canonical(payload)
         safe(json.loads(payload_text))
+        self._prepare_or_selections(task_id, graph_revision=graph_revision)
         with closing(self.store.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             existing = self._order_by_invocation(db, invocation_id)
@@ -1362,7 +1398,7 @@ class L3Composition:
                     raise KeyError(task_id)
                 current_revision = graph.revision
                 if (current_revision != existing["graph_revision"]
-                        and graph_revision != existing["graph_revision"]):
+                        and (consumer_id is not None or graph_revision != existing["graph_revision"])):
                     detail = {
                         "invocation_id": invocation_id,
                         "reason_code": "STALE_COMPOSITION",
@@ -1395,6 +1431,14 @@ class L3Composition:
                     historical["historical"] = True
                     historical["current_graph_revision"] = current_revision
                     order = historical
+                elif consumer_id is not None:
+                    order, error = self._create_order_in_tx(
+                        db, task_id=task_id, invocation_id=invocation_id,
+                        artifacts=normalized_artifacts, graph_revision=graph_revision,
+                        original_obligations=normalized_obligations,
+                        global_verification=normalized_global, extra_inputs=normalized_extra,
+                        payload_text=payload_text, consumer_id=consumer_id, existing=existing,
+                    )
                 elif existing["status"] != "PASS":
                     order = existing
                 else:
@@ -1418,9 +1462,12 @@ class L3Composition:
                     global_verification=normalized_global,
                     extra_inputs=normalized_extra,
                     payload_text=payload_text,
+                    consumer_id=consumer_id,
                 )
         if error is not None:
             raise error
+        if isinstance(order, Mapping) and isinstance(order.get("failure_attribution"), Mapping):
+            self.store.artifact(order["failure_attribution"])
         return order
 
     def _composition_conflict(self, db, task_id, conflict_type, responsible_node_id,
@@ -1460,9 +1507,98 @@ class L3Composition:
                 )
         return None
 
+    def _check_contribution(self, graph, node, work, index):
+        proof = graph.evidence_for(node.node_id)
+        if not all(self._evidence_is_readable(ref) for _, ref in proof.passed_checks):
+            return "implementation_evidence", "composition check evidence is unreadable"
+        if work is not None:
+            if (work["status"] != "DONE" or work["local_verification"] != "PASS"
+                    or work["node_contract_hash"] != _node_contract_hash(node)
+                    or work["dependency_bindings"] != graph.dependency_outputs(node.node_id)
+                    or work["local_checks"] != dict(proof.passed_checks)):
+                return "implementation_evidence", "implementation does not match current contribution evidence"
+            if (not set(node.scope.reads) <= set(work["authorized_reads"])
+                    or not set(node.scope.writes) <= set(work["authorized_writes"])
+                    or not set(work["writes"]) <= set(node.scope.writes)):
+                return "scope_overlap", "implementation contribution exceeds its authorization"
+        for port in node.outputs:
+            art = index.get((node.node_id, port.name))
+            if art is None:
+                continue  # The required-output check records the missing port.
+            try:
+                binding = self.store.read(art["artifact_ref"])
+                if (not isinstance(binding, dict) or binding.get("port") != port.name
+                        or binding.get("kind") != port.kind or "value" not in binding):
+                    return "artifact_binding", "output binding does not match its declared port"
+                if work is None:
+                    if "implementation_work" in binding:
+                        return "implementation_evidence", "implementation output lacks its work record"
+                else:
+                    raw_ref = binding["artifact_ref"]
+                    if (raw_ref not in work["patch_refs"]
+                            or binding != implementation_binding(port, self.store.read(raw_ref),
+                                                                 raw_ref, work["work_item_id"])):
+                        return "artifact_binding", "output differs from the verified implementation artifact"
+            except (KeyError, TypeError, ValueError, OSError):
+                return "artifact_binding", "complete verified output binding is unavailable"
+        return None
+
+    @staticmethod
+    def _authorized_shared_read(reader, work, writer_id, resources, index):
+        if work is None or not set(resources) <= set(work["authorized_reads"]):
+            return False
+        return any(
+            edge.producer_id == writer_id
+            and (art := index.get((writer_id, edge.output_port))) is not None
+            and work["dependency_bindings"].get(edge.input_port) == art["artifact_ref"]
+            and art["artifact_ref"] in work["input_refs"]
+            for edge in reader.dependencies
+        )
+
+    def _prepare_or_selections(self, task_id, *, graph_revision=None):
+        """Persist Runtime-derived unique OR credentials before a write tx."""
+        from . import or_selection
+        with closing(self.store.connect()) as db:
+            graph = self.graphs._load(db, task_id)
+            if graph is None:
+                return
+            if graph_revision is not None and graph.revision != graph_revision:
+                return
+            for node in graph.nodes:
+                duties = [duty for duty in node.obligations
+                          if duty.mode == "OR" and duty.children]
+                if not duties:
+                    continue
+                try:
+                    existing = or_selection.node_selections(
+                        db, self.store, run_id=self.run_id, graph=graph,
+                        node_id=node.node_id,
+                    ).get(node.node_id, {})
+                except or_selection.SelectionRejected:
+                    raise
+                except (ValueError, OSError):
+                    existing = {}
+                for obligation in duties:
+                    candidates = or_selection.legal_candidates(
+                        graph, obligation, read=self.store.read,
+                    )
+                    if len(candidates) != 1 or obligation.obligation_id in existing:
+                        continue
+                    outcome = or_selection.resolve_selection(
+                        graph, node, obligation, run_id=self.run_id,
+                        read=self.store.read,
+                    )
+                    if outcome["status"] != "SELECTED":
+                        continue
+                    or_selection.store_selection(
+                        self.store, run_id=self.run_id, graph=graph, node=node,
+                        obligation=obligation, credential=outcome["credential"],
+                    )
+
     def _create_order_in_tx(self, db, *, task_id, invocation_id, artifacts,
                             graph_revision, original_obligations,
-                            global_verification, extra_inputs, payload_text):
+                            global_verification, extra_inputs, payload_text, consumer_id=None,
+                            existing=None):
         def reject(conflict_type, responsible_node_id, responsible_nodes,
                    message, extra=None):
             return None, self._composition_conflict(
@@ -1480,8 +1616,78 @@ class L3Composition:
                 {"requested_revision": graph_revision,
                  "current_revision": graph.revision},
             )
+        from . import or_selection
+        try:
+            selections = or_selection.graph_selections(
+                db, self.store, run_id=self.run_id, graph=graph, strict=True,
+            )
+        except or_selection.SelectionRejected as error:
+            return reject(
+                "selection_rejected", graph.root_id, (graph.root_id,), str(error),
+            )
         nodes = {node.node_id: node for node in graph.nodes}
         root_id = graph.root_id
+        scoped = consumer_id is not None
+        if scoped:
+            if consumer_id not in nodes:
+                return reject("unknown_node", consumer_id, (consumer_id,), "unknown composition consumer")
+            try:
+                contributor_ids = set(graph.composition_contributors(
+                    consumer_id, selections=selections,
+                ))
+            except ValueError as error:
+                return reject("contribution", consumer_id, (consumer_id,), str(error))
+            contribution_nodes = [node for node in graph.nodes if node.node_id in contributor_ids]
+            active_nodes = contribution_nodes
+            consumers = [*contribution_nodes, nodes[consumer_id]]
+        else:
+            # Non-scoped composition includes only actual contributions and
+            # their real dependency closure. An unselected OR branch does not
+            # carry artifact or obligation duties.
+            contributor_ids = {root_id}
+            pending = [root_id]
+            while pending:
+                current = nodes[pending.pop()]
+                related = {edge.producer_id for edge in current.dependencies}
+                for duty in current.obligations:
+                    if duty.mode != "OR":
+                        related.update(duty.children)
+                        continue
+                    try:
+                        related.update(graph.contributing_children(
+                            current.node_id, duty, selections,
+                        ))
+                    except ValueError as error:
+                        return reject(
+                            "selection_rejected", current.node_id,
+                            (current.node_id,), str(error),
+                        )
+                for child in sorted(related - contributor_ids):
+                    contributor_ids.add(child)
+                    pending.append(child)
+            contribution_nodes = [node for node in graph.nodes if node.node_id in contributor_ids]
+            active_nodes = list(graph.nodes)
+            consumers = contribution_nodes
+        for node in contribution_nodes:
+            for duty in node.obligations:
+                if duty.mode != "OR" or not duty.children:
+                    continue
+                candidates = or_selection.legal_candidates(
+                    graph, duty, read=self.store.read,
+                )
+                if not candidates:
+                    continue
+                selected = (selections.get(node.node_id) or {}).get(duty.obligation_id)
+                if selected is None:
+                    return reject(
+                        "selection_rejected", node.node_id, (node.node_id,),
+                        "OR contribution requires a current selection credential",
+                    )
+                if selected not in {item["node_id"] for item in candidates}:
+                    return reject(
+                        "selection_rejected", node.node_id, (node.node_id,),
+                        "OR selection names an unavailable contribution",
+                    )
         gv_responsible = global_verification.get("responsible_node_id")
         if gv_responsible is not None and gv_responsible not in nodes:
             return reject(
@@ -1507,6 +1713,8 @@ class L3Composition:
                     f"artifact references unknown node {node_id}",
                     {"port": art["port"]},
                 )
+            if node_id not in contributor_ids:
+                return reject("contribution", node_id, (node_id,), "artifact is outside contribution closure")
             node = nodes[node_id]
             if art["port"] not in {port.name for port in node.outputs}:
                 return reject(
@@ -1515,6 +1723,9 @@ class L3Composition:
                     {"port": art["port"]},
                 )
             expected_version = graph.node_version(node_id)
+            if scoped and (art["port_version"] is None or art["graph_revision"] is None):
+                return reject("port_version", node_id, (node_id,),
+                              "composition artifact requires explicit versions")
             port_version = (art["port_version"]
                             if art["port_version"] is not None else expected_version)
             if port_version != expected_version:
@@ -1564,22 +1775,25 @@ class L3Composition:
             return None, conflict
 
         leaf_ids = [
-            node.node_id for node in graph.nodes
+            node.node_id for node in contribution_nodes
             if not graph.children_of(node.node_id)
         ]
         node_results = {}
         l3_by_node = {}
-        for node in graph.nodes:
+        for node in active_nodes:
             node_id = node.node_id
-            verified = graph.evidence_for(node_id) is not None
+            proof = graph.evidence_for(node_id)
+            verified = proof is not None
             latest = self._latest_l3_work(
-                db, task_id, node_id, graph.revision, graph.node_version(node_id),
+                db, task_id, node_id, proof.revision if scoped else graph.revision,
+                graph.node_version(node_id),
             )
-            l3_by_node[node_id] = latest
             l3_terminal = (
                 latest is not None and latest["status"] == "DONE"
                 and latest["local_verification"] == "PASS"
             )
+            # A failed L3 attempt can be followed by a valid L2 contribution.
+            l3_by_node[node_id] = latest if not scoped or l3_terminal else None
             if graph.children_of(node_id) and node_id != root_id:
                 legal_terminal = verified
             else:
@@ -1605,7 +1819,7 @@ class L3Composition:
                     {"graph_status": graph.status(node_id), "observed": observed},
                 )
 
-        for consumer in graph.nodes:
+        for consumer in consumers:
             for edge in consumer.dependencies:
                 if not node_results[edge.producer_id]["graph_verified"]:
                     return reject(
@@ -1618,7 +1832,7 @@ class L3Composition:
                     )
 
         scopes = {}
-        for node in graph.nodes:
+        for node in contribution_nodes:
             node_id = node.node_id
             base_reads = set(node.scope.reads)
             base_writes = set(node.scope.writes)
@@ -1630,12 +1844,20 @@ class L3Composition:
                 actual_writes = base_writes
             reads = base_reads | artifact_reads[node_id]
             writes = actual_writes | artifact_writes[node_id]
-            outside = sorted(writes - base_writes)
+            if scoped:
+                # A checker reporting fewer writes cannot remove a declared reservation.
+                writes |= base_writes
+                error = self._check_contribution(graph, node, latest, index)
+                if error:
+                    conflict_type, message = error
+                    return reject(conflict_type, node_id, (node_id,), message)
+            outside = sorted((writes - base_writes) | (reads - base_reads if scoped else set()))
             if outside:
                 return reject(
                     "scope_overlap", node_id, (node_id,),
-                    f"node {node_id} writes outside its node region during composition",
-                    {"outside_writes": outside},
+                    f"node {node_id} accesses resources outside its node region during composition"
+                    if scoped else f"node {node_id} writes outside its node region during composition",
+                    {"outside_access" if scoped else "outside_writes": outside},
                 )
             scopes[node_id] = {"reads": sorted(reads), "writes": sorted(writes)}
 
@@ -1661,7 +1883,10 @@ class L3Composition:
                 shared = sorted(writes & set(scopes[reader_id]["reads"]))
                 if not shared:
                     continue
-                if writer_id in self._producer_closure(nodes, reader_id):
+                if scoped and self._authorized_shared_read(nodes[reader_id], l3_by_node[reader_id],
+                                                          writer_id, shared, index):
+                    continue
+                if not scoped and writer_id in self._producer_closure(nodes, reader_id):
                     continue
                 return reject(
                     "scope_overlap", writer_id, (writer_id, reader_id),
@@ -1674,10 +1899,11 @@ class L3Composition:
         node_inputs = defaultdict(dict)
         required_outputs = set()
         consumers_of = defaultdict(list)
-        for leaf_id in leaf_ids:
-            for port in nodes[leaf_id].outputs:
-                required_outputs.add((leaf_id, port.name))
-        for node in graph.nodes:
+        output_nodes = contributor_ids if scoped else leaf_ids
+        for producer_id in output_nodes:
+            for port in nodes[producer_id].outputs:
+                required_outputs.add((producer_id, port.name))
+        for node in consumers:
             for edge in node.dependencies:
                 required_outputs.add((edge.producer_id, edge.output_port))
                 consumers_of[(edge.producer_id, edge.output_port)].append(
@@ -1704,7 +1930,7 @@ class L3Composition:
                 f"missing output artifact for node {producer_id} port '{port_name}'",
                 {"producer_id": producer_id, "output_port": port_name},
             )
-        for node in graph.nodes:
+        for node in consumers:
             for edge in node.dependencies:
                 art = index[(edge.producer_id, edge.output_port)]
                 bindings.append({
@@ -1719,7 +1945,7 @@ class L3Composition:
                 node_inputs[node.node_id][edge.input_port] = art["artifact_ref"]
 
         node_outputs = {}
-        for node in graph.nodes:
+        for node in active_nodes:
             outputs = {}
             evidence = graph.evidence_for(node.node_id)
             if evidence is not None:
@@ -1731,9 +1957,11 @@ class L3Composition:
             node_results[node.node_id]["outputs"] = outputs
 
         all_obligations = []
-        for node in graph.nodes:
+        for node in contribution_nodes:
             for obligation in node.obligations:
-                closed = graph.obligation_closed(node.node_id, obligation.obligation_id)
+                closed = graph.obligation_closed(
+                    node.node_id, obligation.obligation_id, selections=selections,
+                )
                 all_obligations.append({
                     "node_id": node.node_id,
                     "obligation_id": obligation.obligation_id,
@@ -1748,19 +1976,15 @@ class L3Composition:
         original_records = []
         for item in original_obligations:
             match = None
-            for record in all_obligations:
-                if item["obligation_id"] is not None:
-                    if record["obligation_id"] == item["obligation_id"]:
-                        match = record
-                        break
-                elif record["requirement"] == item["requirement"]:
-                    match = record
-                    break
+            if item["obligation_id"] is not None:
+                match = next((record for record in all_obligations
+                              if record["obligation_id"] == item["obligation_id"]), None)
             if match is None:
                 original_records.append({
                     "obligation_id": item["obligation_id"],
                     "requirement": item["requirement"],
                     "mapped": False,
+                    "mapping_basis": "exact_obligation_id",
                     "matched_obligation_id": None,
                     "node_id": root_id,
                     "closed": False,
@@ -1769,9 +1993,9 @@ class L3Composition:
                 continue
             original_records.append({
                 "obligation_id": item["obligation_id"],
-                "requirement": (item["requirement"] if item["requirement"] is not None
-                                else match["requirement"]),
+                "requirement": item["requirement"] if item["requirement"] is not None else match["requirement"],
                 "mapped": True,
+                "mapping_basis": "exact_obligation_id",
                 "matched_obligation_id": match["obligation_id"],
                 "node_id": match["node_id"],
                 "closed": match["closed"],
@@ -1779,11 +2003,12 @@ class L3Composition:
             })
 
         root = nodes[root_id]
-        root_obligations_closed = all(
-            graph.obligation_closed(root_id, obligation.obligation_id)
+        root_closed = not scoped and graph.evidence_for(root_id) is not None and all(
+            graph.obligation_closed(
+                root_id, obligation.obligation_id, selections=selections,
+            )
             for obligation in root.obligations
         )
-        root_closed = graph.evidence_for(root_id) is not None and root_obligations_closed
         unmet_original = [
             record for record in original_records
             if not (record["mapped"] and record["closed"])
@@ -1797,7 +2022,7 @@ class L3Composition:
         unclosed_obligations = [
             record for record in all_obligations if not record["closed"]
         ]
-        pending_nodes = [root_id] if not root_closed else []
+        pending_nodes = [consumer_id if scoped else root_id] if not root_closed else []
         partial_result = None
         responsible_node_id = None
         if not root_closed:
@@ -1809,7 +2034,7 @@ class L3Composition:
             )
             partial_result = {
                 "status": "UNKNOWN",
-                "reason": "root_not_closed",
+                "reason": "scoped_wiring_only" if scoped else "root_not_closed",
                 "terminal_nodes": terminal_nodes,
                 "pending_nodes": pending_nodes,
                 "local_outputs": {
@@ -1913,6 +2138,15 @@ class L3Composition:
                 "status": "OPEN",
                 "created_at": now,
             }
+        attribution_ref = None
+        attribution_record = None
+        if overall_status == "FAIL":
+            attr_source = "global_verification" if not global_passed else "composition_original_obligation"
+            attribution_record = attribute_failure(
+                self.store.read, graph=graph, source_kind=attr_source,
+                failure_class=flow_class, responsible_node_id=responsible_node_id,
+                evidence_refs=flow_evidence,
+            )
         result = {
             "kind": "WIRING_COMPOSITION",
             "deterministic": True,
@@ -1928,6 +2162,14 @@ class L3Composition:
             "scopes": scopes,
             "node_results": node_results,
             "obligations": all_obligations,
+            "contributions": {
+                "nodes": sorted(contributor_ids),
+                "dependency_closure": sorted({
+                    edge.producer_id for node in contribution_nodes for edge in node.dependencies
+                }),
+                "unselected_or_excluded": sorted(nodes.keys() - contributor_ids),
+                "basis": "actual_obligations_and_real_dependency_closure",
+            },
             "original_obligations": original_records,
             "global_verification": global_verification,
             "extra_inputs": extra_inputs,
@@ -1939,7 +2181,15 @@ class L3Composition:
             "flowback_id": flowback_id,
             "partial_result": partial_result,
             "conflicts": [],
+            **({"failure_attribution": attribution_record} if attribution_record else {}),
         }
+        if scoped:
+            result.update(consumer_id=consumer_id, wiring_verified=True, formal_export=False)
+        if existing is not None:
+            if any(existing.get(key) != value for key, value in result.items()):
+                return reject("order_evidence", consumer_id, (consumer_id,),
+                              "stored scoped order differs from current wiring")
+            return existing, None
         if overall_status == "FAIL":
             result["primary_failure"] = primary_failure
             result["failures"] = failures
@@ -1968,6 +2218,15 @@ class L3Composition:
                  composition_flow["reason"], None, order_id, graph.revision,
                  composition_flow["node_version"], "OPEN", 0, 0, now),
             )
+            if attribution_record is not None:
+                attribution_ref = digest(attribution_record)
+                result["failure_attribution_ref"] = attribution_ref
+                self._log_event(
+                    db, task_id=task_id, node_id=target_node, event="FAILURE_ATTRIBUTED",
+                    detail={"flowback_id": flowback_id, "attribution_ref": attribution_ref,
+                            "attributed_role": attribution_record["role"],
+                            "status": attribution_record["status"]},
+                )
         self._log_event(
             db, task_id=task_id, node_id=None, event="COMPOSITION_RECORDED",
             detail={"order_id": order_id, "status": overall_status,

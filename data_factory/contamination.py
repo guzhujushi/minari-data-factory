@@ -1,6 +1,7 @@
 """Read the frozen contamination table and refuse explicit benchmark sources."""
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any, Sequence
 import re
 
 from .common.schema import ROOT, digest
@@ -103,9 +104,75 @@ class ExclusionTable:
         return {"path": self.path, "sha256": self.sha256, "names": list(self.names),
                 "commits": list(self.commits)}
 
+    def training_retrieval_gate(self, values: Sequence[Any] = (), *,
+                                usage_class: str = "internal",
+                                lineage_status: str = "verified",
+                                provenance_class: str | None = None,
+                                derived_from: Sequence[Any] = ()) -> dict[str, Any]:
+        """Fail-closed prefilter for training retrieval.
+
+        This gate is not a formal training permission.  It only rejects known
+        exclusions, non-internal classes, benchmark/reserved derivations,
+        quarantined lineage and controlled stand-ins before any consumer reads
+        candidates.  ``training_eligible`` remains false in every branch.
+        """
+        reasons: set[str] = set()
+        check_values = [item for item in list(values) + list(derived_from)
+                        if isinstance(item, str) and item.strip()]
+        matched = self.matches(check_values)
+        if matched:
+            reasons.add("exclusion_table_match")
+        if lineage_status != "verified":
+            reasons.add("lineage_status_" + str(lineage_status or "unverified"))
+        if usage_class != "internal":
+            reasons.add("usage_class_not_internal")
+            if usage_class == "benchmark_only":
+                reasons.add("benchmark_only_training_prohibited")
+            elif usage_class == "reserved":
+                reasons.add("reserved_training_prohibited")
+            elif usage_class in ("quarantine", "unknown"):
+                reasons.add("quarantine_or_unknown_training_prohibited")
+        if provenance_class:
+            tokens = {item.strip().lower() for item in str(provenance_class).split(",") if item.strip()}
+            if tokens & {"controlled_standin", "fixture", "mock", "synthetic_standin",
+                         "controlled_substitute"}:
+                reasons.add("controlled_standin_training_prohibited")
+        for item in derived_from:
+            if isinstance(item, dict):
+                derived_class = item.get("usage_class")
+                if derived_class not in (None, "internal"):
+                    reasons.add("benchmark_or_reserved_derived_training_prohibited")
+                    break
+        reason_codes = sorted(reasons)
+        return {
+            "schema": "minari.contamination-gate/1",
+            "scope": "training_retrieval",
+            "allowed": not reason_codes,
+            "reason_codes": reason_codes,
+            "matched_exclusions": matched,
+            "exclusion_table_sha256": self.sha256,
+            "exclusion_table_ref": "exclusion-table:" + self.sha256,
+            "usage_class": usage_class,
+            "lineage_status": lineage_status,
+            "requires_explicit_authority": True,
+            "training_eligible": False,
+            "production_enabled": False,
+            "formal_export": False,
+        }
+
+    def blocks_training_retrieval(self, values: Sequence[Any] = (), *,
+                                  usage_class: str = "internal",
+                                  lineage_status: str = "verified",
+                                  provenance_class: str | None = None,
+                                  derived_from: Sequence[Any] = ()) -> bool:
+        return not self.training_retrieval_gate(
+            values, usage_class=usage_class, lineage_status=lineage_status,
+            provenance_class=provenance_class, derived_from=derived_from,
+        )["allowed"]
+
 
 def structured_identities(*values):
-    """Flatten only caller-selected provenance fields, never free-form rationale text."""
+    """Collect only caller-selected provenance fields, never free-form rationale text."""
     result = []
     for value in values:
         if isinstance(value, str):

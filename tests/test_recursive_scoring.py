@@ -165,8 +165,8 @@ class ScoringTests(unittest.TestCase):
 
     def add_pairs(self, runtime, origin_ref, task):
         req = "Produce a measured amount of eight."
-        alt = self.fixture.routing_packet("alternate", production.root(atomic=True), req)
-        other = self.freeze("alternate", alt, req, level="R2")
+        alt = self.fixture.routing_packet(task, production.root(atomic=True), req)
+        other = self.freeze(task, alt, req, level="R2")
         evidence = self.store.artifact({"executed_checks": "counterfactual offline fixture"})
         preferred = self.store.artifact("return 7")
         equivalent = self.store.artifact("amount = 7\nreturn amount")

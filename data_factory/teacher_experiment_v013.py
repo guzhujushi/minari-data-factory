@@ -14,10 +14,13 @@ from .experiment_metrics_v013 import summarize
 
 
 def run_experiment(store, *, config=None, run_id='representative-v013', operator_run=False,
-                   allow_execution=False, producer_factory=None, arm='operator-replay'):
+                   allow_execution=False, producer_factory=None, arm='operator-replay',
+                   production=False):
     """No network adapter is constructed here. Live producers must be explicitly
     injected by an operator; this entry point rejects network-disabled live arms.
     """
+    from .legacy_entries import ensure_not_production
+    ensure_not_production("teacher_experiment_v013", production=production)
     c = copy.deepcopy(config if config is not None else parse((ROOT / 'configs/teacher_experiment_v013.json').read_text()))
     validate('teacher_experiment_v013', c)
     allowed = permissions(c['ablation'])
@@ -72,3 +75,6 @@ def run_experiment(store, *, config=None, run_id='representative-v013', operator
     # separately rather than silently mixing model/mock fixture statistics.
     metrics = summarize(store, rows, configured_executable_ids=[job['id'] for job in jobs if job['execution_eligible']])
     return dict(version=manifest['version'], rows=rows, metrics=metrics, training_eligible=False)
+
+from .legacy_entries import legacy_boundary as _legacy_boundary
+BOUNDARY = _legacy_boundary("teacher_experiment_v013")

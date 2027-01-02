@@ -11,9 +11,12 @@ from unittest.mock import patch
 from behavior_proto.reverse_ast import elaborate_reverse
 
 from data_factory.common.schema import digest
+from data_factory import or_selection
 from data_factory.common.storage import Store
 from data_factory.l0_recovery import L0Recovery
-from data_factory.l2_reasoner import L2Reasoner, L2Rejected, OutputKind
+from data_factory.l2_reasoner import (
+    L2Reasoner, L2Rejected, OutputKind, initial_fact_source_binding,
+)
 from data_factory.node_graph import Atomicity, Dependency, Node, NodeEvidence, Obligation, Port, Scope
 from data_factory.node_queue import NodeQueue
 from data_factory.node_rounds import (
@@ -86,6 +89,53 @@ class L2ReasonerTests(unittest.TestCase):
             ("task", "consumer", 1): [PRIMITIVE],
         })
         self.verify("sibling", "artifact:sibling:verified")
+
+    def test_atomicity_credential_gate_binds_run_revision_and_assessment(self):
+        from dataclasses import asdict
+        leaf = make_node("root", "Verify a non-atomic leaf.", parent=None, atomicity=COMPOSITE)
+        self.queue.create_graph("atomic-cred", (leaf,))
+        graph = self.queue.graphs.load("atomic-cred")
+        node = graph.nodes[0]
+        criteria = ("local_responsibility", "bounded_context",
+                    "separable_contract", "independently_verifiable")
+        assessment_ref = self.store.artifact({
+            "kind": "direct_atomicity_assessment", "run_id": "run",
+            "task_id": "atomic-cred", "node_id": "root", "graph_revision": 1,
+            "node_version": 1, "criteria": dict.fromkeys(criteria, True),
+            "independent": True, "training_eligible": False,
+            "production_enabled": False, "formal_export": False,
+        })
+        credential = {
+            "kind": "trusted_atomicity", "run_id": "run", "task_id": "atomic-cred",
+            "node_id": "root", "node_version": 1, "graph_revision": 1,
+            "contract_digest": digest(asdict(node)),
+            "atomicity": dict.fromkeys(criteria, True),
+            "assessment_ref": assessment_ref, "proposal_invocation_id": "recursive:" + "a" * 64,
+            "training_eligible": False, "production_enabled": False, "formal_export": False,
+        }
+        valid_ref = self.store.artifact(credential)
+        self.assertEqual(self.reasoner._atomicity_credential(graph, node, valid_ref),
+                         credential)
+        bad_assessment = self.store.artifact({
+            "kind": "direct_atomicity_assessment", "run_id": "other-run",
+            "task_id": "atomic-cred", "node_id": "root", "graph_revision": 1,
+            "node_version": 1, "criteria": dict.fromkeys(criteria, True),
+            "independent": True, "training_eligible": False,
+            "production_enabled": False, "formal_export": False,
+        })
+        for label, mutated in (
+            ("wrong_run", {**credential, "run_id": "other-run"}),
+            ("wrong_graph_revision", {**credential, "graph_revision": 2}),
+            ("wrong_node_version", {**credential, "node_version": 2}),
+            ("wrong_task", {**credential, "task_id": "other-task"}),
+            ("missing_assessment", {k: v for k, v in credential.items()
+                                    if k != "assessment_ref"}),
+            ("wrong_assessment", {**credential, "assessment_ref": bad_assessment}),
+        ):
+            ref = self.store.artifact(mutated)
+            with self.subTest(label=label), self.assertRaisesRegex(
+                    L2Rejected, "stale or mismatched"):
+                self.reasoner._atomicity_credential(graph, node, ref)
 
     def verify(self, node_id, ref, revision=1):
         self.queue.record_evidence("task", NodeEvidence(
@@ -651,10 +701,17 @@ class L2ReasonerTests(unittest.TestCase):
                 make_node("fast", f"Fast {task_id} result.", outputs=(VALUE,)),
                 make_node("slow", f"Slow {task_id} result.", outputs=(VALUE,)),
             ))
+        def decide(request):
+            ranked = sorted(item["node_id"] for item in request["candidates"])
+            return {"decided_by": "L2", "selected_node_id": ranked[0],
+                    "basis": "Fixture local behavior review selects the first ranked legal alternative."}
         for task_id, mode in (("recursive-or", "OR"), ("recursive-and", "AND")):
             with self.subTest(task_id=task_id):
                 build(task_id, mode)
-                reasoner = L2Reasoner(self.rounds, checker=self.passing_checker, recursive=True)
+                reasoner = L2Reasoner(
+                    self.rounds, checker=self.passing_checker, recursive=True,
+                    or_selection_decision=decide,
+                )
                 with self.assertRaisesRegex(L2Rejected, "parent obligations are not ready"):
                     reasoner.project(task_id, "root")
                 self.queue.record_evidence(task_id, NodeEvidence(
@@ -674,7 +731,10 @@ class L2ReasonerTests(unittest.TestCase):
                     expected.append({"value": f"artifact:{task_id}:slow"})
                 self.assertEqual(projected["input"]["local_results"], {"combine": expected})
         task_id = "recursive-or"
-        reasoner = L2Reasoner(self.rounds, checker=self.passing_checker, recursive=True)
+        reasoner = L2Reasoner(
+            self.rounds, checker=self.passing_checker, recursive=True,
+            or_selection_decision=decide,
+        )
         old = reasoner.project(task_id, "root")
         self.queue.record_evidence(task_id, NodeEvidence(
             task_id, "slow", 1, (("value", f"artifact:{task_id}:slow"),),
@@ -691,7 +751,6 @@ class L2ReasonerTests(unittest.TestCase):
         fresh = reasoner.project(task_id, "root")
         self.assertEqual(fresh["input"]["local_results"], {"combine": [
             {"value": f"artifact:{task_id}:fast"},
-            {"value": f"artifact:{task_id}:slow"},
         ]})
         closed = reasoner.submit(
             task_id, "root", projection_ref=fresh["projection_ref"],
@@ -705,9 +764,118 @@ class L2ReasonerTests(unittest.TestCase):
         root = next(node for node in graph.nodes if node.node_id == "root")
         choices = reasoner.closure_choices(graph, root)
         self.assertEqual(len(choices), 1)
-        self.assertEqual(choices[0][0], "combine")
-        self.assertIn(choices[0][1], {"fast", "slow"})
+        self.assertEqual(choices, (("combine", "fast"),))
         self.assertIsNotNone(graph.evidence_for(choices[0][1]))
+        with closing(self.store.connect()) as db:
+            selection = or_selection.node_selections(
+                db, self.store, run_id="run", graph=graph, node_id="root",
+            )
+        self.assertEqual(selection, {"root": {"combine": "fast"}})
+
+
+    def test_direct_l2_or_gate_unique_zero_multi_and_authorized_decision(self):
+        def build(task_id):
+            root = make_node(
+                "root", f"Combine {task_id} alternatives.", parent=None,
+                atomicity=COMPOSITE,
+                obligations=(Obligation(
+                    "pick", f"Pick one {task_id} alternative.", ("fast", "slow"), mode="OR",
+                ),),
+            )
+            self.queue.create_graph(task_id, (
+                root,
+                make_node("fast", f"Fast {task_id} result.", outputs=(VALUE,)),
+                make_node("slow", f"Slow {task_id} result.", outputs=(VALUE,)),
+            ))
+
+        def evidence(task_id, node_id):
+            return NodeEvidence(
+                task_id, node_id, 1, (("value", f"artifact:{task_id}:{node_id}"),),
+                (("check-local", f"check:{task_id}:{node_id}"),),
+            )
+
+        build("l2-or-zero")
+        reasoner = L2Reasoner(self.rounds, checker=self.passing_checker, recursive=True)
+        with self.assertRaisesRegex(L2Rejected, "parent obligations are not ready"):
+            reasoner.project("l2-or-zero", "root")
+
+        build("l2-or-unique")
+        self.queue.record_evidence("l2-or-unique", evidence("l2-or-unique", "fast"))
+        reasoner = L2Reasoner(self.rounds, checker=self.passing_checker, recursive=True)
+        projected = reasoner.project("l2-or-unique", "root")
+        self.assertEqual(projected["input"]["local_results"], {
+            "pick": [{"value": "artifact:l2-or-unique:fast"}],
+        })
+        graph = self.queue.graphs.load("l2-or-unique")
+        root = next(node for node in graph.nodes if node.node_id == "root")
+        with closing(self.store.connect()) as db:
+            credentials = or_selection.graph_selection_credentials(
+                db, self.store, run_id="run", graph=graph,
+            )
+        credential = credentials[("root", "pick")]
+        self.assertEqual((credential["policy"], credential["selected_node_id"]),
+                         ("runtime.unique_legal_candidate", "fast"))
+        or_selection.validate_selection_credential(
+            graph, root, root.obligations[0], credential, run_id="run",
+        )
+        closed = reasoner.submit(
+            "l2-or-unique", "root", projection_ref=projected["projection_ref"],
+            invocation_id="close-or-unique", candidate_id="candidate:close-or-unique",
+            output={"target": projected["input"]["target"], "kind": "binding",
+                    "payload": {"outputs": {}}}, close=True,
+        )
+        self.assertTrue(closed["node_closed"])
+        graph = self.queue.graphs.load("l2-or-unique")
+        root = next(node for node in graph.nodes if node.node_id == "root")
+        self.assertIsNone(graph.evidence_for("root"))
+        self.assertEqual(reasoner.closure_choices(graph, root), (("pick", "fast"),))
+
+        build("l2-or-multi")
+        self.queue.record_evidence("l2-or-multi", evidence("l2-or-multi", "fast"))
+        self.queue.record_evidence("l2-or-multi", evidence("l2-or-multi", "slow"))
+        uncovered = L2Reasoner(self.rounds, checker=self.passing_checker, recursive=True)
+        with self.assertRaises(or_selection.SelectionUncovered):
+            uncovered.project("l2-or-multi", "root")
+        with closing(self.store.connect()) as db:
+            count = db.execute(
+                "SELECT COUNT(*) FROM recursive_or_selections WHERE run_id=? AND task_id=?",
+                ("run", "l2-or-multi"),
+            ).fetchone()[0]
+        self.assertEqual(count, 0)
+
+        requests = []
+        def decide(request):
+            requests.append(request)
+            return {"decided_by": "L2", "selected_node_id": "slow",
+                    "basis": "L2 reviewed both local behaviors."}
+        authorized = L2Reasoner(
+            self.rounds, checker=self.passing_checker, recursive=True,
+            or_selection_decision=decide,
+        )
+        selected = authorized.project("l2-or-multi", "root")
+        self.assertEqual(selected["input"]["local_results"], {
+            "pick": [{"value": "artifact:l2-or-multi:slow"}],
+        })
+        self.assertEqual(len(requests), 1)
+        graph = self.queue.graphs.load("l2-or-multi")
+        root = next(node for node in graph.nodes if node.node_id == "root")
+        with closing(self.store.connect()) as db:
+            credential = or_selection.graph_selection_credentials(
+                db, self.store, run_id="run", graph=graph,
+            )[("root", "pick")]
+        self.assertEqual((credential["decided_by"], credential["selected_node_id"]),
+                         ("L2", "slow"))
+        closed = authorized.submit(
+            "l2-or-multi", "root", projection_ref=selected["projection_ref"],
+            invocation_id="close-or-multi", candidate_id="candidate:close-or-multi",
+            output={"target": selected["input"]["target"], "kind": "binding",
+                    "payload": {"outputs": {}}}, close=True,
+        )
+        self.assertTrue(closed["node_closed"])
+        graph = self.queue.graphs.load("l2-or-multi")
+        root = next(node for node in graph.nodes if node.node_id == "root")
+        self.assertIsNone(graph.evidence_for("root"))
+        self.assertEqual(authorized.closure_choices(graph, root), (("pick", "slow"),))
 
     def test_budget_exhaustion_and_no_progress_stop_are_bounded(self):
         self.pipeline("calls")
@@ -1234,7 +1402,9 @@ class L2ReasonerTests(unittest.TestCase):
         binding = {
             "run_id": "run", "task_id": "l1-follow", "node_id": "root",
             "graph_revision": 1, "node_version": 1,
-            "work_item_id": "node-round:l1-follow", "invocation_id": "l1-follow",
+            "work_item_id": "node-round:" + digest([
+                "run", "l1-follow", "root", "l1-follow",
+            ]), "invocation_id": "l1-follow",
             "candidate_id": "candidate:l1-follow",
         }
         input_ref = self.store.artifact({
@@ -1275,3 +1445,323 @@ class L2ReasonerTests(unittest.TestCase):
         self.assertEqual(feedback["output_revision"], 1)
         self.assertEqual(feedback["proposal_digest"], digest({"proposal": "bound"}))
         self.assertNotIn("synthetic", repr(feedback).lower())
+
+    def test_initial_facts_binding_authorization_and_recovery_rounds(self):
+        node = Node(
+            "root", "Resolve the local fact.", Scope(("project",), ()), ("check-local",),
+            ATOMIC, parent_id=None, outputs=(VALUE,),
+            obligations=(Obligation("duty", "Use one local fact.", checks=("check-local",)),),
+        )
+        queue = NodeQueue(self.store, run_id="run")
+        queue.create_graph("facts", (node,))
+        queue.create_graph("conflict", (node,))
+        rounds = NodeRounds(self.store, run_id="run", queue=queue)
+
+        def passing(visible, output):
+            return {"check-local": {"verdict": "PASS", "evidence_ref": self.proof}}
+
+        reasoner = L2Reasoner(rounds, checker=passing, recursive=True)
+        with closing(self.store.connect()) as db, db:
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS recursive_tasks ("
+                "run_id TEXT, task_id TEXT, entry TEXT NOT NULL, input_ref TEXT NOT NULL, "
+                "deadline REAL NOT NULL, status TEXT NOT NULL, limits TEXT NOT NULL, "
+                "route_ref TEXT, PRIMARY KEY(run_id, task_id))"
+            )
+        primary = {
+            "source_ref": "src:req",
+            "source_snapshot_ref": self.store.artifact({"requirements": "fixture"}),
+            "roles": ["L1", "L2"], "resource": "project",
+        }
+        authorized = self.store.artifact({"facts": {"rate": 23}})
+        unauthorized = self.store.artifact({"facts": {"rate": 23, "secret_fact": 99}})
+        conflicting = self.store.artifact({"facts": {"rate": 24}})
+
+        def add_route(task_id, extra):
+            inheritance = self.store.artifact({"sources": [primary, *extra]})
+            route = self.store.artifact({"source_inheritance_ref": inheritance})
+            with closing(self.store.connect()) as db, db:
+                db.execute(
+                    "INSERT OR REPLACE INTO recursive_tasks VALUES(?,?,?,?,?,?,?,?)",
+                    ("run", task_id, "L2", "input", 9_999_999_999.0, "ACTIVE", "{}", route),
+                )
+
+        add_route("facts", [
+            {"source_ref": "src:auth", "source_snapshot_ref": authorized,
+             "roles": ["L2"], "resource": "project"},
+            {"source_ref": "src:unauth", "source_snapshot_ref": unauthorized,
+             "roles": ["L1"], "resource": "project"},
+        ])
+        add_route("conflict", [
+            {"source_ref": "src:auth", "source_snapshot_ref": authorized,
+             "roles": ["L2"], "resource": "project"},
+            {"source_ref": "src:conflict", "source_snapshot_ref": conflicting,
+             "roles": ["L2"], "resource": "project"},
+        ])
+
+        def binding(task_id, node_id, revision, version, value, refs):
+            return self.store.artifact({
+                "task_id": task_id, "node_id": node_id,
+                "graph_revision": revision, "node_version": version,
+                "fact_key": "rate", "fact_value_digest": digest(value),
+                "source_refs": list(refs),
+            })
+
+        def facts(**overrides):
+            task_id = overrides.get("task_id", "facts")
+            node_id = overrides.get("node_id", "root")
+            revision = overrides.get("revision", 1)
+            version = overrides.get("version", 1)
+            value = overrides.get("value", 23)
+            digest_value = overrides.get("digest_value", value)
+            refs = tuple(overrides.get("refs", (authorized,)))
+            return {"rate": {
+                "fact_value": value, "source_refs": list(refs),
+                "binding_ref": binding(task_id, node_id, revision, version, digest_value, refs),
+            }}
+
+        first = reasoner.project("facts", "root", initial_facts=facts())
+        self.assertEqual(first["input"]["initial_facts"]["rate"]["fact_value"], 23)
+
+        for bad in (
+            facts(task_id="other-task"),
+            facts(node_id="other-node"),
+            facts(revision=2),
+            facts(version=2),
+            facts(digest_value=24),
+        ):
+            with self.subTest(bad=bad), self.assertRaisesRegex(L2Rejected, "stale or mismatched"):
+                reasoner.project("facts", "root", initial_facts=bad)
+        with self.assertRaisesRegex(L2Rejected, "not authorized"):
+            reasoner.project("facts", "root", initial_facts=facts(refs=(unauthorized,)))
+        with self.assertRaisesRegex(L2Rejected, "conflicts with authorized sources"):
+            reasoner.project("conflict", "root", initial_facts=facts(task_id="conflict"))
+
+        submitted = reasoner.submit(
+            "facts", "root", projection_ref=first["projection_ref"],
+            invocation_id="facts-round-1", candidate_id="candidate:facts-round-1",
+            output={
+                "target": first["input"]["target"], "kind": "local_plan",
+                "payload": {"steps": [{"action": "Inspect the authorized fact.", "check": "check-local"}]},
+            },
+        )
+        second = reasoner.project(
+            "facts", "root", change_kind="feedback",
+            feedback_ref=submitted["round"]["validator_refs"][0],
+            initial_facts=facts(),
+        )
+        self.assertEqual(second["input"]["initial_facts"]["rate"]["fact_value"], 23)
+
+    def test_same_key_ask_gap_not_needed_and_fact_change_fallbacks(self):
+        node = Node(
+            "root", "Resolve the local rate.", Scope(("project",), ()),
+            ("check-local",), ATOMIC, parent_id=None,
+            inputs=(Port("rate", "integer"), Port("other", "integer")),
+            outputs=(VALUE,),
+            obligations=(Obligation("duty", "Use the rate.", checks=("check-local",)),),
+        )
+
+        def checker(visible, output):
+            verdict = "PASS" if output["kind"] == "binding" else "UNKNOWN"
+            return {"check-local": {
+                "verdict": verdict, "evidence_ref": self.proof,
+            }}
+
+        reasoner = L2Reasoner(self.rounds, checker=checker, recursive=True)
+        with closing(self.store.connect()) as db, db:
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS recursive_tasks ("
+                "run_id TEXT, task_id TEXT, entry TEXT NOT NULL, input_ref TEXT NOT NULL, "
+                "deadline REAL NOT NULL, status TEXT NOT NULL, limits TEXT NOT NULL, "
+                "route_ref TEXT, PRIMARY KEY(run_id, task_id))"
+            )
+        primary = {
+            "source_ref": "src:req",
+            "source_snapshot_ref": self.store.artifact({"requirements": "fixture"}),
+            "roles": ["L1", "L2"], "resource": "project",
+        }
+        source_ok = self.store.artifact({"facts": {"rate": 23}})
+        source_other = self.store.artifact({"facts": {"rate": 31}})
+        source_conflict = self.store.artifact({"facts": {"rate": 24}})
+        source_missing = self.store.artifact({"facts": {"other": 1}})
+        ok_entry = {
+            "source_ref": "src:ok", "source_snapshot_ref": source_ok,
+            "roles": ["L2"], "resource": "project",
+        }
+
+        def add_route(task_id, extra):
+            inheritance = self.store.artifact({"sources": [primary, *extra]})
+            route = self.store.artifact({"source_inheritance_ref": inheritance})
+            with closing(self.store.connect()) as db, db:
+                db.execute(
+                    "INSERT OR REPLACE INTO recursive_tasks VALUES(?,?,?,?,?,?,?,?)",
+                    ("run", task_id, "L2", "input", 9_999_999_999.0,
+                     "ACTIVE", "{}", route),
+                )
+
+        def fact_map(task_id, value=23, refs=(source_ok,), entries=(ok_entry,)):
+            by_snapshot = {entry["source_snapshot_ref"]: entry for entry in entries}
+            return {"rate": {
+                "fact_value": value,
+                "source_refs": list(refs),
+                "binding_ref": self.store.artifact({
+                    "task_id": task_id, "node_id": "root",
+                    "graph_revision": 1, "node_version": 1,
+                    "fact_key": "rate", "fact_value_digest": digest(value),
+                    "source_refs": list(refs),
+                    "source_bindings": sorted(
+                        (initial_fact_source_binding(by_snapshot[ref]) for ref in refs),
+                        key=lambda entry: (
+                            entry["source_ref"], entry["source_snapshot_ref"],
+                        ),
+                    ),
+                }),
+            }}
+
+        def ask(task_id, projection, invocation, *, port="rate", tokens=0):
+            return reasoner.submit(
+                task_id, "root", projection_ref=projection["projection_ref"],
+                invocation_id=invocation, candidate_id="candidate:" + invocation,
+                output={
+                    "target": projection["input"]["target"], "kind": "gap",
+                    "payload": {
+                        "question": f"Provide {port}.",
+                        "input_port": port,
+                    },
+                },
+                tokens_used=tokens,
+            )
+
+        hit_task = "same-key-hit"
+        self.queue.create_graph(hit_task, (node,))
+        add_route(hit_task, [ok_entry])
+        hit_projection = reasoner.project(
+            hit_task, "root", initial_facts=fact_map(hit_task),
+        )
+        hit = ask(hit_task, hit_projection, "hit-ask", tokens=5)
+        self.assertEqual(hit["gap_not_needed"]["status"], "GAP_NOT_NEEDED")
+        self.assertEqual(hit["gap_not_needed"]["fact_key"], "rate")
+        self.assertEqual(hit["gap_not_needed"]["fact_value_digest"], digest(23))
+        self.assertIsNone(hit["request"])
+        self.assertFalse(hit["node_closed"])
+        self.assertEqual(hit["business_status"], "UNKNOWN")
+        self.assertEqual(reasoner.requests(hit_task), [])
+        self.assertEqual(
+            sum(event["event"] == "GAP_NOT_NEEDED"
+                for event in reasoner.events(hit_task, "root")), 1,
+        )
+        self.assertEqual(reasoner.rounds.budget(hit_task)["used_invocations"], 1)
+        self.assertEqual(reasoner.rounds.budget(hit_task)["used_tokens"], 5)
+        replay = ask(hit_task, hit_projection, "hit-ask", tokens=5)
+        self.assertEqual(replay, hit)
+        self.assertEqual(
+            sum(event["event"] == "GAP_NOT_NEEDED"
+                for event in reasoner.events(hit_task, "root")), 1,
+        )
+        self.assertEqual(reasoner.requests(hit_task), [])
+
+        missing_task = "same-key-missing"
+        self.queue.create_graph(missing_task, (node,))
+        add_route(missing_task, [{
+            "source_ref": "src:absent", "source_snapshot_ref": source_missing,
+            "roles": ["L2"], "resource": "project",
+        }])
+        missing_projection = reasoner.project(missing_task, "root")
+        with self.assertRaisesRegex(L2Rejected, "CLAIM_REQUIRED"):
+            ask(missing_task, missing_projection, "missing-unclaimed")
+        work = self.queue.claim(worker="fixture", task_id=missing_task, node_id="root")
+        missing = ask(missing_task, missing_projection, "missing-claimed", tokens=6)
+        self.assertNotIn("gap_not_needed", missing)
+        self.assertEqual(missing["request"]["work_item_id"], work["work_item_id"])
+        self.assertEqual(missing["request"]["revision"], 1)
+        self.assertEqual(len(reasoner.requests(missing_task)), 1)
+        self.assertEqual(
+            reasoner.rounds.budget(missing_task)["used_invocations"], 1,
+        )
+        self.assertEqual(reasoner.rounds.budget(missing_task)["used_tokens"], 6)
+        self.assertEqual(self.queue.get_node(missing_task, "root")["status"], "CLAIMED")
+
+        changes = {
+            "missing": [],
+            "expired": [{**ok_entry, "source_snapshot_ref": source_other}],
+            "revoked": [{**ok_entry, "roles": ["L1"]}],
+            "conflict": [ok_entry, {
+                "source_ref": "src:conflict",
+                "source_snapshot_ref": source_conflict,
+                "roles": ["L2"], "resource": "project",
+            }],
+        }
+        for label, changed_sources in changes.items():
+            with self.subTest(change=label):
+                task = "same-key-change-" + label
+                self.queue.create_graph(task, (node,))
+                add_route(task, [ok_entry])
+                projection = reasoner.project(
+                    task, "root", initial_facts=fact_map(task),
+                )
+                work = self.queue.claim(worker="fixture", task_id=task, node_id="root")
+                add_route(task, changed_sources)
+                receipt = ask(task, projection, label + "-ask", tokens=4)
+                self.assertNotIn("gap_not_needed", receipt)
+                self.assertEqual(receipt["request"]["work_item_id"], work["work_item_id"])
+                self.assertEqual(len(reasoner.requests(task)), 1)
+                self.assertEqual(reasoner.rounds.budget(task)["used_tokens"], 4)
+                self.assertFalse(any(
+                    event["event"] == "GAP_NOT_NEEDED"
+                    for event in reasoner.events(task, "root")
+                ))
+
+        recovery_task = "same-key-recovery"
+        self.queue.create_graph(recovery_task, (node,))
+        add_route(recovery_task, [ok_entry])
+        work = self.queue.claim(
+            worker="fixture", task_id=recovery_task, node_id="root",
+        )
+        first_projection = reasoner.project(
+            recovery_task, "root", initial_facts=fact_map(recovery_task),
+        )
+        first = ask(recovery_task, first_projection, "recovery-gap",
+                    port="other", tokens=3)
+        self.assertIsNotNone(first["request"])
+        l0 = L0Recovery(self.store, run_id="run")
+        l0_request = l0.request_gap(
+            task_id=recovery_task, node_id="root",
+            work_item_id=work["work_item_id"], graph_revision=1,
+            gap_key=first["request"]["request_id"],
+            description="Provide other.", invocation_id="l0-other",
+            requested_fact="other",
+        )
+        l0.record_project_artifact_lookup(
+            l0_request["request_id"], invocation_id="l0-other-project",
+            outcome="found", source_refs=(source_ok,), artifact_refs=(source_ok,),
+            payload={"facts": {"other": 7}},
+        )
+        l0.respond(
+            l0_request["request_id"], invocation_id="l0-other-response",
+            task_id=recovery_task, node_id="root",
+            work_item_id=work["work_item_id"], graph_revision=1,
+            facts={"other": 7}, source_refs=(source_ok,),
+        )
+        recovery_projection = reasoner.project(
+            recovery_task, "root", change_kind="gap",
+            feedback_ref=first["round"]["validator_refs"][0],
+            initial_facts=fact_map(recovery_task),
+        )
+        recovery = ask(
+            recovery_task, recovery_projection, "recovery-same-key",
+            port="rate", tokens=2,
+        )
+        self.assertEqual(recovery["gap_not_needed"]["status"], "GAP_NOT_NEEDED")
+        self.assertEqual(recovery["gap_not_needed"]["fact_key"], "rate")
+        self.assertEqual(recovery["gap_not_needed"]["projection_ref"],
+                         recovery_projection["projection_ref"])
+        self.assertIsNone(recovery["request"])
+        self.assertEqual([item["request_id"] for item in reasoner.requests(recovery_task)],
+                         [first["request"]["request_id"]])
+        self.assertEqual(
+            sum(event["event"] == "GAP_NOT_NEEDED"
+                for event in reasoner.events(recovery_task, "root")), 1,
+        )
+        self.assertEqual(
+            reasoner.rounds.budget(recovery_task)["used_invocations"], 2,
+        )

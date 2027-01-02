@@ -21,6 +21,7 @@ from .node_queue import NodeQueue
 
 QUERY_STAGES = ("PROJECT_ARTIFACT", "AUTHORIZED_TOOL", "ASK_USER")
 L2_GAP_PREFIX = "l2-gap:"
+DEFAULT_L2_GAP_FACT = "local_context"
 _STAGE_RANK = {stage: index for index, stage in enumerate(QUERY_STAGES)}
 _PREREQUISITES = {
     "PROJECT_ARTIFACT": (),
@@ -53,6 +54,15 @@ def _identifier(name, value):
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"{name} must be a nonempty string")
     return value
+
+
+def l2_gap_requested_fact(payload):
+    """Return the same fact key the Runtime binds to an L2 ask/gap request."""
+    if not isinstance(payload, dict):
+        raise ValueError("L2 gap payload must be an object")
+    if "input_port" not in payload:
+        return DEFAULT_L2_GAP_FACT
+    return _identifier("input_port", payload["input_port"])
 
 
 def _optional_identifier(name, value):
@@ -598,9 +608,8 @@ class L0Recovery:
         wanted = set(response_refs)
         inherited = []
         for step in self._steps_for_request(db, request_id):
-            if step["stage"] != "AUTHORIZED_TOOL" and (
-                step["license"] is None and step["permissions"] is None
-            ):
+            if (step["stage"] != "AUTHORIZED_TOOL"
+                    or step["outcome"] != "completed"):
                 continue
             for source_ref in step["source_refs"]:
                 if source_ref in wanted:
@@ -1077,9 +1086,26 @@ class L0Recovery:
         refs_value = _source_refs(source_refs)
         metadata_value = _normalise_source_metadata(source_metadata)
         steps = self._steps_for_request(db, request["request_id"])
-        step_refs = {ref for step in steps for ref in step["source_refs"]}
+        usable_steps = [
+            step for step in steps
+            if ((step["stage"] == "PROJECT_ARTIFACT" and step["outcome"] == "found")
+                or (step["stage"] == "AUTHORIZED_TOOL" and step["outcome"] == "completed"))
+        ]
+        disallowed_refs = {
+            ref for step in steps
+            if (step["stage"] == "AUTHORIZED_TOOL"
+                and step["outcome"] != "completed")
+            for ref in step["source_refs"]
+        }
+        step_refs = {
+            ref for step in steps for ref in step["source_refs"]
+        } - disallowed_refs
         reply_only_refs = set(refs_value) - step_refs
         has_clarification = any(step["stage"] == "ASK_USER" for step in steps)
+        if reply_only_refs & disallowed_refs:
+            raise ValueError(
+                "response source_refs must come from successful recorded investigation steps"
+            )
         if reply_only_refs and not has_clarification:
             raise ValueError(
                 "response source_refs must come from recorded investigation steps"
@@ -1088,7 +1114,7 @@ class L0Recovery:
         if requested_fact is not None:
             if set(facts_value) != {requested_fact}:
                 raise ValueError("facts must contain exactly the requested fact")
-            for step in steps:
+            for step in usable_steps:
                 payload = step["payload"]
                 for container_key in ("facts", "result"):
                     observed = payload.get(container_key)
@@ -1100,7 +1126,7 @@ class L0Recovery:
                             "fact value does not match the recorded observation"
                         )
         else:
-            for step in steps:
+            for step in usable_steps:
                 payload = step["payload"]
                 for container_key in ("facts", "result"):
                     observed = payload.get(container_key)
@@ -1419,37 +1445,77 @@ class L0Recovery:
                     error_type=L0WakeRejected,
                 )
             else:
-                now = _utc_now()
-                response_id = "l0-response:" + digest([self.run_id, invocation_id])
-                db.execute(
-                    "INSERT INTO l0_rec_responses(response_id,run_id,"
-                    "response_invocation_id,request_id,task_id,node_id,"
-                    "work_item_id,graph_revision,response_kind,facts,source_refs,"
-                    "source_metadata,created_at,training_eligible,production_enabled) "
-                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,0,0)",
-                    (response_id, self.run_id, invocation_id, request_id,
-                     task_id, node_id, work_item_id, graph_revision, "fact",
-                     canonical(ready["facts"]),
-                     canonical(list(ready["source_refs"])),
-                     canonical(list(ready["source_metadata"])), now),
+                value = self._accept_response(
+                    db, current, invocation_id=invocation_id, payload=ready, detail={},
                 )
-                db.execute(
-                    "UPDATE l0_rec_requests SET status='WOKEN', resolved_at=? "
-                    "WHERE run_id=? AND request_id=? AND status='WAITING'",
-                    (now, self.run_id, request_id),
-                )
-                self._log_event(
-                    db, task_id=task_id, node_id=node_id, request_id=request_id,
-                    event="L0_WAKE_ACCEPTED",
-                    detail={"response_id": response_id,
-                            "invocation_id": invocation_id, "woke": True,
-                            "work_item_id": work_item_id,
-                            "graph_revision": graph_revision}, now=now,
-                )
-                value = self._get_response_by_invocation(db, invocation_id)
         if error is not None:
             raise error
         return value
+
+    def _accept_response(self, db, request, *, invocation_id, payload, detail):
+        request_id, task_id, node_id, work_item_id, graph_revision = (
+            request[key] for key in ("request_id", "task_id", "node_id", "work_item_id", "graph_revision")
+        )
+        now = _utc_now()
+        response_id = "l0-response:" + digest([self.run_id, invocation_id])
+        db.execute(
+            "INSERT INTO l0_rec_responses(response_id,run_id,"
+            "response_invocation_id,request_id,task_id,node_id,"
+            "work_item_id,graph_revision,response_kind,facts,source_refs,"
+            "source_metadata,created_at,training_eligible,production_enabled) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,0,0)",
+            (response_id, self.run_id, invocation_id, request_id,
+             task_id, node_id, work_item_id, graph_revision, "fact",
+             canonical(payload["facts"]),
+             canonical(list(payload["source_refs"])),
+             canonical(list(payload["source_metadata"])), now),
+        )
+        db.execute(
+            "UPDATE l0_rec_requests SET status='WOKEN', resolved_at=? "
+            "WHERE run_id=? AND request_id=? AND status='WAITING'",
+            (now, self.run_id, request_id),
+        )
+        self._log_event(
+            db, task_id=task_id, node_id=node_id, request_id=request_id,
+            event="L0_WAKE_ACCEPTED",
+            detail={"response_id": response_id,
+                    "invocation_id": invocation_id, "woke": True,
+                    "work_item_id": work_item_id,
+                    "graph_revision": graph_revision, **detail}, now=now,
+        )
+        return self._get_response_by_invocation(db, invocation_id)
+
+    def _wake_reviewed(self, request, *, invocation_id, facts, source_refs,
+                       source_metadata, detail):
+        """Wake an externally reviewed answer and persist it in one transaction."""
+        _identifier("invocation_id", invocation_id)
+        with closing(self.store.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            current = self._get_request(db, request["request_id"])
+            graph = self.graphs._load(db, request["task_id"])
+            if current != request or current["status"] != "WAITING":
+                raise ValueError("clarification is already settled")
+            if (graph.revision != current["graph_revision"]
+                    or graph.node_version(current["node_id"]) != current["node_version"]):
+                raise ValueError("clarification revision is stale")
+            if self._get_response_by_invocation(db, invocation_id) is not None:
+                raise ValueError("clarification response invocation is already recorded")
+            row = self.queue._get_work_row(db, current["work_item_id"])
+            work = self.queue._work_dict_from_row(row) if row is not None else None
+            if (work is None or any(work[key] != current[key] for key in (
+                    "task_id", "node_id", "graph_revision", "node_version"))):
+                raise ValueError("clarification work binding is stale")
+            if not any(step["stage"] == "ASK_USER"
+                       for step in self._steps_for_request(db, current["request_id"])):
+                raise ValueError("request has no pending user clarification")
+            payload = self._response_payload(
+                db, current, facts=facts, source_refs=source_refs,
+                source_metadata=source_metadata, extra={},
+            )
+            self.queue._retry_in_tx(db, current["work_item_id"])
+            return self._accept_response(
+                db, current, invocation_id=invocation_id, payload=payload, detail=detail,
+            )
 
     def abandon(self, request_id, *, reason, retry):
         """Settle an unanswered request without manufacturing a factual response."""
@@ -1582,6 +1648,7 @@ class L0Recovery:
 
 
 __all__ = [
+    "DEFAULT_L2_GAP_FACT",
     "L0InvocationConflict",
     "L0NodeQueue",
     "L0QueryOrderRejected",
@@ -1590,4 +1657,5 @@ __all__ = [
     "L0ResponseRejected",
     "L0WakeRejected",
     "QUERY_STAGES",
+    "l2_gap_requested_fact",
 ]

@@ -30,6 +30,8 @@ def runtime_identity():
 
 
 def main(argv=None):
+    from .legacy_entries import ensure_not_production as _ensure_not_production
+    _ensure_not_production("workspace_batch", argv)
     parser = argparse.ArgumentParser(description='Offline Mock/replay batch; never exports training rows')
     parser.add_argument('--manifest', type=Path)
     parser.add_argument('--config', type=Path, default=ROOT / 'configs/workspace_v012.json')
@@ -130,3 +132,6 @@ def main(argv=None):
 
 if __name__ == '__main__':
     raise SystemExit(main())
+
+from .legacy_entries import legacy_boundary as _legacy_boundary
+BOUNDARY = _legacy_boundary("workspace_batch")

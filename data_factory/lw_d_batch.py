@@ -3872,6 +3872,8 @@ def manifest_digest_for_suite(suite='smoke'):
 
 
 def main(argv=None):
+    from .legacy_entries import ensure_not_production as _ensure_not_production
+    _ensure_not_production("lw_d_batch", argv)
     parser = argparse.ArgumentParser(
         description='lw/0.1 D-route production lane via teacher_batch.run_batch')
     parser.add_argument('--run-id', default=None)
@@ -3972,3 +3974,6 @@ def main(argv=None):
 
 if __name__ == '__main__':
     raise SystemExit(main())
+
+from .legacy_entries import legacy_boundary as _legacy_boundary
+BOUNDARY = _legacy_boundary("lw_d_batch")

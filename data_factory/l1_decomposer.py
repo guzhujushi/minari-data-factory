@@ -194,7 +194,9 @@ def _assign(parent, entries, child_ids):
         children = _names(entry["children"], "responsible children")
         if not children or not set(children) <= child_ids:
             raise ValueError("parent obligation needs responsible children")
-        assignments[obligation_id] = replace(original, children=children)
+        assignments[obligation_id] = replace(
+            original, children=children, allocation="assigned",
+        )
     if not originals or assignments.keys() != originals.keys():
         raise ValueError("every original parent obligation needs an assignment")
     covered = {child for item in assignments.values() for child in item.children}
@@ -272,7 +274,7 @@ def _graph_diff(before, after):
     def obligations(graph):
         return {
             (node.node_id, item.obligation_id, item.requirement, item.mode,
-             tuple(item.children), tuple(item.checks))
+             tuple(item.children), tuple(item.checks), item.allocation)
             for node in graph.nodes for item in node.obligations
         }
 
@@ -313,6 +315,55 @@ def _redacted_shape(value):
     return {"kind": type(value).__name__}
 
 
+class AtomicityWithdrawalPolicy:
+    """Pre-approved automatic withdrawal bound to an independent REFUTED review.
+
+    The approval is an explicit trusted artifact naming permission, run/task/node
+    scope and an independent review reference. Each invocation still checks the
+    current graph revision, node version, contract digest and feedback binding;
+    history and unaffected node artifacts remain intact in the graph store.
+    """
+
+    def __init__(self, store, *, run_id, approval_ref):
+        self.store = store
+        self.run_id = run_id
+        self.approval_ref = approval_ref
+        approval = store.read(approval_ref)
+        if (not isinstance(approval, dict) or approval.get("kind") != "atomicity_withdrawal_approval"
+                or approval.get("permission") != "withdraw_atomicity"
+                or approval.get("run_id") != run_id
+                or approval.get("auto_withdraw") is not True):
+            raise ValueError("invalid pre-approved atomicity withdrawal policy")
+
+    def __call__(self, graph, node, credential, feedback_ref):
+        approval = self.store.read(self.approval_ref)
+        if approval.get("task_id") not in (None, graph.task_id):
+            raise ValueError("atomicity withdrawal approval belongs to another task")
+        if approval.get("node_id") not in (None, node.node_id):
+            raise ValueError("atomicity withdrawal approval belongs to another node")
+        max_revision = approval.get("max_graph_revision")
+        if max_revision is not None and graph.revision > max_revision:
+            raise ValueError("atomicity withdrawal approval expired")
+        review = self.store.read(approval["independent_review_ref"])
+        binding = {
+            "run_id": self.run_id, "task_id": graph.task_id, "node_id": node.node_id,
+            "graph_revision": graph.revision, "node_version": graph.node_version(node.node_id),
+            "contract_digest": digest(asdict(node)), "feedback_ref": feedback_ref,
+        }
+        if (not isinstance(review, dict) or review.get("verdict") != "REFUTED"
+                or review.get("kind") != "independent_atomicity_review"
+                or any(review.get(key) != value for key, value in binding.items())
+                or review.get("criterion") not in CRITERIA):
+            raise ValueError("pre-approved withdrawal lacks a current independent REFUTED review")
+        self.store.read(review["evidence_ref"])
+        return self.store.artifact({
+            "kind": "atomicity_withdrawal", "decision": "WITHDRAW", **binding,
+            "credential_ref": credential, "independent_review_ref": approval["independent_review_ref"],
+            "policy_ref": self.approval_ref, "policy_kind": "preapproved_auto_withdraw",
+            "history_preserved": True, "training_eligible": False, "production_enabled": False,
+        })
+
+
 class L1Decomposer:
     """Accept proposals for roots or children already registered in NodeGraphStore.
 
@@ -323,6 +374,7 @@ class L1Decomposer:
 
     training_eligible = False
     production_enabled = False
+    atomicity_withdrawal = None
 
     def __init__(self, store, *, run_id, max_depth=4, max_children=8,
                  max_nodes=64, round_budget=None):
@@ -471,8 +523,7 @@ class L1Decomposer:
         assignments = _assign(parent, proposal["assignments"], seen)
         _validate_interfaces(parent, children, assignments, raw_children)
         if parent.atomicity.is_atomic:
-            # A5 / L1-D03 pre-approval gate: never silently withdraw a trusted
-            # atomicity credential by clearing bounded_context.
+            # A5 / L1-D03: an ordinary structural proposal cannot revoke a credential.
             raise ValueError("trusted atomic node requires authorized withdrawal before decomposition")
         replacements = {child.node_id: child for child in children}
         replacements[parent.node_id] = replace(parent, obligations=assignments)
@@ -500,6 +551,39 @@ class L1Decomposer:
             pending.extend((child_id, depth + 1) for child_id in updated.children_of(node_id))
         return updated, children
 
+    def check_atomicity_withdrawal(self, graph, node, ref, feedback_ref):
+        """Check a configured independent reviewer/policy decision at the current version."""
+        if self.atomicity_withdrawal is None or not node.atomicity.is_atomic:
+            raise ValueError("authorized atomicity withdrawal is unavailable")
+        try:
+            record = self.store.read(ref)
+            binding = {
+                "run_id": self.run_id, "task_id": graph.task_id, "node_id": node.node_id,
+                "graph_revision": graph.revision, "node_version": graph.node_version(node.node_id),
+                "contract_digest": digest(asdict(node)), "feedback_ref": feedback_ref,
+            }
+            if not isinstance(record, dict) or any(record.get(key) != value for key, value in {
+                **binding, "kind": "atomicity_withdrawal", "decision": "WITHDRAW",
+            }.items()):
+                raise ValueError("atomicity withdrawal is stale or unauthorized")
+            review = self.store.read(record["independent_review_ref"])
+            policy = self.store.read(record["policy_ref"])
+            credential = self.store.read(record["credential_ref"])
+            if (not isinstance(review, dict) or review.get("verdict") != "REFUTED"
+                    or any(review.get(key) != value for key, value in binding.items())
+                    or review.get("criterion") not in CRITERIA
+                    or not isinstance(policy, dict) or policy.get("permission") != "withdraw_atomicity"
+                    or policy.get("run_id") != self.run_id
+                    or not isinstance(credential, dict) or credential.get("kind") != "trusted_atomicity"
+                    or any(credential.get(key) != binding[key] for key in (
+                        "run_id", "task_id", "node_id", "graph_revision", "node_version",
+                        "contract_digest",
+                    ))):
+                raise ValueError("atomicity withdrawal requires independent refutation and approval")
+            self.store.read(review["evidence_ref"])
+        except (KeyError, OSError, TypeError) as error:
+            raise ValueError("atomicity withdrawal evidence is unavailable") from error
+
     def _apply(self, db, request):
         task_id, node_id = request["task_id"], request["node_id"]
         invocation_id = request["invocation_id"]
@@ -518,7 +602,31 @@ class L1Decomposer:
         elif graph.children_of(node_id) or parent.atomicity.is_atomic or previous_round:
             raise ValueError("revision requires recorded feedback")
 
-        updated, children = self._plan(db, graph, parent, request["proposal"])
+        proposal = request["proposal"]
+        if isinstance(proposal, dict) and "parent_goal" in proposal:
+            if feedback_ref is None or previous_round is None or previous_round["role"] != "L2":
+                raise ValueError("parent contract change requires current L2 feedback")
+            check = db.execute(
+                "SELECT payload FROM l2_reason_artifacts WHERE run_id=? AND ref=? AND kind='output'",
+                (self.run_id, previous_round["output_refs"][0]),
+            ).fetchone()
+            if (feedback_ref not in previous_round["validator_refs"]
+                    or previous_round["graph_revision"] != graph.revision
+                    or check is None or not json.loads(check[0]).get("payload", {}).get("contract_change")):
+                raise ValueError("parent contract change lacks an admitted current L2 revision intent")
+            goal = _text(proposal["parent_goal"], "revised parent goal")
+            if goal == parent.contract:
+                raise ValueError("contract revision does not change the parent contract")
+            withdrawal_ref = proposal.get("withdrawal_ref")
+            if withdrawal_ref is not None:
+                self.check_atomicity_withdrawal(graph, parent, withdrawal_ref, feedback_ref)
+                parent = replace(parent, atomicity=Atomicity(
+                    False, False, False, False, "Independent withdrawal " + withdrawal_ref,
+                ))
+            parent = replace(parent, contract=goal)
+            proposal = {key: value for key, value in proposal.items()
+                        if key not in ("parent_goal", "withdrawal_ref")}
+        updated, children = self._plan(db, graph, parent, proposal)
         intents = [
             {"role": "L1", "node_id": child.node_id, "revision": updated.revision,
              "node_version": updated.node_version(child.node_id)}

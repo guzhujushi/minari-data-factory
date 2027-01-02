@@ -6686,6 +6686,8 @@ def write_report(summary, *, path=None, date='2026-12-22'):
 
 
 def main(argv=None):
+    from .legacy_entries import ensure_not_production as _ensure_not_production
+    _ensure_not_production("l2_ndt_experiment", argv)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--preflight', action='store_true')
     parser.add_argument('--store-root', type=Path, default=None)
@@ -6736,3 +6738,6 @@ def main(argv=None):
 
 if __name__ == '__main__':
     raise SystemExit(main())
+
+from .legacy_entries import legacy_boundary as _legacy_boundary
+BOUNDARY = _legacy_boundary("l2_ndt_experiment")

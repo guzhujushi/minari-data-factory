@@ -380,6 +380,8 @@ def action_probes(graph, split, request):
 
 
 def main():
+    from .legacy_entries import ensure_not_production as _ensure_not_production
+    _ensure_not_production("core02a_smoke", __import__("sys").argv[1:])
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--store", type=Path, help="Use a new directory and retain the raw Store.")
     args = parser.parse_args()
@@ -394,3 +396,6 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+from .legacy_entries import legacy_boundary as _legacy_boundary
+BOUNDARY = _legacy_boundary("core02a_smoke")

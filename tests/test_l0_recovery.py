@@ -1411,6 +1411,48 @@ class L0RecoveryTests(unittest.TestCase):
             )
         self.assertEqual(self.recovery.steps(request_id), [])
 
+    def test_failed_tool_or_guessed_fact_never_becomes_a_verified_response(self):
+        work, request = self._claim_and_request()
+        request_id = request["request_id"]
+        self._artifact(request_id, outcome="not_found")
+        self.recovery.record_authorized_tool_result(
+            request_id, invocation_id="tool-error", tool_ref="tool:repo-read",
+            authorization_ref="auth:readonly", outcome="error",
+            source_refs=("tool:error",),
+            result={"routing-constraint": "speculated", "error": "timeout"},
+        )
+        common = {
+            "task_id": "task", "node_id": "target",
+            "work_item_id": work["work_item_id"], "graph_revision": 1,
+        }
+        with self.assertRaisesRegex(
+            L0ResponseRejected, "successful recorded investigation steps",
+        ):
+            self.recovery.respond(
+                request_id, invocation_id="resp-from-error",
+                facts={"routing-constraint": "speculated"},
+                source_refs=("tool:error",), **common,
+            )
+        self.assertIsNone(self.recovery.response_for_request(request_id))
+        self.assertEqual(self.recovery.get_request(request_id)["status"], "WAITING")
+        self.assertEqual(self.queue.get_node("task", "target")["status"], "WAITING")
+        self.assertNotIn("FAILED_TERMINAL",
+                         {item["status"] for item in self.queue.nodes("task")})
+
+        self.recovery.ask_user(
+            request_id, invocation_id="ask-after-error",
+            question="Which routing constraint is authoritative?",
+        )
+        response = self.recovery.respond(
+            request_id, invocation_id="user-answer",
+            facts={"routing-constraint": "main"},
+            source_refs=("user:reply",), **common,
+        )
+        self.assertEqual(response["facts"], {"routing-constraint": "main"})
+        self.assertEqual(self.recovery.get_request(request_id)["status"], "WOKEN")
+        self.assertEqual(self.queue.get_node("task", "target")["status"], "READY")
+        self.assertNotIn("speculated", repr(self.recovery.events("task")))
+
 
 if __name__ == "__main__":
     unittest.main()

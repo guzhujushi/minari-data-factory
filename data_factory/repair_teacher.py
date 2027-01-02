@@ -314,7 +314,7 @@ class DeepSeekFlashRepair:
         return trace_ref
 
     def stage(self, item_id, *, operation_id, operator_enabled=False, execution_ready=False,
-              response_schema=None, validate=None, validate_label=None):
+              response_schema=None, validate=None, validate_label=None, production=False):
         """Consume one queued repair item; return an immutable verified/rejected result.
 
         Success requires both the supplied/original schema and the caller's
@@ -323,6 +323,8 @@ class DeepSeekFlashRepair:
         budgets and interrupted reservations raise PaidRepairBlocked (and are
         recorded as BLOCKED when an item has been resolved).
         """
+        from .legacy_entries import ensure_not_production
+        ensure_not_production("repair_teacher", production=production)
         if not isinstance(operation_id, str) or not operation_id or len(operation_id) > 256:
             raise PaidRepairBlocked('nonempty bounded repair operation ID required')
         if not operator_enabled:
@@ -522,3 +524,6 @@ class DeepSeekFlashRepair:
             result['repair_trace_ref'] = trace_ref
             self.store.append('raw', record_id + ':result', result)
             return result
+
+from .legacy_entries import legacy_boundary as _legacy_boundary
+BOUNDARY = _legacy_boundary("repair_teacher")

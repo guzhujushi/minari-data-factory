@@ -1472,6 +1472,8 @@ def _summary_for_stdout(summary):
 
 
 def main(argv=None):
+    from .legacy_entries import ensure_not_production as _ensure_not_production
+    _ensure_not_production("layered_contrast", argv)
     parser = argparse.ArgumentParser(
         description='Run five fresh backend tasks through the four-layer harness. '
                     'Demonstration uses UNIVERSITY_* (default qwen3.8-27b); '
@@ -1517,3 +1519,6 @@ def main(argv=None):
 
 if __name__ == '__main__':
     raise SystemExit(main())
+
+from .legacy_entries import legacy_boundary as _legacy_boundary
+BOUNDARY = _legacy_boundary("layered_contrast")

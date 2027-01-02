@@ -1647,6 +1647,8 @@ def public_summary(summary):
 
 
 def main(argv=None):
+    from .legacy_entries import ensure_not_production as _ensure_not_production
+    _ensure_not_production("bidirectional_experiment", argv)
     parser = argparse.ArgumentParser(
         description='Run five real bidirectional-recovery tasks with qwen3.8-27b.')
     parser.add_argument('--run-id')
@@ -1678,3 +1680,6 @@ def main(argv=None):
 
 if __name__ == '__main__':
     raise SystemExit(main())
+
+from .legacy_entries import legacy_boundary as _legacy_boundary
+BOUNDARY = _legacy_boundary("bidirectional_experiment")

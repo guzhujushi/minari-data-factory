@@ -2359,6 +2359,8 @@ def write_report(summary, path=None, *, date='2026-12-21'):
 
 
 def main(argv=None):
+    from .legacy_entries import ensure_not_production as _ensure_not_production
+    _ensure_not_production("l2_ablation", argv)
     parser = argparse.ArgumentParser(
         description='Run the L2 semantic ablation A/B/C. School UNIVERSITY_* is first-pass; '
                     'DeepSeek is repair-only; secrets are never read or printed.'
@@ -2428,3 +2430,6 @@ def main(argv=None):
 
 if __name__ == '__main__':
     raise SystemExit(main())
+
+from .legacy_entries import legacy_boundary as _legacy_boundary
+BOUNDARY = _legacy_boundary("l2_ablation")
